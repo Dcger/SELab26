@@ -2,72 +2,125 @@
 skinparam shadowing false
 skinparam sequenceMessageAlign center
 
-' 顺序图：描述对象之间动态交互关系与消息传递的时间顺序（对应PPT第38-44页）
-' 采用PPT第39页 ":对象名" 生命线命名风格，并结合第43-44页的 ref 引用片段
+<style>
+participant {
+    Padding 10
+}
+</style>
 
+' 用显式消息代替 ref，购票与候补共用支付流程。
 participant "：活动参与者" as User
-participant "：活动详情与购票界面" as UI
-participant "：票务服务程序" as TicketService
-participant "：第三方实名认证API" as AuthAPI
-participant "：活动与票券数据库" as DB
-participant "：候补队列服务" as WaitlistQueue
+participant "：购票界面" as UI
+participant "：票务服务" as TicketService
+participant "：实名API" as AuthAPI
+participant "：支付平台" as Payment
+participant "：票务数据库" as DB
+participant "：候补服务" as WaitlistQueue
 
-User -> UI : 1. 点击“立即购票/候补”并勾选知情同意书
+User -> UI : 点击“立即购票/候补”，确认须知
 activate UI
-
-UI -> TicketService : 2. 提交购票请求(userId, eventId, agreed=true)
+UI -> TicketService : 提交请求(userId, eventId,\nagreed=true, authToken)
 activate TicketService
-
-' 引用片段 ref（对应PPT第43-44页：通过ref定义的顺序图片段）
-ref over User, UI, TicketService, AuthAPI
-  第三方实名认证片段（REQ-002）：
-  [活动要求实名制] 弹出实名认证请求并调用第三方API核验，
-  平台仅接收通过标志，不落库保存姓名与身份证号
-end ref
-
-TicketService -> DB : 3. 查询活动状态与原子校验可用库存(eventId)
+TicketService -> DB : 读取活动价格与实名要求
 activate DB
-DB --> TicketService : 4. 返回当前库存状态
+DB --> TicketService : price, requireRealName
 deactivate DB
 
-' 分支消息说明（对应PPT第39页：打印文件[打印机空闲] / 保存文件[打印机忙] 的守卫条件风格）
-alt [有可用余票（库存 > 0）]
+opt 活动要求实名（REQ-002）
+    TicketService -> AuthAPI : 核验第三方授权令牌(authToken)
+    activate AuthAPI
+    AuthAPI --> TicketService : 仅返回核验标志\n平台不存实名原文
+    deactivate AuthAPI
+    break 实名失败、取消或核验超时
+        TicketService --> UI : 返回实名未通过及原因
+        UI --> User : 返回购票界面，提示重新认证
+    end
+end
 
-    ref over User, UI, TicketService
-      在线缴纳票款片段（REQ-005, REQ-014）：
-      票款转入平台托管公有账户
-    end ref
+TicketService -> DB : 尝试原子下单：先检查活动是否可售\n通过后创建待支付单；有余票才预占 1 张\n同时设置 expiresAt（支付截止时间）
+activate DB
+DB --> TicketService : 失败原因，或成功(orderId, mode, expiresAt)
+deactivate DB
 
-    TicketService -> DB : 5a. 扣减库存并生成唯一票ID门票[状态=待使用]
-    activate DB
-    DB --> TicketService : 6a. 保存成功(ticketId, seatNo, qrCode)
-    deactivate DB
+alt 活动不可售或下单失败
+    TicketService --> UI : 返回失败原因（事务回滚，无预占）
+    UI --> User : 返回购票界面
+else 活动可售且下单成功
+    TicketService -> Payment : 创建收款单(orderId, price, expiresAt)\n收款方为平台托管账户（REQ-014）
+    activate Payment
+    Payment --> TicketService : 收银台参数
+    deactivate Payment
+    TicketService --> UI : 展示金额、支付截止时间\n购票已预占；无票则全额预缴候补（REQ-007）
+    User -> UI : 确认购票/候补并支付
+    UI -> Payment : 使用收银台参数缴纳票款
+    activate Payment
+    Payment --> UI : 受理支付请求
+    deactivate Payment
 
-    TicketService --> UI : 7a. 返回出票成功及电子票码信息
-    UI --> User : 8a. 展示座位号与验票二维码
+    ... 等待支付结果回调，或由服务定时检测到期 ...
 
-else [余票售罄（库存 == 0，引导预缴费候补）]
+    alt 收到支付成功通知
+        Payment -> TicketService : 支付成功(orderId, transactionId)
+        TicketService -> DB : 原子确认支付（仅待支付且未过期）\n购票：预占转已售并出票\n候补：记账并保存待入队事件
+        activate DB
+        DB --> TicketService : 确认成功 / 已完成原结果 / 已失效
+        deactivate DB
 
-    ref over User, UI, TicketService
-      候补预缴全额票款片段（REQ-007）：
-      防止恶意占坑，候补前须全额预缴票款
-    end ref
+        alt 确认结果为“已失效”（订单已关闭或过期）
+            TicketService -> DB : 原子关闭待支付单\n有效预占仅释放一次
+            activate DB
+            DB --> TicketService : 已关闭，不重复释放
+            deactivate DB
+            TicketService -> Payment : 退还已收票款(orderId)\n同一订单只退款一次
+            activate Payment
+            Payment --> TicketService : 退款已受理
+            deactivate Payment
+            TicketService ->> UI : 通知订单失效、退款处理中
+            UI --> User : 返回购票界面，展示退款状态
+        else 确认成功或返回已完成的原结果
+            alt mode = 购票
+                TicketService ->> UI : 出票成功(ticketId, seatNo, qrCode)
+                UI --> User : 展示座位号与验票二维码
+            else mode = 候补
+                TicketService -> WaitlistQueue : 按 orderId 入队，不重复排队\n待入队事件支持失败重试
+                activate WaitlistQueue
+                WaitlistQueue -> DB : 唯一创建候补记录（状态=候补中）
+                activate DB
+                DB --> WaitlistQueue : 排队序号（已存在则返回原记录）
+                deactivate DB
+                WaitlistQueue --> TicketService : 入队成功及排队序号
+                deactivate WaitlistQueue
+                TicketService ->> UI : 候补报名成功
+                UI --> User : 展示排队序号；有票自动递补\n截止未排到则退款
+            end
+        end
 
-    TicketService -> WaitlistQueue : 5b. 加入候补队列[无票且已预缴费]
-    activate WaitlistQueue
-    WaitlistQueue -> DB : 6b. 创建候补票务记录[状态=候补中]
-    activate DB
-    DB --> WaitlistQueue : 7b. 记录保存成功
-    deactivate DB
-    WaitlistQueue --> TicketService : 8b. 返回候补排队序号
-    deactivate WaitlistQueue
+    else 支付失败、取消或超时
+        alt 收到支付失败或取消通知
+            Payment -> TicketService : 支付失败/取消(orderId)
+        else 到达支付截止时间
+            TicketService -> TicketService : 定时扫描 expiresAt 已到的待支付单
+        end
 
-    TicketService --> UI : 9b. 返回候补报名成功提示
-    UI --> User : 10b. 展示“候补中”状态（有退票/扩容时自动递补，未排到自动退费）
+        TicketService -> DB : 原子关闭仍待支付的订单\n关闭成功才释放预占（候补无库存可释放）
+        activate DB
+        DB --> TicketService : 已关闭 / 已完成
+        deactivate DB
 
+        alt 已关闭（含此前已关闭）
+            TicketService -> Payment : 关闭收款单(orderId)
+            activate Payment
+            Payment --> TicketService : 关闭结果
+            deactivate Payment
+            TicketService ->> UI : 通知支付失败、取消或超时
+            UI --> User : 返回购票界面，可重新下单
+        else 支付成功处理已先提交
+            TicketService ->> UI : 返回已完成的购票/候补结果
+            UI --> User : 展示原结果，不重复处理
+        end
+    end
 end
 
 deactivate TicketService
 deactivate UI
-
 @enduml
