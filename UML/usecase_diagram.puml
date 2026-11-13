@@ -1,0 +1,97 @@
+@startuml usecase_diagram
+left to right direction
+skinparam packageStyle rectangle
+skinparam shadowing false
+
+' 定义执行者（人或外部系统，对应PPT第6、9、15页）
+actor "活动参与者\n(购票方)" as Participant
+actor "活动组织方\n(售票方)" as Organizer
+actor "检票人员\n(手持终端/闸机)" as Inspector
+actor "平台管理员" as Admin
+actor "第三方实名认证系统\n(公安/组织方API)" as AuthSystem
+
+' 系统边界（对应PPT第9页：界定系统功能范围，用例置于其中，执行者置于其外）
+rectangle "活动票务与报名系统" {
+
+    ' 活动参与者相关用例
+    usecase "浏览活动推送" as UC_Browse
+    usecase "多条件查询活动" as UC_Search
+    usecase "报名购票" as UC_Buy
+    usecase "无票候补报名" as UC_Waitlist
+    usecase "申请退票" as UC_Refund
+    usecase "无条件全额退票" as UC_FreeRefund
+    usecase "查看座位与电子票码" as UC_ViewTicket
+    usecase "发表事后评论" as UC_Comment
+
+    ' 公共/支撑子用例（对应PPT第10-11页：«使用»关系）
+    usecase "确认购票须知与在线缴费" as UC_PayAndAgree
+    usecase "实名认证核验" as UC_RealNameAuth
+
+    ' 活动组织方相关用例
+    usecase "创建与配置活动" as UC_CreateEvent
+    usecase "提交发布活动" as UC_PublishEvent
+    usecase "推迟活动时间" as UC_DelayEvent
+    usecase "取消活动" as UC_CancelEvent
+    usecase "场地扩容追加放票" as UC_ExpandCapacity
+    usecase "设置检票员权限" as UC_SetInspector
+    usecase "查看脱敏统计与收入" as UC_ViewStats
+
+    ' 检票人员相关用例
+    usecase "扫码核验门票" as UC_VerifyTicket
+
+    ' 平台管理员相关用例
+    usecase "配置佣金与赔偿规则" as UC_ConfigRule
+    usecase "审核活动发布" as UC_AuditEvent
+    usecase "管理平台资金结算" as UC_SettleFund
+    usecase "查询审计日志" as UC_ViewAuditLog
+}
+
+' 1. 关联关系：连接执行者和用例（对应PPT第9页）
+Participant -- UC_Browse
+Participant -- UC_Search
+Participant -- UC_Buy
+Participant -- UC_Refund
+Participant -- UC_ViewTicket
+Participant -- UC_Comment
+
+Organizer -- UC_CreateEvent
+Organizer -- UC_PublishEvent
+Organizer -- UC_DelayEvent
+Organizer -- UC_CancelEvent
+Organizer -- UC_ExpandCapacity
+Organizer -- UC_SetInspector
+Organizer -- UC_ViewStats
+
+Inspector -- UC_VerifyTicket
+
+Admin -- UC_ConfigRule
+Admin -- UC_AuditEvent
+Admin -- UC_SettleFund
+Admin -- UC_ViewAuditLog
+
+UC_RealNameAuth -- AuthSystem
+
+' 2. «使用»关系：由用例A连向用例B，表示A使用了B中的行为或功能（对应PPT第10-11页）
+UC_Buy ..> UC_PayAndAgree : «使用»
+UC_Buy ..> UC_RealNameAuth : «使用»
+UC_Waitlist ..> UC_PayAndAgree : «使用»
+UC_PublishEvent ..> UC_AuditEvent : «使用»
+
+' 3. «扩展»关系：由扩展用例连向基本用例，表示基本需求的特殊情况（对应PPT第10-11页）
+UC_Waitlist ..> UC_Buy : «扩展»\n[当余票状态为“无票”时]
+UC_FreeRefund ..> UC_Refund : «扩展»\n[当活动发生推迟或取消时]
+
+' 4. 注释体与注释连接（对应PPT第10页）
+note right of UC_Search
+  余票状态仅展示为：
+  “充裕”(>30%)、“紧张”(<=30%)、“无票”(0)，
+  不向参与者暴露精确余票数（REQ-004）
+end note
+
+note bottom of UC_VerifyTicket
+  每张有效门票仅限单次核验，
+  核验后状态转为“已验票”，
+  仅返回“有效/无效”标志（REQ-012）
+end note
+
+@enduml

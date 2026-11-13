@@ -1,0 +1,73 @@
+@startuml sequence_diagram
+skinparam shadowing false
+skinparam sequenceMessageAlign center
+
+' 顺序图：描述对象之间动态交互关系与消息传递的时间顺序（对应PPT第38-44页）
+' 采用PPT第39页 ":对象名" 生命线命名风格，并结合第43-44页的 ref 引用片段
+
+participant "：活动参与者" as User
+participant "：活动详情与购票界面" as UI
+participant "：票务服务程序" as TicketService
+participant "：第三方实名认证API" as AuthAPI
+participant "：活动与票券数据库" as DB
+participant "：候补队列服务" as WaitlistQueue
+
+User -> UI : 1. 点击“立即购票/候补”并勾选知情同意书
+activate UI
+
+UI -> TicketService : 2. 提交购票请求(userId, eventId, agreed=true)
+activate TicketService
+
+' 引用片段 ref（对应PPT第43-44页：通过ref定义的顺序图片段）
+ref over User, UI, TicketService, AuthAPI
+  第三方实名认证片段（REQ-002）：
+  [活动要求实名制] 弹出实名认证请求并调用第三方API核验，
+  平台仅接收通过标志，不落库保存姓名与身份证号
+end ref
+
+TicketService -> DB : 3. 查询活动状态与原子校验可用库存(eventId)
+activate DB
+DB --> TicketService : 4. 返回当前库存状态
+deactivate DB
+
+' 分支消息说明（对应PPT第39页：打印文件[打印机空闲] / 保存文件[打印机忙] 的守卫条件风格）
+alt [有可用余票（库存 > 0）]
+
+    ref over User, UI, TicketService
+      在线缴纳票款片段（REQ-005, REQ-014）：
+      票款转入平台托管公有账户
+    end ref
+
+    TicketService -> DB : 5a. 扣减库存并生成唯一票ID门票[状态=待使用]
+    activate DB
+    DB --> TicketService : 6a. 保存成功(ticketId, seatNo, qrCode)
+    deactivate DB
+
+    TicketService --> UI : 7a. 返回出票成功及电子票码信息
+    UI --> User : 8a. 展示座位号与验票二维码
+
+else [余票售罄（库存 == 0，引导预缴费候补）]
+
+    ref over User, UI, TicketService
+      候补预缴全额票款片段（REQ-007）：
+      防止恶意占坑，候补前须全额预缴票款
+    end ref
+
+    TicketService -> WaitlistQueue : 5b. 加入候补队列[无票且已预缴费]
+    activate WaitlistQueue
+    WaitlistQueue -> DB : 6b. 创建候补票务记录[状态=候补中]
+    activate DB
+    DB --> WaitlistQueue : 7b. 记录保存成功
+    deactivate DB
+    WaitlistQueue --> TicketService : 8b. 返回候补排队序号
+    deactivate WaitlistQueue
+
+    TicketService --> UI : 9b. 返回候补报名成功提示
+    UI --> User : 10b. 展示“候补中”状态（有退票/扩容时自动递补，未排到自动退费）
+
+end
+
+deactivate TicketService
+deactivate UI
+
+@enduml
