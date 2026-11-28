@@ -1,0 +1,94 @@
+plugins {
+    id 'com.android.application'
+    id 'checkstyle'
+}
+
+android {
+    namespace 'com.courseproj.ticketing'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.courseproj.ticketing"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "1.0.0"
+
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+
+        javaCompileOptions {
+            annotationProcessorOptions {
+                arguments += ["room.schemaLocation": "$projectDir/schemas".toString()]
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
+
+    lint {
+        abortOnError true
+        warningsAsErrors false
+        disable 'GradleDependency', 'AndroidGradlePluginVersion', 'NewerVersionAvailable'
+    }
+}
+
+checkstyle {
+    toolVersion = '10.20.1'
+    configFile = rootProject.file('config/checkstyle/checkstyle.xml')
+    ignoreFailures = false
+    maxWarnings = 0
+}
+
+tasks.register('checkstyle', Checkstyle) {
+    description = 'Run Checkstyle (Google Java Style) on hand-written Java sources and tests.'
+    group = 'verification'
+    source 'src/main/java', 'src/test/java', 'src/androidTest/java'
+    include '**/*.java'
+    exclude '**/build/**', '**/R.java', '**/BuildConfig.java'
+    classpath = files()
+}
+
+tasks.named('check') {
+    dependsOn 'checkstyle'
+}
+
+tasks.register('countLoc', Exec) {
+    description = 'Count hand-written non-generated Java lines of code.'
+    group = 'verification'
+    commandLine 'python3', rootProject.file('scripts/count_loc.py').absolutePath
+}
+
+dependencies {
+    // Minimalist AndroidX UI
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation 'androidx.recyclerview:recyclerview:1.3.2'
+    implementation 'androidx.constraintlayout:constraintlayout:2.2.0'
+
+    // SQLite Persistence via Android Room
+    implementation 'androidx.room:room-runtime:2.6.1'
+    annotationProcessor 'androidx.room:room-compiler:2.6.1'
+
+    // QR Code Generation (Electronic Ticket QR, REQ-005 / REQ-012)
+    implementation 'com.google.zxing:core:3.5.3'
+
+    // JVM Unit Tests, Concurrency Stress Tests & LLM User Simulation Tests
+    testImplementation 'junit:junit:4.13.2'
+
+    // Optional Android Instrumented Tests
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    androidTestImplementation 'androidx.test.espresso:espresso-core:3.6.1'
+}

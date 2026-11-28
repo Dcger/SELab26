@@ -1,1 +1,22 @@
 *.pdf
+UI/
+
+# Android & Gradle build outputs
+.gradle/
+build/
+app/build/
+local.properties
+
+# Android Studio / IntelliJ IDEA
+.idea/
+*.iml
+*.hprof
+captures/
+.navigation/
+.externalNativeBuild/
+.cxx/
+
+# OS / Editor temp files
+.DS_Store
+*.swp
+*~
