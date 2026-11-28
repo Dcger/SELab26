@@ -8,115 +8,134 @@ participant {
 }
 </style>
 
-' 用显式消息代替 ref，购票与候补共用支付流程。
-participant "：活动参与者" as User
-participant "：购票界面" as UI
-participant "：票务服务" as TicketService
-participant "：实名API" as AuthAPI
-participant "：支付平台" as Payment
-participant "：票务数据库" as DB
-participant "：候补服务" as WaitlistQueue
+' 用显式消息代替 ref，购票与候补共用支付流程；类名与类图、构件图严格一致。
+participant "：活动参与者\n(Participant)" as User
+participant "：购票界面\n(ClientUI)" as UI
+participant "：票务订单服务\n(TicketOrderService)" as TicketService
+participant "：实名认证接口\n(ThirdPartyAuthGateway)" as AuthAPI
+participant "：支付网关接口\n(PaymentGateway)" as Payment
+participant "：候补递补服务\n(WaitlistService)" as WaitlistQueue
+participant "：审计日志构件\n(AuditLogRepository)" as AuditLogger
+participant "：票务数据库\n(TicketDatabase)" as DB
 
-User -> UI : 点击“立即购票/候补”，确认须知
+User -> UI : 点击“立即购票/候补”，勾选知情同意书
 activate UI
-UI -> TicketService : 提交请求(userId, eventId,\nagreed=true, authToken)
+UI -> TicketService : submitOrder(userId, eventId,\nagreed=true, authToken)
 activate TicketService
-TicketService -> DB : 读取活动价格与实名要求
+
+TicketService -> DB : 查询 Event(状态、开售/举办时间、票价、实名配置)\n及该用户同场次是否存在未完成订单/重复候补
 activate DB
-DB --> TicketService : price, requireRealName
+DB --> TicketService : Event 信息与幂等防重检查结果
 deactivate DB
 
-opt 活动要求实名（REQ-002）
-    TicketService -> AuthAPI : 核验第三方授权令牌(authToken)
+break 未勾选须知、未开售、已截止/取消，或存在重复待处理请求（REQ-005/007）
+    TicketService --> UI : 返回拦截原因（禁止下单或重复占坑）
+    UI --> User : 弹窗提示具体原因
+end
+
+opt 活动要求实名制 requireRealName == true（REQ-002，购票与候补均适用）
+    TicketService -> AuthAPI : verifyIdentity(thirdPartyAuthApi, authToken)
     activate AuthAPI
-    AuthAPI --> TicketService : 仅返回核验标志\n平台不存实名原文
+    AuthAPI --> TicketService : 仅返回核验布尔标志\n平台本地不落库真实姓名与身份证号（REQ-020）
     deactivate AuthAPI
-    break 实名失败、取消或核验超时
-        TicketService --> UI : 返回实名未通过及原因
-        UI --> User : 返回购票界面，提示重新认证
+    break 实名核验未通过、取消或接口超时
+        TicketService --> UI : 返回实名核验未通过及原因
+        UI --> User : 返回活动详情页，提示重试实名认证
     end
 end
 
-TicketService -> DB : 尝试原子下单：先检查活动是否可售\n通过后创建待支付单；有余票才预占 1 张\n同时设置 expiresAt（支付截止时间）
+TicketService -> DB : 事务内原子创建 Order(status=PENDING, expiresAt)：\n有可用余票(availableStock > 0) -> mode=BUY，reservedCount + 1\n无可用余票(availableStock == 0) -> mode=WAITLIST（无预占库存）
 activate DB
-DB --> TicketService : 失败原因，或成功(orderId, mode, expiresAt)
+DB --> TicketService : 下单失败原因，或 Order(orderId, mode, amount, expiresAt)
 deactivate DB
 
-alt 活动不可售或下单失败
-    TicketService --> UI : 返回失败原因（事务回滚，无预占）
-    UI --> User : 返回购票界面
-else 活动可售且下单成功
-    TicketService -> Payment : 创建收款单(orderId, price, expiresAt)\n收款方为平台托管账户（REQ-014）
+alt 活动状态突变不可售或事务竞争失败
+    TicketService --> UI : 返回下单失败原因（事务回滚，无预占残留）
+    UI --> User : 返回活动页面并刷新余票状态
+else 订单创建成功
+    TicketService -> Payment : createEscrowPayment(orderId, amount, expiresAt)\n收款方为平台托管公有账户（REQ-014）
     activate Payment
-    Payment --> TicketService : 收银台参数
+    Payment --> TicketService : 收银台调起参数
     deactivate Payment
-    TicketService --> UI : 展示金额、支付截止时间\n购票已预占；无票则全额预缴候补（REQ-007）
-    User -> UI : 确认购票/候补并支付
+    TicketService --> UI : 展示金额、佣金与取消赔偿说明、支付截止时间\nBUY 已锁定名额；WAITLIST 须全额预缴（REQ-007）
+    User -> UI : 确认订单并提交支付
     UI -> Payment : 使用收银台参数缴纳票款
     activate Payment
     Payment --> UI : 受理支付请求
     deactivate Payment
 
-    ... 等待支付结果回调，或由服务定时检测到期 ...
+    ... 等待支付网关异步回调，或定时任务扫描到期订单 ...
 
-    alt 收到支付成功通知
-        Payment -> TicketService : 支付成功(orderId, transactionId)
-        TicketService -> DB : 原子确认支付（仅待支付且未过期）\n购票：预占转已售并出票\n候补：记账并保存待入队事件
+    alt 收到支付成功回调
+        Payment -> TicketService : onPaymentSuccess(orderId, transactionId)
+        TicketService -> DB : 原子确认支付（仅 status=PENDING 且未过 expiresAt）：\nBUY：Order->PAID，reservedCount-1，soldCount+1，生成唯一 Ticket(status=UNUSED)\nWAITLIST：Order->PAID，标记待入队
         activate DB
-        DB --> TicketService : 确认成功 / 已完成原结果 / 已失效
+        DB --> TicketService : 确认成功 / 已完成幂等原结果 / 订单已失效
         deactivate DB
 
-        alt 确认结果为“已失效”（订单已关闭或过期）
-            TicketService -> DB : 原子关闭待支付单\n有效预占仅释放一次
+        alt 确认结果为“订单已失效”（超时已关单后才收到延迟支付回调）
+            TicketService -> DB : 幂等确认订单关闭状态\n确保预占库存不重复释放
             activate DB
-            DB --> TicketService : 已关闭，不重复释放
+            DB --> TicketService : 已关闭且标记待退款
             deactivate DB
-            TicketService -> Payment : 退还已收票款(orderId)\n同一订单只退款一次
+            TicketService -> Payment : refund(orderId, amount)\n同一订单仅触发一次原路退款
             activate Payment
             Payment --> TicketService : 退款已受理
             deactivate Payment
-            TicketService ->> UI : 通知订单失效、退款处理中
-            UI --> User : 返回购票界面，展示退款状态
-        else 确认成功或返回已完成的原结果
-            alt mode = 购票
-                TicketService ->> UI : 出票成功(ticketId, seatNo, qrCode)
-                UI --> User : 展示座位号与验票二维码
-            else mode = 候补
-                TicketService -> WaitlistQueue : 按 orderId 入队，不重复排队\n待入队事件支持失败重试
+            TicketService -> AuditLogger : 记录超时支付自动退款日志
+            activate AuditLogger
+            AuditLogger --> TicketService : 记录完成
+            deactivate AuditLogger
+            TicketService ->> UI : 通知订单已超时失效、票款原路退回中
+            UI --> User : 返回活动页面，展示退款状态
+        else 确认成功或返回已完成的幂等结果
+            alt mode == BUY（正常购票）
+                TicketService -> AuditLogger : 记录购票出票成功日志(orderId, ticketId)
+                activate AuditLogger
+                AuditLogger --> TicketService : 记录完成
+                deactivate AuditLogger
+                TicketService ->> UI : 出票成功(ticketId, seatNumber, qrCode)
+                UI --> User : 展示座位号与单次核验电子票码（状态：待使用）
+            else mode == WAITLIST（无票候补）
+                TicketService -> WaitlistQueue : enqueueWaitlist(order)\n按 orderId 幂等入队，支持失败重试
                 activate WaitlistQueue
-                WaitlistQueue -> DB : 唯一创建候补记录（状态=候补中）
+                WaitlistQueue -> DB : 唯一创建 WaitlistEntry(queueNumber)\n及候补态 Ticket(status=WAITLISTING)
                 activate DB
-                DB --> WaitlistQueue : 排队序号（已存在则返回原记录）
+                DB --> WaitlistQueue : 排队序号 queueNumber（已存在则返回原记录）
                 deactivate DB
-                WaitlistQueue --> TicketService : 入队成功及排队序号
+                WaitlistQueue --> TicketService : 入队成功及 queueNumber
                 deactivate WaitlistQueue
-                TicketService ->> UI : 候补报名成功
-                UI --> User : 展示排队序号；有票自动递补\n截止未排到则退款
+                TicketService -> AuditLogger : 记录预缴费候补入队日志(orderId, queueNumber)
+                activate AuditLogger
+                AuditLogger --> TicketService : 记录完成
+                deactivate AuditLogger
+                TicketService ->> UI : 候补报名成功(queueNumber)
+                UI --> User : 展示候补序号；退票/扩容自动递补\n检票截止仍未排到则自动全额退费
             end
         end
 
-    else 支付失败、取消或超时
+    else 支付失败、用户取消或到达 expiresAt 超时
         alt 收到支付失败或取消通知
-            Payment -> TicketService : 支付失败/取消(orderId)
-        else 到达支付截止时间
-            TicketService -> TicketService : 定时扫描 expiresAt 已到的待支付单
+            Payment -> TicketService : closeExpiredOrFailedOrder(orderId)
+        else 到达 expiresAt 支付截止时间
+            TicketService -> TicketService : 定时扫描 expiresAt 已过期的 PENDING 订单
         end
 
-        TicketService -> DB : 原子关闭仍待支付的订单\n关闭成功才释放预占（候补无库存可释放）
+        TicketService -> DB : 原子关闭仍为 PENDING 的 Order -> CLOSED\n若 mode==BUY 且首次关闭成功，则 reservedCount - 1 释放预占
         activate DB
-        DB --> TicketService : 已关闭 / 已完成
+        DB --> TicketService : 已关闭 / 支付成功已先提交(PAID)
         deactivate DB
 
-        alt 已关闭（含此前已关闭）
-            TicketService -> Payment : 关闭收款单(orderId)
+        alt 订单已关闭（含此前幂等已关闭）
+            TicketService -> Payment : closePayment(orderId)
             activate Payment
-            Payment --> TicketService : 关闭结果
+            Payment --> TicketService : 收款单关闭结果
             deactivate Payment
-            TicketService ->> UI : 通知支付失败、取消或超时
-            UI --> User : 返回购票界面，可重新下单
-        else 支付成功处理已先提交
-            TicketService ->> UI : 返回已完成的购票/候补结果
-            UI --> User : 展示原结果，不重复处理
+            TicketService ->> UI : 通知支付失败、取消或超时释放
+            UI --> User : 返回活动页面，可重新发起下单
+        else 支付成功分支已先提交完成
+            TicketService ->> UI : 返回已生效的购票/候补结果
+            UI --> User : 展示原成功结果，不重复释放或退款
         end
     end
 end

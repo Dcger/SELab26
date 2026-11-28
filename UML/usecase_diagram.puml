@@ -9,9 +9,13 @@ actor "活动组织方\n(售票方)" as Organizer
 actor "检票人员\n(手持终端/闸机)" as Inspector
 actor "平台管理员" as Admin
 actor "第三方实名认证系统\n(公安/组织方API)" as AuthSystem
+actor "第三方支付平台\n(平台资金托管账户)" as PaymentSystem
 
 ' 系统边界（对应PPT第9页：界定系统功能范围，用例置于其中，执行者置于其外）
 rectangle "活动票务与报名系统" {
+
+    ' 账号与认证基础用例
+    usecase "账号注册与登录" as UC_Register
 
     ' 活动参与者相关用例
     usecase "浏览活动推送" as UC_Browse
@@ -23,13 +27,13 @@ rectangle "活动票务与报名系统" {
     usecase "查看座位与电子票码" as UC_ViewTicket
     usecase "发表事后评论" as UC_Comment
 
-    ' 公共/支撑子用例（对应PPT第10-11页：«使用»关系）
+    ' 公共/支撑子用例（对应PPT第10-11页）
     usecase "确认购票须知与在线缴费" as UC_PayAndAgree
     usecase "实名认证核验" as UC_RealNameAuth
 
     ' 活动组织方相关用例
-    usecase "创建与配置活动" as UC_CreateEvent
-    usecase "提交发布活动" as UC_PublishEvent
+    usecase "创建与配置活动草稿" as UC_CreateEvent
+    usecase "提交活动发布申请" as UC_PublishEvent
     usecase "推迟活动时间" as UC_DelayEvent
     usecase "取消活动" as UC_CancelEvent
     usecase "场地扩容追加放票" as UC_ExpandCapacity
@@ -44,9 +48,25 @@ rectangle "活动票务与报名系统" {
     usecase "审核活动发布" as UC_AuditEvent
     usecase "管理平台资金结算" as UC_SettleFund
     usecase "查询审计日志" as UC_ViewAuditLog
+
+    note right of UC_Search
+      余票状态仅展示为：
+      “充裕”(>30%)、“紧张”(<=30%)、“无票”(0)，
+      不向参与者暴露精确余票数（REQ-004）
+    end note
+
+    note right of UC_VerifyTicket
+      每张有效门票仅限单次核验，核验后转“已验票”，
+      仅返回“有效/无效”标志；逾检票期转“已过期”（REQ-012）
+    end note
+
+    note right of UC_PublishEvent
+      提交申请后置为“待审核”，由管理员异步审核（REQ-021）
+    end note
 }
 
 ' 1. 关联关系：连接执行者和用例（对应PPT第9页）
+Participant -- UC_Register
 Participant -- UC_Browse
 Participant -- UC_Search
 Participant -- UC_Buy
@@ -54,6 +74,7 @@ Participant -- UC_Refund
 Participant -- UC_ViewTicket
 Participant -- UC_Comment
 
+Organizer -- UC_Register
 Organizer -- UC_CreateEvent
 Organizer -- UC_PublishEvent
 Organizer -- UC_DelayEvent
@@ -69,29 +90,21 @@ Admin -- UC_AuditEvent
 Admin -- UC_SettleFund
 Admin -- UC_ViewAuditLog
 
+' 次要执行者（外部系统）关联
 UC_RealNameAuth -- AuthSystem
+UC_PayAndAgree -- PaymentSystem
+UC_Refund -- PaymentSystem
+UC_SettleFund -- PaymentSystem
 
-' 2. «使用»关系：由用例A连向用例B，表示A使用了B中的行为或功能（对应PPT第10-11页）
-UC_Buy ..> UC_PayAndAgree : «使用»
-UC_Buy ..> UC_RealNameAuth : «使用»
-UC_Waitlist ..> UC_PayAndAgree : «使用»
-UC_PublishEvent ..> UC_AuditEvent : «使用»
+' 2. «使用»关系：由用例A连向用例B，表示A必经调用B中的公共行为（对应PPT第10-11页）
+UC_Register ..> UC_RealNameAuth : «使用»\n[公安实名核验]
+UC_Buy ..> UC_PayAndAgree : «使用»\n[勾选须知并缴费]
+UC_Waitlist ..> UC_PayAndAgree : «使用»\n[预缴全款防占坑]
 
-' 3. «扩展»关系：由扩展用例连向基本用例，表示基本需求的特殊情况（对应PPT第10-11页）
+' 3. «扩展»关系：由扩展用例连向基本用例，表示特定条件下的分支行为（对应PPT第10-11页）
 UC_Waitlist ..> UC_Buy : «扩展»\n[当余票状态为“无票”时]
+UC_RealNameAuth ..> UC_Buy : «扩展»\n[当活动要求实名制时]
+UC_RealNameAuth ..> UC_Waitlist : «扩展»\n[当活动要求实名制时]
 UC_FreeRefund ..> UC_Refund : «扩展»\n[当活动发生推迟或取消时]
-
-' 4. 注释体与注释连接（对应PPT第10页）
-note right of UC_Search
-  余票状态仅展示为：
-  “充裕”(>30%)、“紧张”(<=30%)、“无票”(0)，
-  不向参与者暴露精确余票数（REQ-004）
-end note
-
-note bottom of UC_VerifyTicket
-  每张有效门票仅限单次核验，
-  核验后状态转为“已验票”，
-  仅返回“有效/无效”标志（REQ-012）
-end note
 
 @enduml

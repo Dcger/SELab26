@@ -1,55 +1,73 @@
 @startuml component_diagram
 left to right direction
 skinparam componentStyle uml1
+skinparam packageStyle rectangle
 skinparam shadowing false
 
 ' 构件图：描述软件构件以及它们之间的依赖关系（对应PPT第58-59页）
-' 采用PPT第59页的“构件文件名/模块名：中文职责”表示法与虚线依赖箭头
+' 面向 Android (Java) 分层架构，采用“Java模块名：中文职责”表示法与虚线依赖箭头
 
-' 客户端可执行/前端构件
-component "WebAndMobileClient.app：\n参与者与组织方客户端程序" as ClientApp
-component "ScannerClient.exe：\n现场检票终端程序(手持机/闸机)" as ScannerApp
-component "AdminConsole.app：\n平台管理后台程序" as AdminApp
+package "Android 界面视图层 (UI Layer)" {
+    component "ClientUI.java：\n参与者与组织方客户端界面模块" as ClientUI
+    component "ScannerUI.java：\n现场检票扫码终端界面模块" as ScannerUI
+    component "AdminConsoleUI.java：\n平台治理与结算后台界面模块" as AdminUI
+}
 
-' 核心业务处理构件
-component "EventMgr.mod：\n活动与容量管理构件" as EventMgr
-component "TicketOrder.mod：\n并发购票与退票处理构件" as TicketOrder
-component "WaitlistEngine.mod：\n无票候补与自动递补构件" as WaitlistEngine
-component "CheckInVerifier.mod：\n二维码单次核验构件" as CheckInVerifier
-component "CommentMgr.mod：\n事后评论管理构件" as CommentMgr
-component "SettlementRule.mod：\n平台规则配置与资金结算构件" as SettlementRule
+package "核心业务服务层 (Service Layer)" {
+    component "AuthService.java：\n身份认证与RBAC权限控制构件" as AuthMod
+    component "EventService.java：\n活动生命周期与容量管理构件" as EventMgr
+    component "TicketOrderService.java：\n并发下单、出票与退票处理构件" as TicketOrder
+    component "WaitlistService.java：\n无票预缴候补与自动递补构件" as WaitlistEngine
+    component "CheckInService.java：\n二维码单次核验与过期处理构件" as CheckInVerifier
+    component "CommentService.java：\n事后评论发布与防删管控构件" as CommentMgr
+    component "SettlementService.java：\n平台规则、赔偿与脱敏统计结算构件" as SettlementRule
+}
 
-' 基础支撑与外部通信构件
-component "AuditLogger.dll：\n业务操作与查询审计日志库" as AuditLogger
-component "RealNameAuth.dll：\n第三方实名认证接口适配库" as RealNameAuth
-component "DatabaseAccess.dll：\n四大核心表事务持久化构件" as DBAccess
+package "数据持久化与外部适配层 (Infra & Gateway Layer)" {
+    component "AuditLogRepository.java：\n关键操作与敏感查询审计日志构件" as AuditLogger
+    component "ThirdPartyAuthGateway.java：\n第三方实名认证接口适配构件" as RealNameAuth
+    component "PaymentGateway.java：\n平台资金托管与支付退款适配构件" as PaymentAdapter
+    component "TicketDatabase.java：\nSQLite/Room事务持久化访问构件" as DBAccess
+}
 
-' 1. 客户端构件对业务构件的依赖关系
-ClientApp ..> EventMgr
-ClientApp ..> TicketOrder
-ClientApp ..> WaitlistEngine
-ClientApp ..> CommentMgr
+' 1. 前端界面构件对认证及核心业务构件的依赖
+ClientUI ..> AuthMod
+ClientUI ..> EventMgr
+ClientUI ..> TicketOrder
+ClientUI ..> WaitlistEngine
+ClientUI ..> CommentMgr
+ClientUI ..> SettlementRule : 查看脱敏统计与收入
 
-ScannerApp ..> CheckInVerifier
+ScannerUI ..> AuthMod
+ScannerUI ..> CheckInVerifier
 
-AdminApp ..> EventMgr
-AdminApp ..> SettlementRule
-AdminApp ..> AuditLogger
+AdminUI ..> AuthMod
+AdminUI ..> EventMgr
+AdminUI ..> SettlementRule
+AdminUI ..> AuditLogger
 
-' 2. 业务构件之间的相互依赖关系（便于分析修改某个构件时对其他构件的影响，对应PPT第58页）
-TicketOrder ..> EventMgr : 校验场次与库存
-TicketOrder ..> WaitlistEngine : 退票释放库存触发递补
-TicketOrder ..> RealNameAuth : 购票实名认证调用
-TicketOrder ..> SettlementRule : 阶梯退票手续费计算
+' 2. 核心业务构件之间的协作依赖（对应PPT第58页：评估模块变更影响）
+TicketOrder ..> EventMgr : 校验场次与预占库存
+TicketOrder ..> WaitlistEngine : 候补入队 / 退票触发递补
+TicketOrder ..> SettlementRule : 阶梯退票费率计算
 
-EventMgr ..> WaitlistEngine : 扩容放票触发递补
-EventMgr ..> SettlementRule : 推迟/取消赔偿与佣金规则
+EventMgr ..> WaitlistEngine : 扩容触发递补 / 取消退候补
+EventMgr ..> SettlementRule : 费率快照与推迟/取消赔偿
 
-' 3. 业务构件对底层审计与数据访问构件的依赖关系
+' 3. 核心业务构件对外部适配、审计日志及数据库的依赖
+AuthMod ..> RealNameAuth : 注册公安实名核验
+TicketOrder ..> RealNameAuth : 活动实名核验
+TicketOrder ..> PaymentAdapter : 托管收款与退票退款
+EventMgr ..> PaymentAdapter : 活动取消批量退款
+WaitlistEngine ..> PaymentAdapter : 候补未成自动全额退款
+
 EventMgr ..> AuditLogger
-SettlementRule ..> AuditLogger
+TicketOrder ..> AuditLogger
+WaitlistEngine ..> AuditLogger
 CheckInVerifier ..> AuditLogger
+SettlementRule ..> AuditLogger
 
+AuthMod ..> DBAccess
 EventMgr ..> DBAccess
 TicketOrder ..> DBAccess
 WaitlistEngine ..> DBAccess
