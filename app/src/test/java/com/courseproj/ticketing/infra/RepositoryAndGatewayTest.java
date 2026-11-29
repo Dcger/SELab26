@@ -392,6 +392,10 @@ public class RepositoryAndGatewayTest {
         "S-1",
         db.settlementRepository().findSettlementByEventId("E-PUB").orElseThrow().getSettlementId());
 
+    verifyAuditLogAppendOnlyAndRollback(db);
+  }
+
+  private static void verifyAuditLogAppendOnlyAndRollback(TicketDatabase db) {
     AuditLog log1 =
         new AuditLog(
             "L-1",

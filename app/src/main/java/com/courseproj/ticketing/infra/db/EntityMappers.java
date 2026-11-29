@@ -222,31 +222,27 @@ public final class EntityMappers {
 
   private static void verifyCleanRoleProfileColumns(
       UserRole role, UserEntity.ProfileColumns prof) {
-    boolean clean =
-        switch (role) {
-          case PARTICIPANT ->
-              prof.getOrganizerDelayCount() == 0
-                  && prof.getOrganizerSettledIncome() == null
-                  && prof.getInspectorDeviceId() == null
-                  && prof.getInspectorAuthorizedEvents() == null;
-          case ORGANIZER ->
-              prof.getRegisteredAt() == null
-                  && prof.getInspectorDeviceId() == null
-                  && prof.getInspectorAuthorizedEvents() == null;
-          case INSPECTOR ->
-              prof.getRegisteredAt() == null
-                  && prof.getOrganizerDelayCount() == 0
-                  && prof.getOrganizerSettledIncome() == null;
-          case ADMIN ->
-              prof.getRegisteredAt() == null
-                  && prof.getOrganizerDelayCount() == 0
-                  && prof.getOrganizerSettledIncome() == null
-                  && prof.getInspectorDeviceId() == null
-                  && prof.getInspectorAuthorizedEvents() == null;
-        };
-    if (!clean) {
+    if (!isCleanForRole(role, prof)) {
       throw new ValidationException("Corrupted cross-role profile columns for role " + role);
     }
+  }
+
+  private static boolean isCleanForRole(UserRole role, UserEntity.ProfileColumns prof) {
+    return switch (role) {
+      case PARTICIPANT -> hasNoOrganizerCols(prof) && hasNoInspectorCols(prof);
+      case ORGANIZER -> prof.getRegisteredAt() == null && hasNoInspectorCols(prof);
+      case INSPECTOR -> prof.getRegisteredAt() == null && hasNoOrganizerCols(prof);
+      case ADMIN ->
+          prof.getRegisteredAt() == null && hasNoOrganizerCols(prof) && hasNoInspectorCols(prof);
+    };
+  }
+
+  private static boolean hasNoOrganizerCols(UserEntity.ProfileColumns prof) {
+    return prof.getOrganizerDelayCount() == 0 && prof.getOrganizerSettledIncome() == null;
+  }
+
+  private static boolean hasNoInspectorCols(UserEntity.ProfileColumns prof) {
+    return prof.getInspectorDeviceId() == null && prof.getInspectorAuthorizedEvents() == null;
   }
 
   public static EventEntity toEntity(Event event) {
