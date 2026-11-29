@@ -15,6 +15,15 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".ui.client.ClientDashboardActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.scanner.ScannerTerminalActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.admin.AdminConsoleActivity"
+            android:exported="false" />
     </application>
 
 </manifest>

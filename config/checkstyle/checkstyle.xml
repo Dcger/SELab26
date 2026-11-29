@@ -80,9 +80,7 @@
       <property name="tokens"
                 value="LITERAL_TRY, LITERAL_FINALLY, LITERAL_IF, LITERAL_ELSE, LITERAL_SWITCH"/>
     </module>
-    <module name="EmptyCatchBlock">
-      <property name="exceptionVariableName" value="expected|ignored"/>
-    </module>
+    <module name="EmptyCatchBlock"/>
 
     <!-- Indentation & Whitespace (Google Java Style §4.2, §4.6: 2 spaces) -->
     <module name="Indentation">
@@ -111,6 +109,9 @@
     <module name="ModifierOrder"/>
 
     <!-- Code Smell & Bug Prevention -->
+    <module name="TodoComment">
+      <property name="format" value="(TODO|FIXME)"/>
+    </module>
     <module name="MethodLength">
       <property name="max" value="80"/>
       <property name="countEmpty" value="false"/>
