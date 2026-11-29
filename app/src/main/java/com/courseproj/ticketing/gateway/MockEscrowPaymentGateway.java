@@ -312,13 +312,9 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
         }
         yield escrowBalance;
       }
-      case CREATED -> {
-        if (!checkedRefund.isPositive()) {
+      case CREATED ->
           throw new RuleViolationException(
-              "Uncaptured CREATED session cannot process zero refund for " + existing.orderId);
-        }
-        yield escrowBalance.add(existing.orderAmount).subtract(checkedRefund);
-      }
+              "Uncaptured CREATED session cannot be refunded for " + existing.orderId);
       default ->
           throw new RuleViolationException("Unsupported refund status " + existing.status);
     };
@@ -411,9 +407,12 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
       }
       EscrowSessionStatus status = mapOrderStatus(order.getStatus());
       String txn = order.getTransactionId();
-      Money refunded = status == EscrowSessionStatus.REFUNDED ? order.getAmount() : Money.ZERO;
+      Money refunded =
+          status == EscrowSessionStatus.REFUNDED ? order.getRefundedAmount() : Money.ZERO;
       if (status == EscrowSessionStatus.PAID) {
         escrowBalance = escrowBalance.add(order.getAmount());
+      } else if (status == EscrowSessionStatus.REFUNDED) {
+        escrowBalance = escrowBalance.add(order.getAmount().subtract(refunded));
       }
       if (txn != null) {
         orderIdByTransactionId.put(txn, orderId);

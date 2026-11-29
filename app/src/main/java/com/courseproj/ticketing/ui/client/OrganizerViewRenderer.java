@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import androidx.appcompat.app.AlertDialog;
 import com.courseproj.ticketing.di.AppContainer;
 import com.courseproj.ticketing.dto.EventDraftCommand;
@@ -15,10 +14,11 @@ import com.courseproj.ticketing.model.EventDetail;
 import com.courseproj.ticketing.model.EventStatus;
 import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.PlatformRule;
-import com.courseproj.ticketing.model.UserAccount;
+import com.courseproj.ticketing.ui.common.UiForms;
 import com.courseproj.ticketing.ui.common.UiKit;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 
 /** Organizer dashboard view helper invoked by {@link ClientDashboardActivity}. */
@@ -54,7 +54,7 @@ final class OrganizerViewRenderer {
     ruleBanner.addView(UiKit.button(activity, "+ 新建活动草稿", v -> showDraftDialog(null)));
     root.addView(ruleBanner);
 
-    List<Event> events = c.database().eventRepository().findByOrganizerId(userId);
+    List<Event> events = c.eventService().listOrganizerEvents(userId);
     root.addView(UiKit.heading(activity, "我组织的活动 (" + events.size() + ")"));
     for (Event ev : events) {
       renderEventCard(c, ev);
@@ -86,14 +86,18 @@ final class OrganizerViewRenderer {
           UiKit.button(
               activity,
               "提交平台审核（固化当前费率）",
-              v -> runAction(() -> c.eventService().submitForAudit(userId, ev.getEventId()),
-                  "已提交平台审核")));
+              v ->
+                  runAction(
+                      () -> c.eventService().submitForAudit(userId, ev.getEventId()),
+                      "已提交平台审核")));
       card.addView(
           UiKit.button(
               activity,
               "撤回/取消草稿",
-              v -> runAction(() -> c.eventService().cancelEvent(userId, ev.getEventId(), c.now()),
-                  "已撤回取消")));
+              v ->
+                  runAction(
+                      () -> c.eventService().cancelEvent(userId, ev.getEventId(), c.now()),
+                      "已撤回取消")));
     } else if (ev.getStatus() == EventStatus.PUBLISHED) {
       renderPublishedActions(c, card, ev);
     }
@@ -113,128 +117,153 @@ final class OrganizerViewRenderer {
   private void renderPublishedActions(AppContainer c, LinearLayout card, Event ev) {
     card.addView(UiKit.button(activity, "免费扩容（可自定义座位数）", v -> showExpandDialog(ev)));
     card.addView(UiKit.button(activity, "推迟活动（可自定义小时数）", v -> showDelayDialog(ev)));
-    card.addView(
-        UiKit.button(
-            activity,
-            "测试违规修改已发布草稿/改价",
-            v -> showDraftDialog(ev)));
+    card.addView(UiKit.button(activity, "测试违规修改已发布草稿/改价", v -> showDraftDialog(ev)));
     card.addView(
         UiKit.button(
             activity,
             "取消活动并全额退款（含候补）",
-            v -> runAction(() -> c.eventService().cancelEvent(userId, ev.getEventId(), c.now()),
-                "活动已取消并执行全额退款")));
+            v ->
+                runAction(
+                    () -> c.eventService().cancelEvent(userId, ev.getEventId(), c.now()),
+                    "活动已取消并执行全额退款")));
     card.addView(UiKit.button(activity, "授权检票员账号", v -> showAssignInspectorDialog(ev)));
     card.addView(
         UiKit.button(
-            activity,
-            "推进至次日并执行到期批处理",
-            v -> runNextDayCleanup(c, ev)));
+            activity, "推进至次日并执行到期批处理", v -> confirmAndRunNextDayCleanup(c, ev)));
   }
 
   private void showDraftDialog(Event existing) {
-    ScrollView sv = new ScrollView(activity);
-    LinearLayout box = new LinearLayout(activity);
-    box.setOrientation(LinearLayout.VERTICAL);
-    int pad = UiKit.dp(activity, 16);
-    box.setPadding(pad, pad, pad, pad);
-    sv.addView(box);
-
-    EditText titleEt =
-        UiKit.input(activity, "活动标题", existing == null ? "春季摇滚夜" : existing.getTitle());
-    EditText priceEt =
-        UiKit.input(
-            activity,
-            "票价（元，可填 0/-10 测拦截）",
-            existing == null ? "150.00" : existing.getPrice().toString());
-    EditText capEt =
-        UiKit.input(
-            activity,
-            "总容量（可填 0 测拦截）",
-            existing == null ? "20" : String.valueOf(existing.getMaxCapacity()));
-    EditText startHrsEt = UiKit.input(activity, "距今多少小时后开演（如 120）", "120");
-    EditText saleHrsEt = UiKit.input(activity, "距今多少小时后开售（如 -1 或 24）", "-1");
-    EditText descEt =
-        UiKit.input(
-            activity,
-            "活动图文简介",
-            existing == null || existing.getDetail() == null
-                ? "现场演出简介"
-                : existing.getDetail().getDescription());
-    EditText consentEt =
-        UiKit.input(
-            activity,
-            "购票知情同意书（清空可测拦截）",
-            existing == null || existing.getDetail() == null
-                ? "本人同意退票手续费与入场检票规则"
-                : existing.getDetail().getInformedConsentText());
-    CheckBox realNameCb = new CheckBox(activity);
-    realNameCb.setText("要求活动实名购票");
-    realNameCb.setChecked(existing != null && existing.isRequireRealName());
-    EditText apiEt =
-        UiKit.input(
-            activity,
-            "第三方实名 HTTPS 端点",
-            existing == null || existing.getThirdPartyAuthApi().isEmpty()
-                ? "https://org-auth.mock/verify"
-                : existing.getThirdPartyAuthApi());
-
-    box.addView(titleEt);
-    box.addView(priceEt);
-    box.addView(capEt);
-    box.addView(startHrsEt);
-    box.addView(saleHrsEt);
-    box.addView(descEt);
-    box.addView(consentEt);
-    box.addView(realNameCb);
-    box.addView(apiEt);
-
-    DraftFormFields fields =
-        new DraftFormFields(
-            titleEt, priceEt, capEt, startHrsEt, saleHrsEt, descEt, consentEt, realNameCb, apiEt);
-
+    LocalDateTime now = UiKit.container(activity).now();
+    LinearLayout box = UiForms.dialogBox(activity);
+    DraftFormFields fields = buildDraftFormFields(existing, now, box);
     new AlertDialog.Builder(activity)
         .setTitle(existing == null ? "新建活动草稿" : "编辑活动 - " + existing.getStatus())
-        .setView(sv)
+        .setView(UiForms.wrapScroll(activity, box))
         .setPositiveButton("保存", (d, w) -> saveDraftFromDialog(existing, fields))
         .setNegativeButton("取消", null)
         .show();
   }
 
-  private record DraftFormFields(
-      EditText title,
-      EditText price,
-      EditText cap,
-      EditText startHrs,
-      EditText saleHrs,
+  private DraftFormFields buildDraftFormFields(
+      Event existing, LocalDateTime now, LinearLayout box) {
+    ScheduleInputs sched = buildScheduleInputs(existing, now);
+    ContentInputs content = buildContentInputs(existing);
+    for (android.view.View v :
+        List.of(
+            sched.title(),
+            sched.price(),
+            sched.cap(),
+            sched.startHrs(),
+            sched.saleHrs(),
+            content.desc(),
+            content.images(),
+            content.video(),
+            content.seat(),
+            content.consent(),
+            content.realName(),
+            content.api())) {
+      box.addView(v);
+    }
+    return new DraftFormFields(sched, content);
+  }
+
+  private ScheduleInputs buildScheduleInputs(Event existing, LocalDateTime now) {
+    long initStartHrs =
+        existing != null && existing.getEventTime() != null
+            ? Duration.between(now, existing.getEventTime()).toHours()
+            : 120L;
+    long initSaleHrs =
+        existing != null && existing.getSaleStartTime() != null
+            ? Duration.between(now, existing.getSaleStartTime()).toHours()
+            : -1L;
+    EditText titleEt =
+        UiKit.input(activity, "活动标题", existing == null ? "春季摇滚夜" : existing.getTitle());
+    EditText priceEt =
+        UiForms.signedDecimalInput(
+            activity,
+            "票价（元，可填 0/-10 测拦截）",
+            existing == null ? "150.00" : existing.getPrice().toString());
+    EditText capEt =
+        UiForms.signedIntInput(
+            activity,
+            "总容量（可填 0 测拦截）",
+            existing == null ? "20" : String.valueOf(existing.getMaxCapacity()));
+    EditText startHrsEt =
+        UiForms.signedIntInput(activity, "距今多少小时后开演（如 120）", String.valueOf(initStartHrs));
+    EditText saleHrsEt =
+        UiForms.signedIntInput(
+            activity, "距今多少小时后开售（如 -1 或 24）", String.valueOf(initSaleHrs));
+    return new ScheduleInputs(titleEt, priceEt, capEt, startHrsEt, saleHrsEt);
+  }
+
+  private ContentInputs buildContentInputs(Event existing) {
+    EventDetail det = existing == null ? null : existing.getDetail();
+    EditText descEt =
+        UiKit.input(activity, "活动文字详情介绍", det == null ? "现场演出图文视频详情介绍" : det.getDescription());
+    String imgInit =
+        det == null || det.getImageUrls().isEmpty()
+            ? "poster1.png,poster2.png"
+            : String.join(",", det.getImageUrls());
+    EditText imagesEt = UiKit.input(activity, "宣传图片（逗号分隔）", imgInit);
+    EditText videoEt =
+        UiKit.input(activity, "宣传视频 URL（选填）", det == null ? "" : det.getVideoUrl());
+    EditText seatEt =
+        UiKit.input(activity, "座位分配说明", det == null ? "主会场分区座位" : det.getSeatLayoutInfo());
+    EditText consentEt =
+        UiKit.input(
+            activity,
+            "购票知情同意书（清空可测拦截）",
+            det == null ? "本人同意退票手续费与入场检票规则" : det.getInformedConsentText());
+    CheckBox realNameCb =
+        UiForms.checkBox(activity, "要求活动实名购票", existing != null && existing.isRequireRealName());
+    String apiInit =
+        existing == null || existing.getThirdPartyAuthApi().isEmpty()
+            ? "https://org-auth.mock/verify"
+            : existing.getThirdPartyAuthApi();
+    EditText apiEt = UiKit.input(activity, "第三方实名 HTTPS 端点", apiInit);
+    return new ContentInputs(descEt, imagesEt, videoEt, seatEt, consentEt, realNameCb, apiEt);
+  }
+
+  private record ScheduleInputs(
+      EditText title, EditText price, EditText cap, EditText startHrs, EditText saleHrs) {}
+
+  private record ContentInputs(
       EditText desc,
+      EditText images,
+      EditText video,
+      EditText seat,
       EditText consent,
       CheckBox realName,
       EditText api) {}
+
+  private record DraftFormFields(ScheduleInputs schedule, ContentInputs content) {}
 
   private void saveDraftFromDialog(Event existing, DraftFormFields f) {
     try {
       AppContainer c = UiKit.container(activity);
       LocalDateTime now = c.now();
-      long eventHrs = Long.parseLong(UiKit.textOf(f.startHrs()));
-      long saleHrs = Long.parseLong(UiKit.textOf(f.saleHrs()));
-      int cap = Integer.parseInt(UiKit.textOf(f.cap()));
-      boolean requireRealName = f.realName().isChecked();
+      ScheduleInputs s = f.schedule();
+      ContentInputs ct = f.content();
+      long eventHrs = UiForms.parseLong(s.startHrs(), "开演小时偏移");
+      long saleHrs = UiForms.parseLong(s.saleHrs(), "开售小时偏移");
+      int cap = UiForms.parseInt(s.cap(), "总容量");
+      boolean requireRealName = ct.realName().isChecked();
+      List<String> imgs = parseCommaList(UiKit.textOf(ct.images()));
       EventDraftCommand cmd =
           new EventDraftCommand(
-              UiKit.textOf(f.title()),
-              now.plusHours(eventHrs),
-              now.plusHours(saleHrs),
-              Money.of(UiKit.textOf(f.price())),
+              UiKit.textOf(s.title()),
+              UiForms.plusHoursSafe(now, eventHrs, "开演时间"),
+              UiForms.plusHoursSafe(now, saleHrs, "开售时间"),
+              Money.of(UiForms.parseDecimal(s.price(), "票价").toPlainString()),
               cap,
               requireRealName,
-              requireRealName ? UiKit.textOf(f.api()) : "",
+              requireRealName ? UiKit.textOf(ct.api()) : "",
               new EventDetail(
-                  UiKit.textOf(f.desc()),
-                  List.of("poster.png"),
-                  "",
-                  UiKit.textOf(f.consent()),
-                  "主会场"));
+                  UiKit.textOf(ct.desc()),
+                  imgs,
+                  UiKit.textOf(ct.video()),
+                  UiKit.textOf(ct.consent()),
+                  UiKit.textOf(ct.seat())));
       if (existing == null) {
         c.eventService().createDraft(userId, cmd);
         UiKit.toast(activity, "草稿创建成功");
@@ -248,69 +277,108 @@ final class OrganizerViewRenderer {
     }
   }
 
+  private static List<String> parseCommaList(String raw) {
+    if (raw.isEmpty()) {
+      return List.of();
+    }
+    List<String> out = new ArrayList<>();
+    for (String part : raw.split(",")) {
+      String trimmed = part.trim();
+      if (!trimmed.isEmpty()) {
+        out.add(trimmed);
+      }
+    }
+    return out;
+  }
+
   private void showExpandDialog(Event ev) {
-    EditText seatsEt = UiKit.input(activity, "追加座位数（可填 0/-5 测拦截）", "5");
+    LinearLayout box = UiForms.dialogBox(activity);
+    EditText seatsEt = UiForms.signedIntInput(activity, "追加座位数（可填 0/-5 测拦截）", "5");
+    box.addView(seatsEt);
     new AlertDialog.Builder(activity)
         .setTitle("免费扩容 - " + ev.getTitle())
-        .setView(seatsEt)
+        .setView(box)
         .setPositiveButton(
             "确认扩容",
-            (d, w) -> runAction(() -> {
-              int seats = Integer.parseInt(UiKit.textOf(seatsEt));
-              AppContainer c = UiKit.container(activity);
-              c.eventService().expandCapacity(userId, ev.getEventId(), seats, c.now());
-            }, "扩容成功（免平台手续费）"))
+            (d, w) ->
+                runAction(
+                    () -> {
+                      int seats = UiForms.parseInt(seatsEt, "追加座位数");
+                      AppContainer c = UiKit.container(activity);
+                      c.eventService().expandCapacity(userId, ev.getEventId(), seats, c.now());
+                    },
+                    "扩容成功（免平台手续费）"))
         .setNegativeButton("取消", null)
         .show();
   }
 
   private void showDelayDialog(Event ev) {
-    EditText hoursEt = UiKit.input(activity, "推迟小时数（正数如 168，填负数测拦截）", "168");
+    LinearLayout box = UiForms.dialogBox(activity);
+    EditText hoursEt =
+        UiForms.signedIntInput(activity, "推迟小时数（正数如 168，填负数测拦截）", "168");
+    box.addView(hoursEt);
     new AlertDialog.Builder(activity)
         .setTitle("推迟活动 - " + ev.getTitle())
-        .setView(hoursEt)
+        .setView(box)
         .setPositiveButton(
             "确认推迟",
-            (d, w) -> runAction(() -> {
-              long hours = Long.parseLong(UiKit.textOf(hoursEt));
-              AppContainer c = UiKit.container(activity);
-              c.eventService()
-                  .delayEvent(userId, ev.getEventId(), ev.getEventTime().plusHours(hours), c.now());
-            }, "活动已推迟，已开启参与者免责全退通道"))
+            (d, w) ->
+                runAction(
+                    () -> {
+                      long hours = UiForms.parseLong(hoursEt, "推迟小时数");
+                      AppContainer c = UiKit.container(activity);
+                      LocalDateTime nextTime =
+                          UiForms.plusHoursSafe(ev.getEventTime(), hours, "推迟后举办时间");
+                      c.eventService().delayEvent(userId, ev.getEventId(), nextTime, c.now());
+                    },
+                    "活动已推迟，已开启参与者免责全退通道"))
         .setNegativeButton("取消", null)
         .show();
   }
 
   private void showAssignInspectorDialog(Event ev) {
+    LinearLayout box = UiForms.dialogBox(activity);
     EditText nameEt = UiKit.input(activity, "检票员用户名", AppContainer.DEMO_SCANNER_USER);
+    box.addView(nameEt);
     new AlertDialog.Builder(activity)
         .setTitle("授权检票员 - " + ev.getTitle())
-        .setView(nameEt)
+        .setView(box)
         .setPositiveButton(
             "授权",
-            (d, w) -> runAction(() -> {
-              AppContainer c = UiKit.container(activity);
-              String targetName = UiKit.textOf(nameEt);
-              UserAccount account =
-                  c.database()
-                      .userRepository()
-                      .findByUsername(targetName)
-                      .orElseThrow(() -> new IllegalArgumentException("未找到账号: " + targetName));
-              c.eventService().assignInspector(userId, ev.getEventId(), account.getUserId());
-            }, "检票员授权成功"))
+            (d, w) ->
+                runAction(
+                    () -> {
+                      AppContainer c = UiKit.container(activity);
+                      c.eventService()
+                          .assignInspectorByUsername(userId, ev.getEventId(), UiKit.textOf(nameEt));
+                    },
+                    "检票员授权成功"))
         .setNegativeButton("取消", null)
         .show();
   }
 
-  private void runNextDayCleanup(AppContainer c, Event ev) {
-    runAction(() -> {
-      LocalDateTime target = ev.getEventTime().plusDays(1).toLocalDate().atTime(10, 0);
-      if (c.now().isBefore(target)) {
-        c.clock().advance(Duration.between(c.now(), target));
-      }
-      String summary = c.runDeadlineCleanup(ev.getEventId(), c.now());
-      UiKit.alert(activity, "到期批处理完成（时钟已同步推进）", summary);
-    }, "已完结场次并清理到期票与候补");
+  private void confirmAndRunNextDayCleanup(AppContainer c, Event ev) {
+    LocalDateTime target = ev.getEventTime().plusDays(1).toLocalDate().atTime(10, 0);
+    new AlertDialog.Builder(activity)
+        .setTitle("推进共享时钟并执行到期批处理")
+        .setMessage(
+            "将共享业务时钟推进至 "
+                + UiKit.formatTime(target)
+                + "，并对所有已过检票日的场次统一执行超时关单、候补全退与缺席票过期完结？")
+        .setPositiveButton(
+            "确认执行",
+            (d, w) ->
+                runAction(
+                    () -> {
+                      if (c.now().isBefore(target)) {
+                        c.clock().advance(Duration.between(c.now(), target));
+                      }
+                      String summary = c.runAllDueDeadlineCleanups(c.now());
+                      UiKit.alert(activity, "到期批处理完成", summary);
+                    },
+                    "已完成到期场次批处理"))
+        .setNegativeButton("取消", null)
+        .show();
   }
 
   private void showReadOnlyComments(String eventId, String title) {
@@ -320,7 +388,8 @@ final class OrganizerViewRenderer {
       sb.append("暂无评论。");
     } else {
       for (Comment cm : list) {
-        sb.append(cm.getAuthorUsername()).append(": ").append(cm.getContent()).append("\n");
+        sb.append("[").append(cm.getAuthorUsername()).append("] ").append(cm.getContent())
+            .append("\n");
       }
     }
     UiKit.alert(activity, "活动评论区（只读） - " + title, sb.toString());

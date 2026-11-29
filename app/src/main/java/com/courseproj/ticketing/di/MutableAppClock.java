@@ -1,5 +1,6 @@
 package com.courseproj.ticketing.di;
 
+import com.courseproj.ticketing.exception.ValidationException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -8,8 +9,9 @@ import java.time.ZoneId;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Thread-safe adjustable application clock defaulting to system wall-clock time while allowing
- * manual acceptance testers to advance simulated time across timeouts, event days, and deadlines.
+ * Thread-safe monotonic forward-adjustable application clock defaulting to system wall-clock time
+ * while allowing manual acceptance testers to advance simulated time across timeouts, event days,
+ * and post-event deadlines without backward causal rewind.
  */
 public final class MutableAppClock extends Clock {
   private final ZoneId zone;
@@ -20,6 +22,9 @@ public final class MutableAppClock extends Clock {
   }
 
   public MutableAppClock(ZoneId zone) {
+    if (zone == null) {
+      throw new ValidationException("zone must not be null");
+    }
     this.zone = zone;
   }
 
@@ -44,11 +49,16 @@ public final class MutableAppClock extends Clock {
     return LocalDateTime.now(this);
   }
 
+  /** Advances simulated time strictly forward (non-negative delta). */
   public void advance(Duration delta) {
+    if (delta == null || delta.isNegative()) {
+      throw new ValidationException("Clock advance delta must be non-negative");
+    }
     offset.updateAndGet(current -> current.plus(delta));
   }
 
-  public void resetToSystemTime() {
+  /** Package-private reset invoked exclusively alongside storage wipe in {@link AppContainer}. */
+  void resetToSystemTime() {
     offset.set(Duration.ZERO);
   }
 

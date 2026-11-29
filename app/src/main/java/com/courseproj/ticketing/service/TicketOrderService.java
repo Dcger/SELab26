@@ -23,10 +23,12 @@ import com.courseproj.ticketing.model.OrderStatus;
 import com.courseproj.ticketing.model.Ticket;
 import com.courseproj.ticketing.model.TicketStatus;
 import com.courseproj.ticketing.model.UserRole;
+import com.courseproj.ticketing.model.WaitlistEntry;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Coordinates reservations, escrow callbacks and refunds under the shared escrow and DB locks. */
@@ -139,6 +141,7 @@ public class TicketOrderService {
   }
 
   public int sweepExpiredOrders(LocalDateTime now) {
+    requireNonNull(now, "now");
     return waitlists.withEscrow(() -> {
       int closed = 0;
       for (Order order : db.orderRepository().findExpiredPendingOrders(now)) {
@@ -213,8 +216,9 @@ public class TicketOrderService {
       Money fee = db.settlementRepository().getCurrentRule().calculateRefundFee(
           ticket.getPaidAmount(), ChronoUnit.HOURS.between(now, event.getEventTime()),
           event.isDelayed());
-      refundEscrow(order, ticket.getPaidAmount().subtract(fee));
-      order.markPaidOrderRefunded();
+      Money refundAmount = ticket.getPaidAmount().subtract(fee);
+      refundEscrow(order, refundAmount);
+      order.markPaidOrderRefunded(refundAmount);
       db.orderRepository().save(order);
       ticket.transitState(TicketStatus.REFUNDED);
       db.ticketRepository().save(ticket);
@@ -228,6 +232,20 @@ public class TicketOrderService {
 
   public List<Ticket> listParticipantTickets(String participantUserId) {
     return db.ticketRepository().findByUserId(participantId(participantUserId));
+  }
+
+  /** Lists all open PENDING orders belonging to the authenticated participant across all events. */
+  public List<Order> listParticipantPendingOrders(String participantUserId) {
+    return db.orderRepository().findByUserAndStatus(
+        participantId(participantUserId), OrderStatus.PENDING);
+  }
+
+  /** Finds the authenticated participant's active WAITING waitlist entry for an event, if any. */
+  public Optional<WaitlistEntry> findParticipantActiveWaitlist(
+      String participantUserId, String eventId) {
+    String buyer = participantId(participantUserId);
+    String cleanEventId = requireNonBlank(eventId, "eventId");
+    return db.waitlistRepository().findActiveByUserAndEvent(buyer, cleanEventId);
   }
 
   private String participantId(String id) {

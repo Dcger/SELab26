@@ -1,7 +1,6 @@
 package com.courseproj.ticketing.ui.scanner;
 
 import android.os.Bundle;
-import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Spinner;
@@ -10,10 +9,7 @@ import androidx.appcompat.app.AppCompatActivity;
 import com.courseproj.ticketing.di.AppContainer;
 import com.courseproj.ticketing.dto.CheckInResultDto;
 import com.courseproj.ticketing.model.Event;
-import com.courseproj.ticketing.model.EventStatus;
-import com.courseproj.ticketing.model.Inspector;
-import com.courseproj.ticketing.model.Ticket;
-import com.courseproj.ticketing.model.TicketStatus;
+import com.courseproj.ticketing.ui.common.UiForms;
 import com.courseproj.ticketing.ui.common.UiKit;
 import java.util.ArrayList;
 import java.util.List;
@@ -40,9 +36,8 @@ public class ScannerTerminalActivity extends AppCompatActivity {
       finish();
       return;
     }
-    setTitle("现场检票终端 - " + username);
-    root = UiKit.createScrollableRoot(this);
-    render();
+    String title = "现场检票终端 - " + (username == null ? "" : username);
+    root = UiKit.createScreenRoot(this, title, true);
   }
 
   @Override
@@ -56,53 +51,51 @@ public class ScannerTerminalActivity extends AppCompatActivity {
   private void render() {
     String prevQr = qrInput == null ? "" : UiKit.textOf(qrInput);
     String prevRes = resultView == null ? "等待检票..." : resultView.getText().toString();
+    int prevIdx = eventSpinner == null ? 0 : eventSpinner.getSelectedItemPosition();
+
     root.removeAllViews();
     UiKit.addClockBanner(this, root, this::render);
 
     LinearLayout card = UiKit.card(this);
     card.addView(UiKit.heading(this, "选择已授权场次"));
-    eventSpinner = new Spinner(this);
+    List<String> labels = loadAuthorizedEventLabels();
+    eventSpinner = UiForms.spinner(this, labels);
+    if (prevIdx >= 0 && prevIdx < labels.size()) {
+      eventSpinner.setSelection(prevIdx);
+    }
     card.addView(eventSpinner);
 
     card.addView(UiKit.heading(this, "输入或粘贴门票二维码"));
     qrInput = UiKit.input(this, "粘贴二维码字符串", prevQr);
     card.addView(qrInput);
     card.addView(UiKit.button(this, "核验入场（单次有效，零隐私返回）", v -> performScan()));
-    card.addView(UiKit.button(this, "填入本场待核验票码（测试快捷）", v -> fillQr(false)));
-    card.addView(UiKit.button(this, "填入其他场次票码（测跨场隔离）", v -> fillQr(true)));
+    card.addView(UiKit.button(this, "填入本场待核验票码（授权范围内快捷测试）", v -> fillQr(false)));
+    card.addView(UiKit.button(this, "填入另一已授权场次票码（测跨场隔离）", v -> fillQr(true)));
     card.addView(UiKit.button(this, "刷新授权场次", v -> render()));
 
     resultView = UiKit.body(this, prevRes);
     card.addView(resultView);
     root.addView(card);
-    loadAuthorizedEvents();
   }
 
-  private void loadAuthorizedEvents() {
+  private List<String> loadAuthorizedEventLabels() {
     AppContainer c = UiKit.container(this);
     eventIds.clear();
     List<String> labels = new ArrayList<>();
-    Optional<Inspector> insp = c.database().userRepository().findInspectorById(userId);
-    if (insp.isPresent()) {
-      for (String eid : insp.get().getAuthorizedEventIds()) {
-        Optional<Event> ev = c.database().eventRepository().findById(eid);
-        if (ev.isPresent()) {
-          eventIds.add(eid);
-          labels.add(
-              ev.get().getTitle()
-                  + " ["
-                  + ev.get().getStatus()
-                  + " | "
-                  + UiKit.formatTime(ev.get().getEventTime())
-                  + "]");
-        }
-      }
+    for (Event ev : c.checkInService().listAuthorizedEvents(userId)) {
+      eventIds.add(ev.getEventId());
+      labels.add(
+          ev.getTitle()
+              + " ["
+              + ev.getStatus()
+              + " | "
+              + UiKit.formatTime(ev.getEventTime())
+              + "]");
     }
     if (labels.isEmpty()) {
       labels.add("（暂无授权场次，请先由组织方授权）");
     }
-    eventSpinner.setAdapter(
-        new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
+    return labels;
   }
 
   private void performScan() {
@@ -115,45 +108,44 @@ public class ScannerTerminalActivity extends AppCompatActivity {
     try {
       CheckInResultDto res =
           c.checkInService().scanAndVerify(userId, selectedEventId, UiKit.textOf(qrInput), c.now());
-      String text =
+      String outcome =
           res.isValid()
               ? "核验通过 [VALID]\n票号: " + res.getTicketId() + "\n座位: " + res.getSeatNumber()
               : "核验拒绝 [" + res.getMessage() + "]（非当日/跨场次/重复扫码/伪造码）";
-      resultView.setText(text);
+      resultView.setText(outcome);
     } catch (RuntimeException ex) {
-      resultView.setText("异常拦截: " + ex.getMessage());
+      String intercepted = "异常拦截：" + ex.getMessage();
+      resultView.setText(intercepted);
     }
   }
 
-  private void fillQr(boolean fromOtherEvent) {
+  private void fillQr(boolean fromOtherAuthorizedEvent) {
     if (eventIds.isEmpty()) {
+      UiKit.toast(this, "当前检票员暂无授权场次");
       return;
     }
     String selectedEventId = eventIds.get(eventSpinner.getSelectedItemPosition());
     AppContainer c = UiKit.container(this);
-    if (!fromOtherEvent) {
-      if (fillUnusedFromEvent(c, selectedEventId)) {
-        return;
+    if (!fromOtherAuthorizedEvent) {
+      Optional<String> qr = c.checkInService().sampleAuthorizedUnusedQr(userId, selectedEventId);
+      if (qr.isPresent()) {
+        qrInput.setText(qr.get());
+        UiKit.toast(this, "已填入本场待核验票码");
+      } else {
+        UiKit.toast(this, "本场暂无 UNUSED 状态门票");
       }
-      UiKit.toast(this, "本场暂无 UNUSED 状态门票");
       return;
     }
-    for (Event ev : c.database().eventRepository().findByStatus(EventStatus.PUBLISHED)) {
-      if (!ev.getEventId().equals(selectedEventId) && fillUnusedFromEvent(c, ev.getEventId())) {
-        return;
+    for (String candidateEventId : eventIds) {
+      if (!candidateEventId.equals(selectedEventId)) {
+        Optional<String> qr = c.checkInService().sampleAuthorizedUnusedQr(userId, candidateEventId);
+        if (qr.isPresent()) {
+          qrInput.setText(qr.get());
+          UiKit.toast(this, "已填入另一已授权场次的真实票码");
+          return;
+        }
       }
     }
-    UiKit.toast(this, "其他场次暂无 UNUSED 状态门票");
-  }
-
-  private boolean fillUnusedFromEvent(AppContainer c, String eventId) {
-    for (Ticket t : c.database().ticketRepository().findByEventId(eventId)) {
-      if (t.getStatus() == TicketStatus.UNUSED && t.getQrCode() != null) {
-        qrInput.setText(t.getQrCode());
-        UiKit.toast(this, "已填入票码（座位 " + t.getSeatNumber() + "）");
-        return true;
-      }
-    }
-    return false;
+    UiKit.toast(this, "其他已授权场次暂无 UNUSED 门票（可从参与者页复制票码粘贴测试）");
   }
 }

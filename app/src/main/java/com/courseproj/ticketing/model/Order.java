@@ -21,6 +21,7 @@ public class Order {
   private OrderStatus status;
   private final LocalDateTime expiresAt;
   private String transactionId;
+  private Money refundedAmount;
   private final LocalDateTime createdAt;
 
   /**
@@ -56,6 +57,7 @@ public class Order {
     if (!this.expiresAt.isAfter(this.createdAt)) {
       throw new ValidationException("Order expiresAt must be strictly after createdAt");
     }
+    this.refundedAmount = Money.ZERO;
     this.status = OrderStatus.PENDING;
   }
 
@@ -76,7 +78,23 @@ public class Order {
       throw new ValidationException(
           "Order in status " + persistedStatus + " must not carry a payment transactionId");
     }
+    this.refundedAmount = resolvePersistedRefundedAmount(persistedStatus, state.refundedAmount);
     this.status = persistedStatus;
+  }
+
+  private Money resolvePersistedRefundedAmount(OrderStatus persistedStatus, Money candidate) {
+    if (persistedStatus == OrderStatus.REFUNDED) {
+      Money effective = candidate == null ? this.amount : candidate;
+      if (effective.isNegative() || effective.compareTo(this.amount) > 0) {
+        throw new ValidationException("Persisted refundedAmount must be within [0, amount]");
+      }
+      return effective;
+    }
+    if (candidate != null && !candidate.isZero()) {
+      throw new ValidationException(
+          "Order in status " + persistedStatus + " must not carry a positive refundedAmount");
+    }
+    return Money.ZERO;
   }
 
   /**
@@ -106,6 +124,7 @@ public class Order {
         .createdAt(this.createdAt)
         .expiresAt(this.expiresAt)
         .transactionId(this.transactionId)
+        .refundedAmount(this.status == OrderStatus.REFUNDED ? this.refundedAmount : null)
         .build();
   }
 
@@ -170,16 +189,38 @@ public class Order {
   }
 
   /**
-   * Marks an already-PAID order as REFUNDED while preserving its original payment transaction ID.
+   * Marks an already-PAID order as REFUNDED for 100% full amount while preserving its original
+   * payment transaction ID.
    */
   public void markPaidOrderRefunded() {
-    markRefunded(null);
+    markPaidOrderRefunded(this.amount);
+  }
+
+  /**
+   * Marks an already-PAID order as REFUNDED with the exact refunded amount (after deducting any
+   * tiered handling fee) while preserving its original payment transaction ID.
+   *
+   * @param actualRefundedAmount exact amount returned to the buyer in [0, amount]
+   */
+  public void markPaidOrderRefunded(Money actualRefundedAmount) {
+    Money checkedRefund = requireNonNull(actualRefundedAmount, "actualRefundedAmount");
+    if (checkedRefund.isNegative() || checkedRefund.compareTo(this.amount) > 0) {
+      throw new ValidationException(
+          "actualRefundedAmount must be within [0, " + this.amount + "]");
+    }
+    if (this.status != OrderStatus.PAID) {
+      throw new InvalidStateTransitionException(
+          "Cannot mark PAID order refunded from status " + this.status);
+    }
+    requireNonBlank(this.transactionId, "existingTransactionId");
+    this.refundedAmount = checkedRefund;
+    this.status = OrderStatus.REFUNDED;
   }
 
   /**
    * Transitions a PAID order (preserving original transactionId) or a CLOSED order receiving a
    * late payment callback (requiring a non-blank {@code lateTransactionId}, Corner Case #11) to
-   * REFUNDED.
+   * REFUNDED with 100% full refund.
    *
    * @param lateTransactionId required non-blank transaction ID when transitioning from CLOSED;
    *     must be null/blank or match existing transactionId when transitioning from PAID
@@ -192,6 +233,7 @@ public class Order {
         throw new ValidationException(
             "Cannot overwrite existing transactionId on PAID order " + this.orderId);
       }
+      this.refundedAmount = this.amount;
       this.status = OrderStatus.REFUNDED;
       return;
     }
@@ -201,6 +243,7 @@ public class Order {
             "Unpaid CLOSED order cannot transition to REFUNDED without lateTransactionId");
       }
       this.transactionId = cleanLateTxn;
+      this.refundedAmount = this.amount;
       this.status = OrderStatus.REFUNDED;
       return;
     }
@@ -240,6 +283,10 @@ public class Order {
     return transactionId;
   }
 
+  public Money getRefundedAmount() {
+    return refundedAmount;
+  }
+
   public LocalDateTime getCreatedAt() {
     return createdAt;
   }
@@ -271,6 +318,7 @@ public class Order {
     private final LocalDateTime createdAt;
     private final LocalDateTime expiresAt;
     private final String transactionId;
+    private final Money refundedAmount;
 
     private PersistedState(Builder builder) {
       this.orderId = builder.orderId;
@@ -282,6 +330,7 @@ public class Order {
       this.createdAt = builder.createdAt;
       this.expiresAt = builder.expiresAt;
       this.transactionId = builder.transactionId;
+      this.refundedAmount = builder.refundedAmount;
     }
 
     public static Builder builder() {
@@ -299,6 +348,7 @@ public class Order {
       private LocalDateTime createdAt;
       private LocalDateTime expiresAt;
       private String transactionId;
+      private Money refundedAmount;
 
       private Builder() {}
 
@@ -344,6 +394,11 @@ public class Order {
 
       public Builder transactionId(String value) {
         this.transactionId = value;
+        return this;
+      }
+
+      public Builder refundedAmount(Money value) {
+        this.refundedAmount = value;
         return this;
       }
 

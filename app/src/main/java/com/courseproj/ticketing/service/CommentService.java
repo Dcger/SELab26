@@ -1,5 +1,6 @@
 package com.courseproj.ticketing.service;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 
 import com.courseproj.ticketing.exception.RuleViolationException;
@@ -45,6 +46,10 @@ public class CommentService {
   }
 
   public List<Comment> listComments(String eventId) {
-    return db.commentRepository().findByEventId(eventId);
+    String cleanEventId = requireNonBlank(eventId, "eventId");
+    db.eventRepository()
+        .findById(cleanEventId)
+        .orElseThrow(() -> new ValidationException("Event not found"));
+    return db.commentRepository().findByEventId(cleanEventId);
   }
 }

@@ -1,5 +1,7 @@
 package com.courseproj.ticketing.service;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 
 import com.courseproj.ticketing.dto.EventDraftCommand;
@@ -24,6 +26,7 @@ import com.courseproj.ticketing.model.UserRole;
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -71,8 +74,12 @@ public class EventService {
     return db.transactionManager().executeInTransaction(() -> {
       Organizer actor = organizer(organizerUserId);
       Event event = ownedEvent(actor, eventId);
+      LocalDateTime now = LocalDateTime.now(clock);
+      if (event.getEventTime() != null && !event.getEventTime().isAfter(now)) {
+        throw new ValidationException("eventTime must be strictly in the future on submission");
+      }
       event.submitForReview(db.settlementRepository().getCurrentRule());
-      return save(event, actor, AuditAction.EVENT_SUBMIT, LocalDateTime.now(clock));
+      return save(event, actor, AuditAction.EVENT_SUBMIT, now);
     });
   }
 
@@ -80,14 +87,46 @@ public class EventService {
     return db.transactionManager().executeInTransaction(() -> {
       var admin = auth.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
       Event event = waitlists.event(eventId);
+      LocalDateTime now = LocalDateTime.now(clock);
+      if (approved && (event.getEventTime() == null || !event.getEventTime().isAfter(now))) {
+        throw new RuleViolationException(
+            "Cannot approve and publish an event whose eventTime has already passed");
+      }
       event.transitStatus(approved ? EventStatus.PUBLISHED : EventStatus.REJECTED);
-      return save(event, admin, AuditAction.EVENT_AUDIT, LocalDateTime.now(clock));
+      return save(event, admin, AuditAction.EVENT_AUDIT, now);
     });
   }
 
   public List<ParticipantEventView> searchEventsForParticipant(EventSearchCriteria criteria) {
     return db.eventRepository().searchPublished(criteria).stream()
         .map(ParticipantEventView::fromEvent).collect(Collectors.toList());
+  }
+
+  /** Lists concluded FINISHED events as desensitized views for post-event comment browsing. */
+  public List<ParticipantEventView> listFinishedEventsForParticipant() {
+    return db.eventRepository().findByStatus(EventStatus.FINISHED).stream()
+        .map(ParticipantEventView::fromEvent).collect(Collectors.toList());
+  }
+
+  /** Resolves an event's public title without exposing organizer or inventory counts. */
+  public Optional<String> findEventTitle(String eventId) {
+    String cleanId = optionalTrimmed(eventId);
+    if (cleanId.isEmpty()) {
+      return Optional.empty();
+    }
+    return db.eventRepository().findById(cleanId).map(Event::getTitle);
+  }
+
+  /** Lists all events owned by the authenticated ORGANIZER account. */
+  public List<Event> listOrganizerEvents(String organizerUserId) {
+    Organizer actor = organizer(organizerUserId);
+    return db.eventRepository().findByOrganizerId(actor.getUserId());
+  }
+
+  /** Lists events in a given status for an authenticated ADMIN account. */
+  public List<Event> listEventsByStatusForAdmin(String adminUserId, EventStatus status) {
+    auth.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
+    return db.eventRepository().findByStatus(requireNonNull(status, "status"));
   }
 
   public Event delayEvent(
@@ -150,6 +189,18 @@ public class EventService {
       audit(event, actor, AuditAction.INSPECTOR_ASSIGN, LocalDateTime.now(clock),
           inspector.getUserId());
     });
+  }
+
+  /** Grants event check-in authorization by resolving an inspector's unique username. */
+  public void assignInspectorByUsername(
+      String organizerUserId, String eventId, String inspectorUsername) {
+    String cleanUsername = requireNonBlank(inspectorUsername, "inspectorUsername");
+    UserAccount target =
+        db.userRepository()
+            .findByUsername(cleanUsername)
+            .orElseThrow(
+                () -> new ValidationException("Inspector account not found: " + cleanUsername));
+    assignInspector(organizerUserId, eventId, target.getUserId());
   }
 
   private void assertNoCheckedInOrExpiredTickets(String eventId) {

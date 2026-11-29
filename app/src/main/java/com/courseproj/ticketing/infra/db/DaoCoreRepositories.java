@@ -302,6 +302,25 @@ final class DaoCoreRepositories {
             return Collections.unmodifiableList(expired);
           });
     }
+
+    @Override
+    public List<Order> findByUserAndStatus(String userId, OrderStatus status) {
+      requireNonNull(status, "status");
+      String cleanUser = optionalTrimmed(userId);
+      if (cleanUser.isEmpty()) {
+        return Collections.emptyList();
+      }
+      return withLock(
+          lock,
+          () ->
+              mapEntities(
+                  orderDao.findByUserAndStatus(cleanUser, status.name()), EntityMappers::toDomain));
+    }
+
+    @Override
+    public List<Order> findAll() {
+      return withLock(lock, () -> mapEntities(orderDao.findAll(), EntityMappers::toDomain));
+    }
   }
 
   static final class DaoTicketRepository implements TicketRepository {

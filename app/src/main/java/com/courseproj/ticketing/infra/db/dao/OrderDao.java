@@ -37,4 +37,12 @@ public interface OrderDao {
 
   @Query("SELECT * FROM orders WHERE status = :pendingStatus ORDER BY expires_at ASC, order_id ASC")
   List<OrderEntity> findAllByStatus(String pendingStatus);
+
+  @Query(
+      "SELECT * FROM orders WHERE user_id = :userId AND status = :status "
+          + "ORDER BY created_at ASC, order_id ASC")
+  List<OrderEntity> findByUserAndStatus(String userId, String status);
+
+  @Query("SELECT * FROM orders ORDER BY created_at ASC, order_id ASC")
+  List<OrderEntity> findAll();
 }

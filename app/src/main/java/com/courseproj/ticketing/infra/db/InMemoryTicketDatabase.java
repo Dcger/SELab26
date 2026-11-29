@@ -77,6 +77,10 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
       Map<String, E> saved = new LinkedHashMap<>(rows);
       return () -> rows = saved;
     }
+
+    void clear() {
+      rows.clear();
+    }
   }
 
   private int txDepth;
@@ -164,6 +168,23 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
   private void restoreRootSnapshot() {
     rootSnapshot.forEach(Runnable::run);
     activeRuleRow = rootRuleSnapshot;
+  }
+
+  /** Clears all in-memory tables and active rule slot (mirrors Room clearAllTables). */
+  public void clearAll() {
+    transactionManager()
+        .runInTransaction(
+            () -> {
+              users.clear();
+              events.clear();
+              orders.clear();
+              tickets.clear();
+              waitlists.clear();
+              comments.clear();
+              settlements.clear();
+              auditLogs.clear();
+              activeRuleRow = null;
+            });
   }
 
   @Override
@@ -279,6 +300,22 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
       return ordered(
           row -> row.status.equals(pendingStatus),
           Comparator.comparing((OrderEntity row) -> row.expiresAt)
+              .thenComparing((OrderEntity row) -> row.orderId));
+    }
+
+    @Override
+    public List<OrderEntity> findByUserAndStatus(String userId, String status) {
+      return ordered(
+          row -> row.userId.equals(userId) && row.status.equals(status),
+          Comparator.comparing((OrderEntity row) -> row.createdAt)
+              .thenComparing((OrderEntity row) -> row.orderId));
+    }
+
+    @Override
+    public List<OrderEntity> findAll() {
+      return ordered(
+          row -> true,
+          Comparator.comparing((OrderEntity row) -> row.createdAt)
               .thenComparing((OrderEntity row) -> row.orderId));
     }
   }

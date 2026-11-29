@@ -24,6 +24,10 @@ final class PersistenceMutationGuards {
   }
 
   static void verifyUserUpdateMonotonicity(UserEntity candidate, UserEntity existing) {
+    if (!existing.username.equals(candidate.username)) {
+      throw new RuleViolationException(
+          "Cannot alter username of existing user " + candidate.userId);
+    }
     if (!existing.role.equals(candidate.role)) {
       throw new RuleViolationException(
           "Cannot alter RBAC role of existing user " + candidate.userId);
@@ -71,6 +75,11 @@ final class PersistenceMutationGuards {
     if (!isAllowedOrderTransition(prevStatus, nextStatus)) {
       throw new InvalidStateTransitionException(
           "Illegal persisted order transition from " + prevStatus + " to " + nextStatus);
+    }
+    if (prevStatus == OrderStatus.REFUNDED
+        && !Objects.equals(existing.refundedAmount, candidate.refundedAmount)) {
+      throw new RuleViolationException(
+          "Persisted refundedAmount cannot be altered on order " + candidate.orderId);
     }
   }
 

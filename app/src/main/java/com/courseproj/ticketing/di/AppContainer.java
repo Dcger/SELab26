@@ -12,11 +12,9 @@ import com.courseproj.ticketing.model.EventDetail;
 import com.courseproj.ticketing.model.EventStatus;
 import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.Order;
-import com.courseproj.ticketing.model.OrderStatus;
 import com.courseproj.ticketing.model.PlatformRule;
 import com.courseproj.ticketing.model.UserAccount;
 import com.courseproj.ticketing.model.UserRole;
-import com.courseproj.ticketing.model.WaitlistEntry;
 import com.courseproj.ticketing.service.AuthService;
 import com.courseproj.ticketing.service.CheckInService;
 import com.courseproj.ticketing.service.CommentService;
@@ -25,13 +23,12 @@ import com.courseproj.ticketing.service.SettlementService;
 import com.courseproj.ticketing.service.TicketOrderService;
 import com.courseproj.ticketing.service.WaitlistService;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
+import java.time.LocalTime;
 import java.util.List;
-import java.util.Optional;
 
 /**
  * Standalone application dependency container wiring Room SQLite repositories, rehydrated escrow
- * gateway, adjustable test clock, business services, and idempotent demo seed data.
+ * gateway, monotonic forward-adjustable test clock, business services, and self-healing demo seed.
  */
 public class AppContainer {
   public static final String DEMO_ADMIN_USER = "admin";
@@ -94,36 +91,41 @@ public class AppContainer {
   }
 
   /**
-   * Restores in-memory escrow sessions from all persisted SQLite orders so refunds, cancellations,
-   * and timeout sweeps remain functional across process restarts.
+   * Restores in-memory escrow sessions and retained refund-fee balances from all persisted orders
+   * in a single pass so refunds, cancellations, and sweeps remain exact across process restarts.
    */
   public final void rehydrateEscrowGateway() {
-    for (EventStatus eventStatus : EventStatus.values()) {
-      for (Event ev : db.eventRepository().findByStatus(eventStatus)) {
-        for (OrderStatus orderStatus : OrderStatus.values()) {
-          for (Order order :
-              db.orderRepository().findByEventAndStatus(ev.getEventId(), orderStatus)) {
-            paymentGateway.rehydrateOrderSession(order);
-          }
-        }
-      }
+    for (Order order : db.orderRepository().findAll()) {
+      paymentGateway.rehydrateOrderSession(order);
     }
   }
 
-  /** Computes a same-calendar-day future show time that never crosses midnight after 21:00. */
+  /** Computes a same-calendar-day show time guaranteed never to cross midnight. */
   public static LocalDateTime computeSameDayShowTime(LocalDateTime now) {
     LocalDateTime lateTonight = now.toLocalDate().atTime(23, 55);
     if (now.isBefore(lateTonight)) {
       return lateTonight;
     }
     LocalDateTime endOfDay = now.toLocalDate().atTime(23, 59, 59);
-    return now.isBefore(endOfDay) ? endOfDay : now.plusSeconds(1);
+    if (now.isBefore(endOfDay)) {
+      return endOfDay;
+    }
+    return now.toLocalDate().atTime(LocalTime.MAX);
   }
 
-  /** Seeds idempotent demo accounts, events, and a sample ticket on first launch. */
+  /**
+   * Seeds demo accounts, rules, events, and a sample ticket on first launch, automatically
+   * recovering if a previous first-launch seed was interrupted halfway.
+   */
   public void seedDemoDataIfEmpty() {
-    if (db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()) {
+    if (isDemoSeedComplete()) {
       return;
+    }
+    if (db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()) {
+      if (clearStorageAction != null) {
+        clearStorageAction.run();
+      }
+      paymentGateway.clearAllSessions();
     }
     LocalDateTime now = clock.now();
     UserAccount admin =
@@ -143,6 +145,24 @@ public class AppContainer {
 
     settlementService.configureRules(admin.getUserId(), PlatformRule.defaultRule(now));
     seedSampleEvents(admin, org, buyer, scanner, now);
+  }
+
+  private boolean isDemoSeedComplete() {
+    boolean allUsersPresent =
+        db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()
+            && db.userRepository().findByUsername(DEMO_ORG_USER).isPresent()
+            && db.userRepository().findByUsername(DEMO_BUYER_USER).isPresent()
+            && db.userRepository().findByUsername(DEMO_BUYER2_USER).isPresent()
+            && db.userRepository().findByUsername(DEMO_SCANNER_USER).isPresent();
+    if (!allUsersPresent) {
+      return false;
+    }
+    for (EventStatus status : EventStatus.values()) {
+      if (!db.eventRepository().findByStatus(status).isEmpty()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private void seedSampleEvents(
@@ -249,8 +269,8 @@ public class AppContainer {
   }
 
   /**
-   * Executes coordinated post-deadline cleanup for an event: sweeps expired pending orders,
-   * refunds unfilled waitlists, and expires unchecked tickets / finishes the event.
+   * Executes coordinated post-deadline cleanup for a single target event: sweeps expired pending
+   * orders, refunds unfilled waitlists, and expires unchecked tickets / finishes the event.
    */
   public String runDeadlineCleanup(String eventId, LocalDateTime atTime) {
     int closedOrders = ticketOrderService.sweepExpiredOrders(atTime);
@@ -264,20 +284,40 @@ public class AppContainer {
         + expiredTickets;
   }
 
-  /** Lists active PENDING orders belonging to a participant across all published events. */
-  public List<Order> listUserPendingOrders(String participantUserId) {
-    List<Order> result = new ArrayList<>();
+  /**
+   * Executes coordinated post-deadline cleanup across all events whose check-in dates have passed
+   * at {@code atTime}, preventing earlier PUBLISHED events from being stranded when advancing the
+   * shared clock.
+   */
+  public String runAllDueDeadlineCleanups(LocalDateTime atTime) {
+    int closedOrders = ticketOrderService.sweepExpiredOrders(atTime);
+    int refundedWaitlist = 0;
+    int expiredTickets = 0;
+    int finishedEvents = 0;
     for (Event ev : db.eventRepository().findByStatus(EventStatus.PUBLISHED)) {
-      Optional<Order> pending =
-          db.orderRepository().findPendingOrderByUserAndEvent(participantUserId, ev.getEventId());
-      pending.ifPresent(result::add);
+      if (ev.isCheckInClosed(atTime)) {
+        refundedWaitlist += waitlistService.refundUnfilledWaitlist(ev.getEventId(), atTime);
+        expiredTickets += checkInService.expireUncheckedTickets(ev.getEventId(), atTime);
+        finishedEvents++;
+      }
     }
-    return result;
+    for (Event ev : db.eventRepository().findByStatus(EventStatus.FINISHED)) {
+      refundedWaitlist += waitlistService.refundUnfilledWaitlist(ev.getEventId(), atTime);
+      expiredTickets += checkInService.expireUncheckedTickets(ev.getEventId(), atTime);
+    }
+    return "已完结到期场次: "
+        + finishedEvents
+        + "\n超时关单: "
+        + closedOrders
+        + " | 候补全退: "
+        + refundedWaitlist
+        + " | 缺席过期: "
+        + expiredTickets;
   }
 
-  /** Finds a participant's active waitlist entry for display of queueNumber. */
-  public Optional<WaitlistEntry> findActiveWaitlistEntry(String participantUserId, String eventId) {
-    return db.waitlistRepository().findActiveByUserAndEvent(participantUserId, eventId);
+  /** Lists active PENDING orders belonging to a participant across all event states. */
+  public List<Order> listUserPendingOrders(String participantUserId) {
+    return ticketOrderService.listParticipantPendingOrders(participantUserId);
   }
 
   public MutableAppClock clock() {
@@ -286,10 +326,6 @@ public class AppContainer {
 
   public LocalDateTime now() {
     return clock.now();
-  }
-
-  public TicketDatabase database() {
-    return db;
   }
 
   public MockThirdPartyAuthGateway authGateway() {

@@ -16,6 +16,10 @@ import com.courseproj.ticketing.model.Ticket;
 import com.courseproj.ticketing.model.TicketStatus;
 import com.courseproj.ticketing.model.UserRole;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Single-use admission during the event's local check-in date. */
@@ -96,5 +100,36 @@ public class CheckInService {
   private Event event(String id) {
     return db.eventRepository().findById(id)
         .orElseThrow(() -> new ValidationException("Event not found"));
+  }
+
+  /** Lists events explicitly authorized for the authenticated INSPECTOR account. */
+  public List<Event> listAuthorizedEvents(String inspectorUserId) {
+    Inspector inspector =
+        (Inspector) auth.requireAuthenticatedRole(inspectorUserId, UserRole.INSPECTOR);
+    List<Event> result = new ArrayList<>();
+    for (String eventId : inspector.getAuthorizedEventIds()) {
+      db.eventRepository().findById(eventId).ifPresent(result::add);
+    }
+    return Collections.unmodifiableList(result);
+  }
+
+  /**
+   * Returns an opaque UNUSED ticket QR token strictly within an event for which the inspector is
+   * authorized (supporting on-device manual acceptance testing without exposing buyer identity or
+   * unauthorized events).
+   */
+  public Optional<String> sampleAuthorizedUnusedQr(String inspectorUserId, String eventId) {
+    Inspector inspector =
+        (Inspector) auth.requireAuthenticatedRole(inspectorUserId, UserRole.INSPECTOR);
+    Event target = event(eventId);
+    if (!inspector.isAuthorizedFor(target.getEventId())) {
+      throw new PermissionDeniedException("Inspector is not authorized for this event");
+    }
+    for (Ticket ticket : db.ticketRepository().findByEventId(target.getEventId())) {
+      if (ticket.getStatus() == TicketStatus.UNUSED && ticket.getQrCode() != null) {
+        return Optional.of(ticket.getQrCode());
+      }
+    }
+    return Optional.empty();
   }
 }

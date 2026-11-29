@@ -50,4 +50,20 @@ public interface OrderRepository {
    * @return expired pending orders requiring closure and stock release
    */
   List<Order> findExpiredPendingOrders(LocalDateTime now);
+
+  /**
+   * Lists all orders belonging to a participant matching the target status across all events.
+   *
+   * @param userId participant identifier
+   * @param status target order status
+   * @return matching orders ordered by creation time
+   */
+  List<Order> findByUserAndStatus(String userId, OrderStatus status);
+
+  /**
+   * Lists all persisted orders in creation order for gateway session rehydration on startup.
+   *
+   * @return all persisted orders
+   */
+  List<Order> findAll();
 }

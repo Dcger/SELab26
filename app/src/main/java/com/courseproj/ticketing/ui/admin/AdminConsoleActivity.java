@@ -1,7 +1,6 @@
 package com.courseproj.ticketing.ui.admin;
 
 import android.os.Bundle;
-import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Spinner;
@@ -17,8 +16,8 @@ import com.courseproj.ticketing.model.EventSettlement;
 import com.courseproj.ticketing.model.EventStatus;
 import com.courseproj.ticketing.model.PlatformRule;
 import com.courseproj.ticketing.model.Ticket;
+import com.courseproj.ticketing.ui.common.UiForms;
 import com.courseproj.ticketing.ui.common.UiKit;
-import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -42,9 +41,8 @@ public class AdminConsoleActivity extends AppCompatActivity {
       finish();
       return;
     }
-    setTitle("平台管理后台 - " + username);
-    root = UiKit.createScrollableRoot(this);
-    refresh();
+    String title = "平台管理后台 - " + (username == null ? "" : username);
+    root = UiKit.createScreenRoot(this, title, true);
   }
 
   @Override
@@ -62,11 +60,17 @@ public class AdminConsoleActivity extends AppCompatActivity {
 
     PlatformRule rule = c.settlementService().getCurrentRule();
     LinearLayout ruleCard = UiKit.card(this);
-    ruleCard.addView(UiKit.heading(this, "全局费率规则"));
+    ruleCard.addView(UiKit.heading(this, "全局费率规则与平台托管公户"));
     ruleCard.addView(
         UiKit.body(
             this,
-            "佣金: "
+            "当前管理员ID: "
+                + userId
+                + "\n公有托管账户("
+                + c.paymentGateway().getEscrowAccountId()
+                + ")余额: ¥"
+                + c.paymentGateway().getEscrowBalance()
+                + "\n佣金: "
                 + rule.getCommissionRate()
                 + " | 推迟违约: "
                 + rule.getDelayPenaltyRate()
@@ -75,7 +79,7 @@ public class AdminConsoleActivity extends AppCompatActivity {
                 + "\n退票阶梯: "
                 + rule.getTieredRefundRatesSpec()));
     ruleCard.addView(UiKit.button(this, "修改全局费率与退票阶梯", v -> showEditRuleDialog(rule)));
-    ruleCard.addView(UiKit.button(this, "检索不可篡改审计日志", v -> showAuditFilterDialog()));
+    ruleCard.addView(UiKit.button(this, "多条件检索不可篡改审计日志", v -> showAuditFilterDialog()));
     ruleCard.addView(
         UiKit.button(
             this,
@@ -94,7 +98,8 @@ public class AdminConsoleActivity extends AppCompatActivity {
   }
 
   private void renderPendingReviews(AppContainer c) {
-    List<Event> pending = c.database().eventRepository().findByStatus(EventStatus.PENDING_REVIEW);
+    List<Event> pending =
+        c.eventService().listEventsByStatusForAdmin(userId, EventStatus.PENDING_REVIEW);
     root.addView(UiKit.heading(this, "待审核活动 (" + pending.size() + ")"));
     for (Event ev : pending) {
       LinearLayout card = UiKit.card(this);
@@ -107,6 +112,8 @@ public class AdminConsoleActivity extends AppCompatActivity {
                   + ev.getPrice()
                   + " / 容量 "
                   + ev.getMaxCapacity()
+                  + " | 开演: "
+                  + UiKit.formatTime(ev.getEventTime())
                   + "\n快照: 佣金="
                   + ev.getCommissionRateSnapshot()
                   + " 取消违约="
@@ -115,20 +122,22 @@ public class AdminConsoleActivity extends AppCompatActivity {
           UiKit.button(
               this,
               "审核通过并发布",
-              v -> runAdminAction(() -> c.eventService().auditEvent(userId, ev.getEventId(), true),
-                  "已审核通过")));
+              v ->
+                  runAdminAction(
+                      () -> c.eventService().auditEvent(userId, ev.getEventId(), true), "已审核通过")));
       card.addView(
           UiKit.button(
               this,
               "驳回申请",
-              v -> runAdminAction(() -> c.eventService().auditEvent(userId, ev.getEventId(), false),
-                  "已驳回")));
+              v ->
+                  runAdminAction(
+                      () -> c.eventService().auditEvent(userId, ev.getEventId(), false), "已驳回")));
       root.addView(card);
     }
   }
 
   private void renderEventSection(AppContainer c, EventStatus status, String heading) {
-    List<Event> events = c.database().eventRepository().findByStatus(status);
+    List<Event> events = c.eventService().listEventsByStatusForAdmin(userId, status);
     if (events.isEmpty()) {
       return;
     }
@@ -152,8 +161,8 @@ public class AdminConsoleActivity extends AppCompatActivity {
         card.addView(
             UiKit.button(
                 this,
-                "执行到期批处理（关单+候补全退+过期未验票）",
-                v -> runCleanup(c, ev)));
+                "推进至次日并执行到期批处理",
+                v -> confirmAndRunCleanup(c, ev)));
       }
       if (status == EventStatus.FINISHED || status == EventStatus.CANCELED) {
         card.addView(UiKit.button(this, "执行场次资金结算", v -> settleEvent(ev.getEventId())));
@@ -167,28 +176,40 @@ public class AdminConsoleActivity extends AppCompatActivity {
     }
   }
 
-  private void runCleanup(AppContainer c, Event ev) {
-    runAdminAction(() -> {
-      LocalDateTime target = ev.getEventTime().plusDays(1).toLocalDate().atTime(10, 0);
-      if (c.now().isBefore(target)) {
-        c.clock().advance(Duration.between(c.now(), target));
-      }
-      String summary = c.runDeadlineCleanup(ev.getEventId(), c.now());
-      UiKit.alert(this, "到期批处理完成", summary);
-    }, "到期批处理完成");
+  private void confirmAndRunCleanup(AppContainer c, Event ev) {
+    LocalDateTime target = ev.getEventTime().plusDays(1).toLocalDate().atTime(10, 0);
+    new AlertDialog.Builder(this)
+        .setTitle("执行到期批处理")
+        .setMessage(
+            "将共享业务时钟推进至 "
+                + UiKit.formatTime(target)
+                + " 并协调完成所有已到期场次的超时关单、候补全退与缺席票过期完结？")
+        .setPositiveButton(
+            "确认执行",
+            (d, w) ->
+                runAdminAction(
+                    () -> {
+                      if (c.now().isBefore(target)) {
+                        c.clock().advance(Duration.between(c.now(), target));
+                      }
+                      String summary = c.runAllDueDeadlineCleanups(c.now());
+                      UiKit.alert(this, "到期批处理完成", summary);
+                    },
+                    "到期批处理完成"))
+        .setNegativeButton("取消", null)
+        .show();
   }
 
   private void showEditRuleDialog(PlatformRule current) {
-    LinearLayout box = new LinearLayout(this);
-    box.setOrientation(LinearLayout.VERTICAL);
-    int pad = UiKit.dp(this, 16);
-    box.setPadding(pad, pad, pad, pad);
+    LinearLayout box = UiForms.dialogBox(this);
     EditText commEt =
-        UiKit.input(this, "佣金比例（如 0.085）", current.getCommissionRate().toPlainString());
+        UiForms.signedDecimalInput(
+            this, "佣金比例（如 0.085）", current.getCommissionRate().toPlainString());
     EditText delayEt =
-        UiKit.input(this, "推迟违约比例（如 0.05）", current.getDelayPenaltyRate().toPlainString());
+        UiForms.signedDecimalInput(
+            this, "推迟违约比例（如 0.05）", current.getDelayPenaltyRate().toPlainString());
     EditText cancelEt =
-        UiKit.input(
+        UiForms.signedDecimalInput(
             this, "取消违约比例（须大于推迟比例）", current.getCancelPenaltyRate().toPlainString());
     EditText tierEt = UiKit.input(this, "阶梯退票配置", current.getTieredRefundRatesSpec());
     box.addView(commEt);
@@ -198,7 +219,7 @@ public class AdminConsoleActivity extends AppCompatActivity {
 
     new AlertDialog.Builder(this)
         .setTitle("配置全局规则")
-        .setView(box)
+        .setView(UiForms.wrapScroll(this, box))
         .setPositiveButton(
             "保存",
             (d, w) -> {
@@ -207,9 +228,9 @@ public class AdminConsoleActivity extends AppCompatActivity {
                 PlatformRule next =
                     new PlatformRule(
                         "RULE-" + UUID.randomUUID().toString().substring(0, 8),
-                        new BigDecimal(UiKit.textOf(commEt)),
-                        new BigDecimal(UiKit.textOf(delayEt)),
-                        new BigDecimal(UiKit.textOf(cancelEt)),
+                        UiForms.parseDecimal(commEt, "佣金比例"),
+                        UiForms.parseDecimal(delayEt, "推迟违约比例"),
+                        UiForms.parseDecimal(cancelEt, "取消违约比例"),
                         UiKit.textOf(tierEt),
                         c.now());
                 c.settlementService().configureRules(userId, next);
@@ -274,12 +295,13 @@ public class AdminConsoleActivity extends AppCompatActivity {
       List<Ticket> tickets = c.settlementService().adminQueryEventTickets(userId, eventId, c.now());
       StringBuilder sb = new StringBuilder("共 " + tickets.size() + " 张票（已自动记入审计日志）：\n");
       for (Ticket t : tickets) {
+        String seatLabel = t.getSeatNumber() == null ? "待分配/无座" : t.getSeatNumber();
         sb.append("- ")
             .append(t.getTicketId().substring(0, Math.min(8, t.getTicketId().length())))
             .append(" | ")
             .append(t.getStatus())
             .append(" | ")
-            .append(t.getSeatNumber())
+            .append(seatLabel)
             .append("\n");
       }
       UiKit.alert(this, "管理员票务核查", sb.toString());
@@ -289,33 +311,44 @@ public class AdminConsoleActivity extends AppCompatActivity {
   }
 
   private void showAuditFilterDialog() {
-    LinearLayout box = new LinearLayout(this);
-    box.setOrientation(LinearLayout.VERTICAL);
-    int pad = UiKit.dp(this, 16);
-    box.setPadding(pad, pad, pad, pad);
-
+    LinearLayout box = UiForms.dialogBox(this);
     List<String> actionLabels = new ArrayList<>();
     actionLabels.add("全部操作类型");
     for (AuditAction action : AuditAction.values()) {
       actionLabels.add(action.name());
     }
-    Spinner actionSpinner = new Spinner(this);
-    actionSpinner.setAdapter(
-        new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, actionLabels));
+    Spinner actionSpinner = UiForms.spinner(this, actionLabels);
     EditText operatorEt = UiKit.input(this, "按操作人 userId 筛选（留空不限）", "");
+    EditText fromEt =
+        UiKit.input(this, "起始时间（选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）", "");
+    EditText toEt =
+        UiKit.input(this, "截止时间（选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）", "");
+
+    box.addView(UiKit.body(this, "组合条件检索（操作类型 + 操作人ID + 时间范围）："));
     box.addView(actionSpinner);
     box.addView(operatorEt);
+    box.addView(UiKit.button(this, "快捷填入当前管理员 userId", v -> operatorEt.setText(userId)));
+    box.addView(fromEt);
+    box.addView(toEt);
 
     new AlertDialog.Builder(this)
         .setTitle("审计日志多条件筛选")
-        .setView(box)
+        .setView(UiForms.wrapScroll(this, box))
         .setPositiveButton(
             "查询",
             (d, w) -> {
-              int idx = actionSpinner.getSelectedItemPosition();
-              AuditAction action = idx == 0 ? null : AuditAction.values()[idx - 1];
-              String op = UiKit.textOf(operatorEt);
-              showAuditLogs(new AuditLogFilter(null, null, op.isEmpty() ? null : op, action));
+              try {
+                int idx = actionSpinner.getSelectedItemPosition();
+                AuditAction action = idx == 0 ? null : AuditAction.values()[idx - 1];
+                String op = UiKit.textOf(operatorEt);
+                LocalDateTime from = UiForms.parseOptionalDateTime(UiKit.textOf(fromEt), "起始时间",
+                    false);
+                LocalDateTime to = UiForms.parseOptionalDateTime(UiKit.textOf(toEt), "截止时间", true);
+                showAuditLogs(
+                    new AuditLogFilter(from, to, op.isEmpty() ? null : op, action));
+              } catch (RuntimeException ex) {
+                UiKit.alert(this, "筛选参数错误", ex.getMessage());
+              }
             })
         .setNegativeButton("取消", null)
         .show();
@@ -331,9 +364,11 @@ public class AdminConsoleActivity extends AppCompatActivity {
             .append(log.getActionType())
             .append("] ")
             .append(UiKit.formatTime(log.getTimestamp()))
-            .append(" | ")
+            .append("\n  op=")
             .append(log.getOperatorRole())
-            .append("\n  obj=")
+            .append(" (")
+            .append(log.getOperatorId())
+            .append(")\n  obj=")
             .append(log.getTargetObjectId())
             .append(" -> ")
             .append(log.getResult())

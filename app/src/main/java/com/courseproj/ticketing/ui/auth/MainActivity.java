@@ -2,7 +2,6 @@ package com.courseproj.ticketing.ui.auth;
 
 import android.content.Intent;
 import android.os.Bundle;
-import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Spinner;
@@ -13,6 +12,7 @@ import com.courseproj.ticketing.model.UserAccount;
 import com.courseproj.ticketing.model.UserRole;
 import com.courseproj.ticketing.ui.admin.AdminConsoleActivity;
 import com.courseproj.ticketing.ui.client.ClientDashboardActivity;
+import com.courseproj.ticketing.ui.common.UiForms;
 import com.courseproj.ticketing.ui.common.UiKit;
 import com.courseproj.ticketing.ui.scanner.ScannerTerminalActivity;
 
@@ -21,29 +21,37 @@ public class MainActivity extends AppCompatActivity {
   private LinearLayout root;
   private EditText usernameInput;
   private EditText passwordInput;
+  private String usernameDraft = AppContainer.DEMO_BUYER_USER;
+  private String passwordDraft = AppContainer.DEMO_BUYER_PASS;
 
   @Override
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
-    setTitle("活动票务与报名系统");
-    root = UiKit.createScrollableRoot(this);
-    render();
+    root = UiKit.createScreenRoot(this, "活动票务与报名系统", false);
   }
 
   @Override
   protected void onResume() {
     super.onResume();
-    render();
+    if (root != null) {
+      render();
+    }
   }
 
   private void render() {
+    if (usernameInput != null) {
+      usernameDraft = UiKit.textOf(usernameInput);
+    }
+    if (passwordInput != null) {
+      passwordDraft = UiKit.textOf(passwordInput);
+    }
     root.removeAllViews();
     UiKit.addClockBanner(this, root, this::render);
 
     LinearLayout loginCard = UiKit.card(this);
     loginCard.addView(UiKit.heading(this, "账号登录"));
-    usernameInput = UiKit.input(this, "用户名", AppContainer.DEMO_BUYER_USER);
-    passwordInput = UiKit.passwordInput(this, "密码", AppContainer.DEMO_BUYER_PASS);
+    usernameInput = UiKit.input(this, "用户名", usernameDraft);
+    passwordInput = UiKit.passwordInput(this, "密码", passwordDraft);
     loginCard.addView(usernameInput);
     loginCard.addView(passwordInput);
     loginCard.addView(UiKit.button(this, "登录", v -> performLogin()));
@@ -93,7 +101,11 @@ public class MainActivity extends AppCompatActivity {
             "确认重置",
             (d, w) -> {
               UiKit.container(this).resetDemoData();
-              UiKit.toast(this, "演示数据已重置");
+              usernameInput = null;
+              passwordInput = null;
+              usernameDraft = AppContainer.DEMO_BUYER_USER;
+              passwordDraft = AppContainer.DEMO_BUYER_PASS;
+              UiKit.toast(this, "演示数据与业务时钟已重置");
               render();
             })
         .setNegativeButton("取消", null)
@@ -114,19 +126,14 @@ public class MainActivity extends AppCompatActivity {
   }
 
   private void showRegisterDialog() {
-    LinearLayout box = new LinearLayout(this);
-    box.setOrientation(LinearLayout.VERTICAL);
-    int pad = UiKit.dp(this, 16);
-    box.setPadding(pad, pad, pad, pad);
-
+    LinearLayout box = UiForms.dialogBox(this);
     EditText userEt = UiKit.input(this, "用户名", "");
     EditText phoneEt = UiKit.input(this, "手机号", "13800009999");
     EditText passEt = UiKit.passwordInput(this, "密码", "Pass123!");
+    Spinner roleSpinner = UiForms.spinner(this, UserRole.values());
     EditText tokenEt = UiKit.input(this, "公安实名令牌（填 INVALID/TIMEOUT 测拦截）", "PASS-NEW");
-    Spinner roleSpinner = new Spinner(this);
-    roleSpinner.setAdapter(
-        new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, UserRole.values()));
 
+    box.addView(UiKit.body(this, "选择注册角色并通过公安实名核验（平台本地零姓名/身份证留存）："));
     box.addView(userEt);
     box.addView(phoneEt);
     box.addView(passEt);
@@ -134,8 +141,8 @@ public class MainActivity extends AppCompatActivity {
     box.addView(tokenEt);
 
     new AlertDialog.Builder(this)
-        .setTitle("实名注册（本地不存姓名与身份证）")
-        .setView(box)
+        .setTitle("实名注册")
+        .setView(UiForms.wrapScroll(this, box))
         .setPositiveButton(
             "注册并登录",
             (d, w) -> {
@@ -150,6 +157,10 @@ public class MainActivity extends AppCompatActivity {
                             UiKit.textOf(passEt),
                             role,
                             UiKit.textOf(tokenEt));
+                usernameDraft = created.getUsername();
+                passwordDraft = UiKit.textOf(passEt);
+                usernameInput = null;
+                passwordInput = null;
                 UiKit.toast(this, "注册成功：" + created.getUsername());
                 routeToRoleHome(created);
               } catch (RuntimeException ex) {

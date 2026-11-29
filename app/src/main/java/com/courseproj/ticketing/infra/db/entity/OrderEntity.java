@@ -57,4 +57,7 @@ public final class OrderEntity {
 
   @ColumnInfo(name = "transaction_id")
   public String transactionId;
+
+  @ColumnInfo(name = "refunded_amount")
+  public String refundedAmount;
 }

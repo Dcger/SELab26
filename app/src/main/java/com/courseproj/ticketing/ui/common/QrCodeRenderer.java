@@ -14,6 +14,9 @@ import com.google.zxing.qrcode.QRCodeWriter;
  * Utility rendering unique ticket verification tokens into ZXing QR code bitmaps (REQ-005).
  */
 public final class QrCodeRenderer {
+  /** Maximum permitted square pixel dimension preventing 32-bit multiplication overflow or OOM. */
+  public static final int MAX_QR_SIZE_PX = 2048;
+
   private QrCodeRenderer() {
     throw new UnsupportedOperationException("Utility class");
   }
@@ -22,14 +25,14 @@ public final class QrCodeRenderer {
    * Encodes a non-blank ticket QR payload string into a square Android Bitmap.
    *
    * @param qrPayload unique ticket verification token
-   * @param sizePx target square width and height in pixels (> 0)
+   * @param sizePx target square width and height in pixels (1..2048)
    * @return rendered QR code Bitmap
-   * @throws ValidationException if qrPayload is blank or sizePx <= 0
+   * @throws ValidationException if qrPayload is blank or sizePx is outside [1, 2048]
    */
   public static Bitmap renderQrBitmap(String qrPayload, int sizePx) {
     String cleanPayload = requireNonBlank(qrPayload, "qrPayload");
-    if (sizePx <= 0) {
-      throw new ValidationException("sizePx must be > 0");
+    if (sizePx <= 0 || sizePx > MAX_QR_SIZE_PX) {
+      throw new ValidationException("sizePx must be between 1 and " + MAX_QR_SIZE_PX);
     }
     try {
       BitMatrix matrix =

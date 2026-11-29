@@ -4,11 +4,13 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -20,19 +22,39 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import androidx.appcompat.app.AlertDialog;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.courseproj.ticketing.TicketingApplication;
 import com.courseproj.ticketing.di.AppContainer;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 
-/** Minimal UI helpers shared by thin Android activities to avoid duplicating layout boilerplate. */
+/**
+ * Shared Edge-to-Edge inset-aware layout and high-contrast light-theme widget builders for Android
+ * API 26..35 screens.
+ */
 public final class UiKit {
   public static final String EXTRA_USER_ID = "extra_user_id";
   public static final String EXTRA_USER_ROLE = "extra_user_role";
   public static final String EXTRA_USERNAME = "extra_username";
   public static final DateTimeFormatter TIME_FMT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+
+  public static final int COLOR_PAGE_BG = Color.parseColor("#F5F6FA");
+  public static final int COLOR_SURFACE = Color.WHITE;
+  public static final int COLOR_INPUT_BG = Color.parseColor("#F8FAFC");
+  public static final int COLOR_BORDER = Color.parseColor("#CBD5E1");
+  public static final int COLOR_PRIMARY = Color.parseColor("#1565C0");
+  public static final int COLOR_PRIMARY_DARK = Color.parseColor("#0D47A1");
+  public static final int COLOR_TEXT_PRIMARY = Color.parseColor("#0F172A");
+  public static final int COLOR_TEXT_BODY = Color.parseColor("#334155");
+  public static final int COLOR_TEXT_HINT = Color.parseColor("#64748B");
+
+  private static final int QR_RENDER_PX = 360;
 
   private UiKit() {
     throw new UnsupportedOperationException("Utility class");
@@ -46,28 +68,121 @@ public final class UiKit {
     return Math.round(value * ctx.getResources().getDisplayMetrics().density);
   }
 
-  public static LinearLayout createScrollableRoot(Activity activity) {
+  /**
+   * Attaches an Android 15 Edge-to-Edge safe screen layout with a top app bar (inset below system
+   * status bar / cutout) and a scrollable content container (inset above navigation bar / IME).
+   */
+  public static LinearLayout createScreenRoot(
+      Activity activity, String screenTitle, boolean showSwitchAccount) {
+    LinearLayout outer = new LinearLayout(activity);
+    outer.setOrientation(LinearLayout.VERTICAL);
+    outer.setBackgroundColor(COLOR_PAGE_BG);
+
+    LinearLayout header = buildTopBar(activity, screenTitle, showSwitchAccount);
+    outer.addView(
+        header,
+        new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
     ScrollView scroll = new ScrollView(activity);
     scroll.setFillViewport(true);
-    scroll.setBackgroundColor(Color.parseColor("#F5F6FA"));
-    LinearLayout root = new LinearLayout(activity);
-    root.setOrientation(LinearLayout.VERTICAL);
+    scroll.setClipToPadding(false);
+    scroll.setBackgroundColor(COLOR_PAGE_BG);
+
+    LinearLayout content = new LinearLayout(activity);
+    content.setOrientation(LinearLayout.VERTICAL);
     int pad = dp(activity, 14);
-    root.setPadding(pad, pad, pad, pad);
+    content.setPadding(pad, pad, pad, pad);
     scroll.addView(
-        root,
+        content,
         new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-    activity.setContentView(scroll);
-    return root;
+
+    ViewCompat.setOnApplyWindowInsetsListener(
+        scroll,
+        (v, windowInsets) -> {
+          Insets bars =
+              windowInsets.getInsets(
+                  WindowInsetsCompat.Type.navigationBars()
+                      | WindowInsetsCompat.Type.displayCutout()
+                      | WindowInsetsCompat.Type.ime());
+          content.setPadding(pad + bars.left, pad, pad + bars.right, pad + bars.bottom);
+          return windowInsets;
+        });
+
+    outer.addView(
+        scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    activity.setContentView(outer);
+
+    WindowCompat.setDecorFitsSystemWindows(activity.getWindow(), false);
+    View decorView = activity.getWindow().getDecorView();
+    WindowInsetsControllerCompat controller =
+        WindowCompat.getInsetsController(activity.getWindow(), decorView);
+    controller.setAppearanceLightStatusBars(false);
+    controller.setAppearanceLightNavigationBars(true);
+    ViewCompat.requestApplyInsets(outer);
+    return content;
+  }
+
+  private static LinearLayout buildTopBar(
+      Activity activity, String screenTitle, boolean showSwitchAccount) {
+    LinearLayout bar = new LinearLayout(activity);
+    bar.setOrientation(LinearLayout.HORIZONTAL);
+    bar.setGravity(Gravity.CENTER_VERTICAL);
+    bar.setBackgroundColor(COLOR_PRIMARY);
+    bar.setElevation(dp(activity, 4));
+    int padH = dp(activity, 16);
+    int padV = dp(activity, 12);
+    bar.setPadding(padH, padV, padH, padV);
+
+    TextView titleTv = new TextView(activity);
+    titleTv.setText(screenTitle);
+    titleTv.setTextSize(17f);
+    titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+    titleTv.setTextColor(Color.WHITE);
+    titleTv.setMaxLines(1);
+    titleTv.setEllipsize(TextUtils.TruncateAt.END);
+    bar.addView(
+        titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+    if (showSwitchAccount) {
+      Button exitBtn = new Button(activity);
+      exitBtn.setText("切换账号");
+      exitBtn.setAllCaps(false);
+      exitBtn.setTextSize(12f);
+      exitBtn.setTextColor(Color.WHITE);
+      exitBtn.setMinHeight(0);
+      exitBtn.setMinimumHeight(0);
+      int btnH = dp(activity, 10);
+      int btnV = dp(activity, 5);
+      exitBtn.setPadding(btnH, btnV, btnH, btnV);
+      GradientDrawable pill = new GradientDrawable();
+      pill.setColor(COLOR_PRIMARY_DARK);
+      pill.setCornerRadius(dp(activity, 6));
+      pill.setStroke(dp(activity, 1), Color.parseColor("#90CAF9"));
+      exitBtn.setBackground(pill);
+      exitBtn.setOnClickListener(v -> activity.finish());
+      bar.addView(exitBtn);
+    }
+
+    ViewCompat.setOnApplyWindowInsetsListener(
+        bar,
+        (v, windowInsets) -> {
+          Insets topInsets =
+              windowInsets.getInsets(
+                  WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.displayCutout());
+          v.setPadding(padH + topInsets.left, padV + topInsets.top, padH + topInsets.right, padV);
+          return windowInsets;
+        });
+    return bar;
   }
 
   public static TextView heading(Context ctx, String text) {
     TextView tv = new TextView(ctx);
     tv.setText(text);
-    tv.setTextSize(17f);
+    tv.setTextSize(16.5f);
     tv.setTypeface(Typeface.DEFAULT_BOLD);
-    tv.setTextColor(Color.parseColor("#1E293B"));
+    tv.setTextColor(COLOR_TEXT_PRIMARY);
     LinearLayout.LayoutParams lp =
         new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -81,7 +196,7 @@ public final class UiKit {
     TextView tv = new TextView(ctx);
     tv.setText(text);
     tv.setTextSize(14f);
-    tv.setTextColor(Color.parseColor("#334155"));
+    tv.setTextColor(COLOR_TEXT_BODY);
     tv.setPadding(0, dp(ctx, 2), 0, dp(ctx, 2));
     return tv;
   }
@@ -92,9 +207,9 @@ public final class UiKit {
     int pad = dp(ctx, 12);
     box.setPadding(pad, pad, pad, pad);
     GradientDrawable bg = new GradientDrawable();
-    bg.setColor(Color.WHITE);
+    bg.setColor(COLOR_SURFACE);
     bg.setCornerRadius(dp(ctx, 8));
-    bg.setStroke(dp(ctx, 1), Color.parseColor("#CBD5E1"));
+    bg.setStroke(dp(ctx, 1), COLOR_BORDER);
     box.setBackground(bg);
     LinearLayout.LayoutParams lp =
         new LinearLayout.LayoutParams(
@@ -113,6 +228,23 @@ public final class UiKit {
   public static EditText input(Context ctx, String hint, String initial) {
     EditText et = new EditText(ctx);
     et.setHint(hint);
+    et.setTextColor(COLOR_TEXT_PRIMARY);
+    et.setHintTextColor(COLOR_TEXT_HINT);
+    et.setTextSize(14.5f);
+    GradientDrawable bg = new GradientDrawable();
+    bg.setColor(COLOR_INPUT_BG);
+    bg.setCornerRadius(dp(ctx, 6));
+    bg.setStroke(dp(ctx, 1), COLOR_BORDER);
+    et.setBackground(bg);
+    int padH = dp(ctx, 10);
+    int padV = dp(ctx, 9);
+    et.setPadding(padH, padV, padH, padV);
+    LinearLayout.LayoutParams lp =
+        new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    lp.topMargin = dp(ctx, 4);
+    lp.bottomMargin = dp(ctx, 4);
+    et.setLayoutParams(lp);
     if (initial != null) {
       et.setText(initial);
     }
@@ -122,6 +254,9 @@ public final class UiKit {
   public static EditText passwordInput(Context ctx, String hint, String initial) {
     EditText et = input(ctx, hint, initial);
     et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+    et.setTypeface(Typeface.DEFAULT);
+    et.setTextColor(COLOR_TEXT_PRIMARY);
+    et.setHintTextColor(COLOR_TEXT_HINT);
     return et;
   }
 
@@ -129,6 +264,8 @@ public final class UiKit {
     Button btn = new Button(ctx);
     btn.setText(label);
     btn.setAllCaps(false);
+    btn.setTextColor(Color.WHITE);
+    ViewCompat.setBackgroundTintList(btn, ColorStateList.valueOf(COLOR_PRIMARY));
     btn.setOnClickListener(listener);
     LinearLayout.LayoutParams lp =
         new LinearLayout.LayoutParams(
@@ -143,6 +280,8 @@ public final class UiKit {
     btn.setText(label);
     btn.setAllCaps(false);
     btn.setTextSize(12f);
+    btn.setTextColor(Color.WHITE);
+    ViewCompat.setBackgroundTintList(btn, ColorStateList.valueOf(COLOR_PRIMARY));
     btn.setOnClickListener(listener);
     LinearLayout.LayoutParams lp =
         new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -151,12 +290,12 @@ public final class UiKit {
     return btn;
   }
 
-  /** Renders a compact time-control banner shared across screens for manual time-window testing. */
+  /** Renders a monotonic forward time-control banner shared across screens. */
   public static void addClockBanner(Activity activity, LinearLayout parent, Runnable onChanged) {
     AppContainer c = container(activity);
     LinearLayout box = card(activity);
     String mode = c.clock().isSimulated() ? " [模拟推进中]" : " [系统时间]";
-    box.addView(body(activity, "系统时钟: " + formatTime(c.now()) + mode));
+    box.addView(body(activity, "业务时钟: " + formatTime(c.now()) + mode));
     LinearLayout row = row(activity);
     row.addView(
         compactButton(
@@ -177,20 +316,21 @@ public final class UiKit {
     row.addView(
         compactButton(
             activity,
-            "+7天",
+            "+3天",
             v -> {
-              c.clock().advance(Duration.ofDays(7));
+              c.clock().advance(Duration.ofDays(3));
               onChanged.run();
             }));
     row.addView(
         compactButton(
             activity,
-            "重置时间",
+            "+7天",
             v -> {
-              c.clock().resetToSystemTime();
+              c.clock().advance(Duration.ofDays(7));
               onChanged.run();
             }));
     box.addView(row);
+    box.addView(body(activity, "提示: 时钟仅单向推进以保证订单/门票因果一致；如需回初始状态请在登录页重置演示数据。"));
     parent.addView(box);
   }
 
@@ -203,30 +343,29 @@ public final class UiKit {
   }
 
   public static void alert(Context ctx, String title, String message) {
+    LinearLayout box = UiForms.dialogBox(ctx);
+    box.addView(body(ctx, message == null ? "" : message));
     new AlertDialog.Builder(ctx)
         .setTitle(title)
-        .setMessage(message)
+        .setView(UiForms.wrapScroll(ctx, box))
         .setPositiveButton("确定", null)
         .show();
   }
 
   public static void showQrDialog(Context ctx, String title, String qrPayload, String summary) {
-    LinearLayout box = new LinearLayout(ctx);
-    box.setOrientation(LinearLayout.VERTICAL);
+    LinearLayout box = UiForms.dialogBox(ctx);
     box.setGravity(Gravity.CENTER_HORIZONTAL);
-    int pad = dp(ctx, 16);
-    box.setPadding(pad, pad, pad, pad);
 
-    Bitmap bmp = QrCodeRenderer.renderQrBitmap(qrPayload, 520);
+    Bitmap bmp = QrCodeRenderer.renderQrBitmap(qrPayload, QR_RENDER_PX);
     ImageView iv = new ImageView(ctx);
     iv.setImageBitmap(bmp);
-    box.addView(iv, new LinearLayout.LayoutParams(dp(ctx, 220), dp(ctx, 220)));
+    box.addView(iv, new LinearLayout.LayoutParams(dp(ctx, 210), dp(ctx, 210)));
     box.addView(body(ctx, summary));
     box.addView(body(ctx, "票码: " + qrPayload));
 
     new AlertDialog.Builder(ctx)
         .setTitle(title)
-        .setView(box)
+        .setView(UiForms.wrapScroll(ctx, box))
         .setNeutralButton(
             "复制票码",
             (d, w) -> {
@@ -242,6 +381,6 @@ public final class UiKit {
   }
 
   public static String textOf(EditText et) {
-    return et.getText() == null ? "" : et.getText().toString().trim();
+    return et == null || et.getText() == null ? "" : et.getText().toString().trim();
   }
 }

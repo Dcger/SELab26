@@ -327,6 +327,8 @@ public final class EntityMappers {
     row.createdAt = formatRequiredDateTime(order.getCreatedAt());
     row.expiresAt = formatRequiredDateTime(order.getExpiresAt());
     row.transactionId = order.getTransactionId();
+    row.refundedAmount =
+        order.getStatus() == OrderStatus.REFUNDED ? order.getRefundedAmount().toString() : null;
     row.orderId = order.getOrderId();
     row.userId = order.getUserId();
     row.eventId = order.getEventId();
@@ -335,6 +337,10 @@ public final class EntityMappers {
 
   public static Order toDomain(OrderEntity entity) {
     requireNonNull(entity, "orderEntity");
+    Money parsedRefund =
+        entity.refundedAmount == null || entity.refundedAmount.isEmpty()
+            ? null
+            : Money.of(entity.refundedAmount);
     return Order.rehydrate(
         Order.PersistedState.builder()
             .orderId(entity.orderId)
@@ -346,6 +352,7 @@ public final class EntityMappers {
             .createdAt(parseRequiredDateTime(entity.createdAt, "order.createdAt"))
             .expiresAt(parseRequiredDateTime(entity.expiresAt, "order.expiresAt"))
             .transactionId(entity.transactionId)
+            .refundedAmount(parsedRefund)
             .build());
   }
 

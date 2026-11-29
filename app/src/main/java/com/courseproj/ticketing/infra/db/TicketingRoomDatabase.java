@@ -41,7 +41,7 @@ import com.courseproj.ticketing.infra.db.entity.WaitlistEntryEntity;
       EventSettlementEntity.class,
       AuditLogEntity.class
     },
-    version = 1,
+    version = 2,
     exportSchema = false)
 public abstract class TicketingRoomDatabase extends RoomDatabase {
   /** Default on-device SQLite database filename. */
@@ -74,6 +74,7 @@ public abstract class TicketingRoomDatabase extends RoomDatabase {
     Context appContext = requireNonNull(context, "context").getApplicationContext();
     String cleanName = requireNonBlank(databaseName, "databaseName");
     return Room.databaseBuilder(appContext, TicketingRoomDatabase.class, cleanName)
+        .fallbackToDestructiveMigration()
         .allowMainThreadQueries()
         .build();
   }
