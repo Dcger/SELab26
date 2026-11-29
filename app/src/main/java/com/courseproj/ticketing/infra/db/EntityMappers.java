@@ -38,16 +38,21 @@ import com.courseproj.ticketing.model.WaitlistEntry;
 import com.courseproj.ticketing.model.WaitlistStatus;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Lossless bidirectional mappers between pure domain models and Room SQLite {@code *Entity} rows,
  * enforcing full domain and cross-column invariants upon rehydration.
  */
 public final class EntityMappers {
+  private static final DateTimeFormatter PERSISTED_DATE_TIME_FORMAT =
+      DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSSSSSSS", Locale.ROOT);
+
   private EntityMappers() {
     throw new AssertionError("Utility mapper class cannot be instantiated");
   }
@@ -135,7 +140,7 @@ public final class EntityMappers {
           throw new ValidationException("PARTICIPANT role requires Participant instance");
         }
         yield new UserEntity.ProfileColumns(
-            participant.getRegisteredAt().toString(), 0, null, null, null);
+            formatRequiredDateTime(participant.getRegisteredAt()), 0, null, null, null);
       }
       case ORGANIZER -> {
         if (!(user instanceof Organizer organizer)) {
@@ -173,6 +178,7 @@ public final class EntityMappers {
     UserEntity.AccountColumns acc = requireNonNull(entity.getAccount(), "account");
     UserEntity.ProfileColumns prof = requireNonNull(entity.getProfile(), "profile");
     UserRole role = parseEnum(UserRole.class, acc.getRole(), "user.role");
+    verifyCleanRoleProfileColumns(role, prof);
     return switch (role) {
       case PARTICIPANT ->
           new Participant(
@@ -212,6 +218,35 @@ public final class EntityMappers {
             entity.getUserId(), acc.getUsername(), acc.getPasswordHash(), acc.getPhone());
       }
     };
+  }
+
+  private static void verifyCleanRoleProfileColumns(
+      UserRole role, UserEntity.ProfileColumns prof) {
+    boolean clean =
+        switch (role) {
+          case PARTICIPANT ->
+              prof.getOrganizerDelayCount() == 0
+                  && prof.getOrganizerSettledIncome() == null
+                  && prof.getInspectorDeviceId() == null
+                  && prof.getInspectorAuthorizedEvents() == null;
+          case ORGANIZER ->
+              prof.getRegisteredAt() == null
+                  && prof.getInspectorDeviceId() == null
+                  && prof.getInspectorAuthorizedEvents() == null;
+          case INSPECTOR ->
+              prof.getRegisteredAt() == null
+                  && prof.getOrganizerDelayCount() == 0
+                  && prof.getOrganizerSettledIncome() == null;
+          case ADMIN ->
+              prof.getRegisteredAt() == null
+                  && prof.getOrganizerDelayCount() == 0
+                  && prof.getOrganizerSettledIncome() == null
+                  && prof.getInspectorDeviceId() == null
+                  && prof.getInspectorAuthorizedEvents() == null;
+        };
+    if (!clean) {
+      throw new ValidationException("Corrupted cross-role profile columns for role " + role);
+    }
   }
 
   public static EventEntity toEntity(Event event) {
@@ -315,8 +350,8 @@ public final class EntityMappers {
             order.getMode().name(),
             order.getAmount().toString(),
             order.getStatus().name(),
-            order.getCreatedAt().toString(),
-            order.getExpiresAt().toString(),
+            formatRequiredDateTime(order.getCreatedAt()),
+            formatRequiredDateTime(order.getExpiresAt()),
             order.getTransactionId());
     return new OrderEntity(order.getOrderId(), order.getUserId(), order.getEventId(), payment);
   }
@@ -344,7 +379,7 @@ public final class EntityMappers {
         new TicketEntity.CredentialColumns(
             ticket.getSeatNumber(),
             ticket.getQrCode(),
-            ticket.getPurchaseTime().toString(),
+            formatRequiredDateTime(ticket.getPurchaseTime()),
             ticket.getPaidAmount().toString(),
             ticket.getStatus().name());
     return new TicketEntity(
@@ -377,7 +412,7 @@ public final class EntityMappers {
         entry.getEventId(),
         entry.getQueueNumber(),
         entry.getStatus().name(),
-        entry.getCreatedAt().toString());
+        formatRequiredDateTime(entry.getCreatedAt()));
   }
 
   public static WaitlistEntry toDomain(WaitlistEntryEntity entity) {
@@ -400,7 +435,7 @@ public final class EntityMappers {
         comment.getUserId(),
         comment.getAuthorUsername(),
         comment.getContent(),
-        comment.getCreatedAt().toString());
+        formatRequiredDateTime(comment.getCreatedAt()));
   }
 
   public static Comment toDomain(CommentEntity entity) {
@@ -423,7 +458,7 @@ public final class EntityMappers {
         rule.getDelayPenaltyRate().toPlainString(),
         rule.getCancelPenaltyRate().toPlainString(),
         rule.getTieredRefundRatesSpec(),
-        rule.getUpdatedAt().toString());
+        formatRequiredDateTime(rule.getUpdatedAt()));
   }
 
   public static PlatformRule toDomain(PlatformRuleEntity entity) {
@@ -447,7 +482,7 @@ public final class EntityMappers {
         settlement.getCommissionAmount().toString(),
         settlement.getPenaltyAmount().toString(),
         settlement.getNetIncome().toString(),
-        settlement.getSettledAt().toString());
+        formatRequiredDateTime(settlement.getSettledAt()));
   }
 
   public static EventSettlement toDomain(EventSettlementEntity entity) {
@@ -472,7 +507,7 @@ public final class EntityMappers {
         log.getOperatorRole().name(),
         log.getActionType().name(),
         log.getTargetObjectId(),
-        log.getTimestamp().toString(),
+        formatRequiredDateTime(log.getTimestamp()),
         log.getResult());
   }
 
@@ -488,8 +523,12 @@ public final class EntityMappers {
         entity.getResult());
   }
 
+  private static String formatRequiredDateTime(LocalDateTime dateTime) {
+    return requireNonNull(dateTime, "dateTime").format(PERSISTED_DATE_TIME_FORMAT);
+  }
+
   private static String formatOptionalDateTime(LocalDateTime dateTime) {
-    return dateTime == null ? null : dateTime.toString();
+    return dateTime == null ? null : formatRequiredDateTime(dateTime);
   }
 
   private static LocalDateTime parseOptionalDateTime(String raw, String fieldName) {

@@ -22,6 +22,9 @@ public interface OrderDao {
   @Query("SELECT * FROM orders WHERE order_id = :orderId LIMIT 1")
   OrderEntity findById(String orderId);
 
+  @Query("SELECT * FROM orders WHERE transaction_id = :transactionId LIMIT 1")
+  OrderEntity findByTransactionId(String transactionId);
+
   @Query(
       "SELECT * FROM orders WHERE user_id = :userId AND event_id = :eventId "
           + "AND status = :pendingStatus LIMIT 1")

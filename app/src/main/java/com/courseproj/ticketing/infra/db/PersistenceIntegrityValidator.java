@@ -5,6 +5,7 @@ import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 
 import com.courseproj.ticketing.dto.AuditLogFilter;
 import com.courseproj.ticketing.dto.EventSearchCriteria;
+import com.courseproj.ticketing.exception.InvalidStateTransitionException;
 import com.courseproj.ticketing.exception.RuleViolationException;
 import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.infra.db.entity.AuditLogEntity;
@@ -50,10 +51,8 @@ final class PersistenceIntegrityValidator {
       throw new ValidationException(
           "Username already exists: " + candidate.getAccount().getUsername());
     }
-    if (existingById != null
-        && !existingById.getAccount().getRole().equals(candidate.getAccount().getRole())) {
-      throw new RuleViolationException(
-          "Cannot alter RBAC role of existing user " + candidate.getUserId());
+    if (existingById != null) {
+      PersistenceMutationGuards.verifyUserUpdateMonotonicity(candidate, existingById);
     }
   }
 
@@ -65,10 +64,8 @@ final class PersistenceIntegrityValidator {
           "Event organizerId must reference an existing ORGANIZER account: "
               + candidate.getOrganizerId());
     }
-    if (existingEvent != null
-        && !existingEvent.getOrganizerId().equals(candidate.getOrganizerId())) {
-      throw new RuleViolationException(
-          "Cannot transfer ownership of existing event " + candidate.getEventId());
+    if (existingEvent != null) {
+      PersistenceMutationGuards.verifyEventUpdateMonotonicity(candidate, existingEvent);
     }
   }
 
@@ -77,7 +74,8 @@ final class PersistenceIntegrityValidator {
       UserEntity buyer,
       EventEntity event,
       OrderEntity existingOrder,
-      OrderEntity activePendingForPair) {
+      OrderEntity activePendingForPair,
+      OrderEntity existingByTxn) {
     if (buyer == null || !UserRole.PARTICIPANT.name().equals(buyer.getAccount().getRole())) {
       throw new ValidationException(
           "Order userId must reference an existing PARTICIPANT account: " + candidate.getUserId());
@@ -92,24 +90,15 @@ final class PersistenceIntegrityValidator {
       throw new RuleViolationException(
           "User already holds an active PENDING order for event " + candidate.getEventId());
     }
-    if (existingOrder != null) {
-      verifyImmutableOrderCore(candidate, existingOrder);
-    }
-  }
-
-  private static void verifyImmutableOrderCore(OrderEntity candidate, OrderEntity existing) {
-    OrderEntity.PaymentColumns nextPay = candidate.getPayment();
-    OrderEntity.PaymentColumns prevPay = existing.getPayment();
-    boolean sameImmutableCore =
-        existing.getUserId().equals(candidate.getUserId())
-            && existing.getEventId().equals(candidate.getEventId())
-            && prevPay.getMode().equals(nextPay.getMode())
-            && prevPay.getAmount().equals(nextPay.getAmount())
-            && prevPay.getCreatedAt().equals(nextPay.getCreatedAt())
-            && prevPay.getExpiresAt().equals(nextPay.getExpiresAt());
-    if (!sameImmutableCore) {
+    if (candidate.getPayment().getTransactionId() != null
+        && existingByTxn != null
+        && !existingByTxn.getOrderId().equals(candidate.getOrderId())) {
       throw new RuleViolationException(
-          "Immutable order attributes cannot be modified for order " + candidate.getOrderId());
+          "Duplicate payment transactionId across orders: "
+              + candidate.getPayment().getTransactionId());
+    }
+    if (existingOrder != null) {
+      PersistenceMutationGuards.verifyOrderUpdateMonotonicity(candidate, existingOrder);
     }
   }
 
@@ -126,6 +115,7 @@ final class PersistenceIntegrityValidator {
           "Ticket userId, eventId, and paidAmount must match originating order "
               + order.getOrderId());
     }
+    PersistenceMutationGuards.verifyTicketOrderEligibility(candidate, order);
   }
 
   static void validateTicketUniqueness(
@@ -146,24 +136,9 @@ final class PersistenceIntegrityValidator {
           "Duplicate ticket QR code rejected: " + candidate.getCredential().getQrCode());
     }
     if (existingById != null) {
-      verifyImmutableTicketCore(candidate, existingById);
+      PersistenceMutationGuards.verifyTicketUpdateMonotonicity(candidate, existingById);
     }
     verifyActiveSeatExclusivity(candidate, eventTickets);
-  }
-
-  private static void verifyImmutableTicketCore(TicketEntity candidate, TicketEntity existing) {
-    boolean sameCore =
-        existing.getOrderId().equals(candidate.getOrderId())
-            && existing.getEventId().equals(candidate.getEventId())
-            && existing.getUserId().equals(candidate.getUserId())
-            && existing.getCredential().getPurchaseTime()
-                .equals(candidate.getCredential().getPurchaseTime())
-            && existing.getCredential().getPaidAmount()
-                .equals(candidate.getCredential().getPaidAmount());
-    if (!sameCore) {
-      throw new RuleViolationException(
-          "Immutable ticket attributes cannot be modified for ticket " + candidate.getTicketId());
-    }
   }
 
   private static void verifyActiveSeatExclusivity(
@@ -200,6 +175,7 @@ final class PersistenceIntegrityValidator {
       throw new ValidationException(
           "WaitlistEntry must reference a matching WAITLIST order, user, and event");
     }
+    PersistenceMutationGuards.verifyWaitlistOrderStatus(candidate, order);
   }
 
   static void validateWaitlistUniqueness(
@@ -219,24 +195,8 @@ final class PersistenceIntegrityValidator {
       throw new RuleViolationException(
           "Participant already holds an active WAITING entry for event " + candidate.getEventId());
     }
-    verifyUniqueQueueNumberAndImmutability(candidate, existingById, eventEntries);
-  }
-
-  private static void verifyUniqueQueueNumberAndImmutability(
-      WaitlistEntryEntity candidate,
-      WaitlistEntryEntity existingById,
-      Collection<WaitlistEntryEntity> eventEntries) {
     if (existingById != null) {
-      boolean sameCore =
-          existingById.getOrderId().equals(candidate.getOrderId())
-              && existingById.getUserId().equals(candidate.getUserId())
-              && existingById.getEventId().equals(candidate.getEventId())
-              && existingById.getQueueNumber() == candidate.getQueueNumber()
-              && existingById.getCreatedAt().equals(candidate.getCreatedAt());
-      if (!sameCore) {
-        throw new RuleViolationException(
-            "Immutable waitlist entry attributes cannot be modified: " + candidate.getWaitlistId());
-      }
+      PersistenceMutationGuards.verifyWaitlistUpdateMonotonicity(candidate, existingById);
     }
     for (WaitlistEntryEntity other : eventEntries) {
       if (!other.getWaitlistId().equals(candidate.getWaitlistId())
@@ -265,9 +225,19 @@ final class PersistenceIntegrityValidator {
     if (event == null || author == null) {
       throw new ValidationException("Comment must reference existing event and author user");
     }
+    if (!UserRole.PARTICIPANT.name().equals(author.getAccount().getRole())) {
+      throw new RuleViolationException(
+          "Only PARTICIPANT accounts may publish comments; found role: "
+              + author.getAccount().getRole());
+    }
     if (!Objects.equals(author.getAccount().getUsername(), candidate.getAuthorUsername())) {
       throw new ValidationException(
           "Comment authorUsername must match persisted username of user " + candidate.getUserId());
+    }
+    if (!EventStatus.FINISHED.name().equals(event.getSchedule().getStatus())) {
+      throw new InvalidStateTransitionException(
+          "Comments can only be published after event reaches FINISHED; current: "
+              + event.getSchedule().getStatus());
     }
     if (existingComment != null) {
       throw new RuleViolationException(
@@ -287,6 +257,12 @@ final class PersistenceIntegrityValidator {
     if (!event.getOrganizerId().equals(candidate.getOrganizerId())) {
       throw new ValidationException(
           "EventSettlement organizerId must match owning organizer of event " + event.getEventId());
+    }
+    String eventStatus = event.getSchedule().getStatus();
+    if (!EventStatus.FINISHED.name().equals(eventStatus)
+        && !EventStatus.CANCELED.name().equals(eventStatus)) {
+      throw new InvalidStateTransitionException(
+          "EventSettlement requires FINISHED or CANCELED event; current: " + eventStatus);
     }
     if (existingById != null || existingByEvent != null) {
       throw new RuleViolationException(

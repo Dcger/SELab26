@@ -25,6 +25,9 @@ public interface EventDao {
   @Query("SELECT * FROM events WHERE organizer_id = :organizerId ORDER BY event_id ASC")
   List<EventEntity> findByOrganizerId(String organizerId);
 
-  @Query("SELECT * FROM events WHERE status = :status ORDER BY event_time ASC, event_id ASC")
+  @Query(
+      "SELECT * FROM events WHERE status = :status "
+          + "ORDER BY CASE WHEN event_time IS NULL THEN 1 ELSE 0 END ASC, "
+          + "event_time ASC, event_id ASC")
   List<EventEntity> findByStatus(String status);
 }

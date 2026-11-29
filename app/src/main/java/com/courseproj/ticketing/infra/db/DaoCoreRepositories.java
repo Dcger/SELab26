@@ -233,8 +233,10 @@ final class DaoCoreRepositories {
             OrderEntity activePending =
                 orderDao.findByUserEventAndStatus(
                     candidate.getUserId(), candidate.getEventId(), OrderStatus.PENDING.name());
+            String txnId = candidate.getPayment().getTransactionId();
+            OrderEntity existingByTxn = txnId == null ? null : orderDao.findByTransactionId(txnId);
             PersistenceIntegrityValidator.validateOrderUpsert(
-                candidate, buyer, event, existing, activePending);
+                candidate, buyer, event, existing, activePending, existingByTxn);
             if (existing == null) {
               orderDao.insert(candidate);
             } else {

@@ -126,6 +126,7 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
 
   private final ReentrantLock lock = new ReentrantLock();
   private final Map<String, EscrowSessionSnapshot> sessions = new LinkedHashMap<>();
+  private final Map<String, String> orderIdByTransactionId = new LinkedHashMap<>();
   private Money escrowBalance = Money.ZERO;
 
   @Override
@@ -141,12 +142,16 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
     try {
       EscrowSessionSnapshot existing = sessions.get(cleanOrderId);
       if (existing != null) {
-        if (existing.orderAmount.equals(checkedAmount)
+        if (existing.status == EscrowSessionStatus.CREATED
+            && existing.orderAmount.equals(checkedAmount)
             && existing.expiresAt.equals(checkedExpiresAt)) {
           return existing.cashierToken;
         }
         throw new RuleViolationException(
-            "Escrow payment session already exists with different parameters for " + cleanOrderId);
+            "Escrow payment session cannot be recreated in status "
+                + existing.status
+                + " for "
+                + cleanOrderId);
       }
       String token = CASHIER_TOKEN_PREFIX + cleanOrderId;
       EscrowSessionSnapshot created =
@@ -167,7 +172,8 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
 
   /**
    * Captures buyer funds into the platform public escrow account for an existing order session.
-   * Supports both timely payments and late bank settlements arriving after session closure.
+   * Supports both timely payments and late bank settlements arriving after session closure while
+   * rejecting cross-order transactionId replay.
    *
    * @param orderId target order identifier
    * @param transactionId gateway payment transaction reference
@@ -180,10 +186,12 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
     lock.lock();
     try {
       EscrowSessionSnapshot existing = requireExistingSession(cleanOrderId);
+      if (existing.status == EscrowSessionStatus.PAID
+          && cleanTxnId.equals(existing.transactionId)) {
+        return true;
+      }
+      assertTransactionIdUnusedByOtherOrder(cleanOrderId, cleanTxnId);
       if (existing.status == EscrowSessionStatus.PAID) {
-        if (cleanTxnId.equals(existing.transactionId)) {
-          return true;
-        }
         throw new RuleViolationException(
             "Escrow session already paid with a different transactionId for " + cleanOrderId);
       }
@@ -192,6 +200,7 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
             "Cannot capture payment on already refunded escrow session " + cleanOrderId);
       }
       Money updatedBalance = escrowBalance.add(existing.orderAmount);
+      orderIdByTransactionId.put(cleanTxnId, cleanOrderId);
       sessions.put(
           cleanOrderId,
           new EscrowSessionSnapshot(
@@ -237,13 +246,10 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
                 + " was already refunded with amount "
                 + existing.refundedAmount);
       }
-      Money baseBalance =
-          existing.status == EscrowSessionStatus.PAID
-              ? escrowBalance
-              : escrowBalance.add(existing.orderAmount);
-      Money nextBalance = baseBalance.subtract(checkedRefund);
+      Money nextBalance = computeBalanceAfterRefund(existing, checkedRefund);
       String effectiveTxn =
           existing.transactionId != null ? existing.transactionId : "SETTLED-" + cleanOrderId;
+      orderIdByTransactionId.putIfAbsent(effectiveTxn, cleanOrderId);
       sessions.put(
           cleanOrderId,
           new EscrowSessionSnapshot(
@@ -259,6 +265,28 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
     } finally {
       lock.unlock();
     }
+  }
+
+  private Money computeBalanceAfterRefund(EscrowSessionSnapshot existing, Money checkedRefund) {
+    return switch (existing.status) {
+      case PAID -> escrowBalance.subtract(checkedRefund);
+      case CLOSED -> {
+        if (!checkedRefund.equals(existing.orderAmount)) {
+          throw new RuleViolationException(
+              "Closed session only permits 100% late-callback refund for " + existing.orderId);
+        }
+        yield escrowBalance;
+      }
+      case CREATED -> {
+        if (!checkedRefund.isPositive()) {
+          throw new RuleViolationException(
+              "Uncaptured CREATED session cannot process zero refund for " + existing.orderId);
+        }
+        yield escrowBalance.add(existing.orderAmount).subtract(checkedRefund);
+      }
+      default ->
+          throw new RuleViolationException("Unsupported refund status " + existing.status);
+    };
   }
 
   @Override
@@ -329,6 +357,14 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
       return Optional.ofNullable(sessions.get(cleanOrderId));
     } finally {
       lock.unlock();
+    }
+  }
+
+  private void assertTransactionIdUnusedByOtherOrder(String cleanOrderId, String cleanTxnId) {
+    String existingOwner = orderIdByTransactionId.get(cleanTxnId);
+    if (existingOwner != null && !existingOwner.equals(cleanOrderId)) {
+      throw new RuleViolationException(
+          "TransactionId " + cleanTxnId + " is already bound to order " + existingOwner);
     }
   }
 

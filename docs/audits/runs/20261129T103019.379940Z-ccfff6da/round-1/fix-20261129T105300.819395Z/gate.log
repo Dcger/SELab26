@@ -1,0 +1,47 @@
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:javaPreCompileDebug
+> Task :app:generateDebugResValues
+> Task :app:mapDebugSourceSetPaths
+> Task :app:checkDebugAarMetadata
+> Task :app:generateDebugResources
+> Task :app:packageDebugResources
+> Task :app:createDebugCompatibleScreenManifests
+> Task :app:extractDeepLinksDebug
+> Task :app:parseDebugLocalResources
+> Task :app:processDebugMainManifest
+> Task :app:processDebugManifest
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest
+> Task :app:processDebugUnitTestJavaRes NO-SOURCE
+> Task :app:processDebugManifestForPackage
+> Task :app:mergeDebugResources
+
+> Task :app:checkstyle
+[ant:checkstyle] [ERROR] /home/dcger/CourseProj/软件工程/01/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java:223:3: Cyclomatic Complexity is 17 (max allowed is 15). [CyclomaticComplexity]
+[ant:checkstyle] [ERROR] /home/dcger/CourseProj/软件工程/01/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java:226:9: 'switch' has incorrect indentation level 8, expected level should be 4. [Indentation]
+[ant:checkstyle] [ERROR] /home/dcger/CourseProj/软件工程/01/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java:227:11: 'case' child has incorrect indentation level 10, expected level should be 6. [Indentation]
+[ant:checkstyle] [ERROR] /home/dcger/CourseProj/软件工程/01/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java:232:11: 'case' child has incorrect indentation level 10, expected level should be 6. [Indentation]
+[ant:checkstyle] [ERROR] /home/dcger/CourseProj/软件工程/01/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java:236:11: 'case' child has incorrect indentation level 10, expected level should be 6. [Indentation]
+[ant:checkstyle] [ERROR] /home/dcger/CourseProj/软件工程/01/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java:240:11: 'case' child has incorrect indentation level 10, expected level should be 6. [Indentation]
+[ant:checkstyle] [ERROR] /home/dcger/CourseProj/软件工程/01/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java:246:9: 'switch rcurly' has incorrect indentation level 8, expected level should be 4. [Indentation]
+[ant:checkstyle] [ERROR] /home/dcger/CourseProj/软件工程/01/app/src/test/java/com/courseproj/ticketing/infra/RepositoryAndGatewayTest.java:337:3: Method governanceRepositoriesAndTransactionalRollbackPreserveAtomicity_ac12 length is 94 lines (max allowed is 80). [MethodLength]
+
+> Task :app:checkstyle FAILED
+> Task :app:processDebugResources
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':app:checkstyle'.
+> A failure occurred while executing org.gradle.api.plugins.quality.internal.CheckstyleAction
+   > Checkstyle rule violations were found. See the report at: file:///home/dcger/CourseProj/%E8%BD%AF%E4%BB%B6%E5%B7%A5%E7%A8%8B/01/app/build/reports/checkstyle/checkstyle.html
+     Checkstyle files with violations: 2
+     Checkstyle violations by severity: [error:8]
+
+
+* Try:
+> Run with --scan to get full insights.
+
+BUILD FAILED in 13s
+16 actionable tasks: 16 executed

@@ -2,6 +2,7 @@ package com.courseproj.ticketing.infra.db;
 
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 
+import com.courseproj.ticketing.exception.RuleViolationException;
 import com.courseproj.ticketing.infra.db.dao.AuditLogDao;
 import com.courseproj.ticketing.infra.db.dao.CommentDao;
 import com.courseproj.ticketing.infra.db.dao.EventDao;
@@ -61,6 +62,11 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
   private Map<String, EventSettlementEntity> settlementRows = new LinkedHashMap<>();
   private Map<String, AuditLogEntity> auditLogRows = new LinkedHashMap<>();
 
+  private int txDepth;
+  private boolean txRollbackOnly;
+  private TableSnapshot rootSnapshot;
+  private PlatformRuleEntity rootRuleSnapshot;
+
   private final RoomTicketDatabase delegate;
 
   /** Constructs an empty transactional in-memory database using the system default clock. */
@@ -89,31 +95,56 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
   }
 
   private void runWithRollback(Runnable action) {
-    TableSnapshot before =
-        new TableSnapshot(
-            new LinkedHashMap<>(userRows),
-            new LinkedHashMap<>(eventRows),
-            new LinkedHashMap<>(orderRows),
-            new LinkedHashMap<>(ticketRows),
-            new LinkedHashMap<>(waitlistRows),
-            new LinkedHashMap<>(commentRows),
-            new LinkedHashMap<>(settlementRows),
-            new LinkedHashMap<>(auditLogRows));
-    PlatformRuleEntity beforeRule = activeRuleRow;
+    if (txDepth == 0) {
+      rootSnapshot =
+          new TableSnapshot(
+              new LinkedHashMap<>(userRows),
+              new LinkedHashMap<>(eventRows),
+              new LinkedHashMap<>(orderRows),
+              new LinkedHashMap<>(ticketRows),
+              new LinkedHashMap<>(waitlistRows),
+              new LinkedHashMap<>(commentRows),
+              new LinkedHashMap<>(settlementRows),
+              new LinkedHashMap<>(auditLogRows));
+      rootRuleSnapshot = activeRuleRow;
+      txRollbackOnly = false;
+    }
+    txDepth++;
+    boolean exitedWithException = false;
     try {
       action.run();
     } catch (Throwable err) {
-      userRows = before.users();
-      eventRows = before.events();
-      orderRows = before.orders();
-      ticketRows = before.tickets();
-      waitlistRows = before.waitlists();
-      commentRows = before.comments();
-      settlementRows = before.settlements();
-      auditLogRows = before.auditLogs();
-      activeRuleRow = beforeRule;
+      txRollbackOnly = true;
+      exitedWithException = true;
       throw err;
+    } finally {
+      txDepth--;
+      if (txDepth == 0) {
+        boolean mustRollback = txRollbackOnly;
+        if (mustRollback) {
+          restoreRootSnapshot();
+        }
+        rootSnapshot = null;
+        rootRuleSnapshot = null;
+        txRollbackOnly = false;
+        if (mustRollback && !exitedWithException) {
+          throw new RuleViolationException(
+              "Transaction rolled back because a nested operation failed");
+        }
+      }
     }
+  }
+
+  private void restoreRootSnapshot() {
+    userRows = rootSnapshot.users();
+    eventRows = rootSnapshot.events();
+    orderRows = rootSnapshot.orders();
+    ticketRows = rootSnapshot.tickets();
+    waitlistRows = rootSnapshot.waitlists();
+    commentRows = rootSnapshot.comments();
+    settlementRows = rootSnapshot.settlements();
+    auditLogRows = rootSnapshot.auditLogs();
+    activeRuleRow = rootRuleSnapshot;
   }
 
   @Override
@@ -247,6 +278,16 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
     @Override
     public OrderEntity findById(String orderId) {
       return orderRows.get(orderId);
+    }
+
+    @Override
+    public OrderEntity findByTransactionId(String transactionId) {
+      for (OrderEntity row : orderRows.values()) {
+        if (transactionId.equals(row.getPayment().getTransactionId())) {
+          return row;
+        }
+      }
+      return null;
     }
 
     @Override

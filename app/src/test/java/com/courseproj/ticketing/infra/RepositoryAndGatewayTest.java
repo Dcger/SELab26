@@ -11,6 +11,7 @@ import com.courseproj.ticketing.dto.AuditLogFilter;
 import com.courseproj.ticketing.dto.EventDraftCommand;
 import com.courseproj.ticketing.dto.EventSearchCriteria;
 import com.courseproj.ticketing.exception.AuthenticationException;
+import com.courseproj.ticketing.exception.InvalidStateTransitionException;
 import com.courseproj.ticketing.exception.RuleViolationException;
 import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.gateway.MockEscrowPaymentGateway;
@@ -172,6 +173,7 @@ public class RepositoryAndGatewayTest {
         () -> gateway.createEscrowPayment("O-100", Money.of("120.00"), expires));
 
     EscrowSessionSnapshot created = gateway.findSession("O-100").orElseThrow();
+    assertEquals(Money.of("100.00"), created.getOrderAmount());
     assertEquals(DomainConstants.PLATFORM_ESCROW_ACCOUNT_ID, created.getBeneficiaryAccountId());
     assertEquals(EscrowSessionStatus.CREATED, created.getStatus());
 
@@ -217,12 +219,17 @@ public class RepositoryAndGatewayTest {
     db.userRepository().save(insp);
     db.userRepository().save(admin);
 
-    assertEquals(buyer, db.userRepository().findByUsername("alice").orElseThrow());
-    assertEquals(
-        Money.of("50.00"),
-        db.userRepository().findOrganizerById("U-ORG-1").orElseThrow().getTotalSettledIncome());
+    Participant loadedBuyer =
+        (Participant) db.userRepository().findByUsername("alice").orElseThrow();
+    assertEquals(NOW.minusDays(2), loadedBuyer.getRegisteredAt());
+    assertEquals("13800000001", loadedBuyer.getPhone());
+    assertTrue(loadedBuyer.isRealNameVerified());
+    Organizer loadedOrg = db.userRepository().findOrganizerById("U-ORG-1").orElseThrow();
+    assertEquals(1, loadedOrg.getDelayCount());
+    assertEquals(Money.of("50.00"), loadedOrg.getTotalSettledIncome());
     assertTrue(db.userRepository().findOrganizerById("U-BUY-1").isEmpty());
     Inspector loadedInsp = db.userRepository().findInspectorById("U-INSP-1").orElseThrow();
+    assertEquals("DEV-01", loadedInsp.getDeviceId());
     assertEquals(List.of("E:1;special", "E-2"), loadedInsp.getAuthorizedEventIds());
 
     Participant dupName =
@@ -307,8 +314,11 @@ public class RepositoryAndGatewayTest {
     Ticket collidingSeat =
         Ticket.issueForPaidOrder("T-SEAT-DUP", secondOrder, "A-01", "QR-002", NOW);
     assertThrows(RuleViolationException.class, () -> db.ticketRepository().save(collidingSeat));
+    assertTrue(db.ticketRepository().findById("T-SEAT-DUP").isEmpty());
     Ticket collidingQr = Ticket.issueForPaidOrder("T-QR-DUP", secondOrder, "A-02", "QR-001", NOW);
     assertThrows(RuleViolationException.class, () -> db.ticketRepository().save(collidingQr));
+    assertTrue(db.ticketRepository().findById("T-QR-DUP").isEmpty());
+    assertEquals("A-01", db.ticketRepository().findById("T-1").orElseThrow().getSeatNumber());
 
     firstTicket.transitState(TicketStatus.REFUNDED);
     db.ticketRepository().save(firstTicket);
@@ -344,25 +354,43 @@ public class RepositoryAndGatewayTest {
     assertEquals(customRule, db.settlementRepository().getCurrentRule());
 
     Comment c1 = new Comment("C-1", "E-PUB", "U-BUY-1", "alice", "Great concert!", NOW);
-    db.commentRepository().save(c1);
-    Comment overwriteAttempt = new Comment("C-1", "E-PUB", "U-BUY-1", "alice", "Tampered", NOW);
-    assertThrows(RuleViolationException.class, () -> db.commentRepository().save(overwriteAttempt));
-    assertEquals(
-        "Great concert!", db.commentRepository().findByEventId("E-PUB").get(0).getContent());
+    assertThrows(
+        InvalidStateTransitionException.class, () -> db.commentRepository().save(c1));
+    assertTrue(db.commentRepository().findByEventId("E-PUB").isEmpty());
 
     EventSettlement settlement =
         new EventSettlement(
             "S-1", "E-PUB", "U-ORG-1", Money.ZERO, Money.ZERO, Money.of("150.00"), NOW);
+    assertThrows(
+        InvalidStateTransitionException.class,
+        () -> db.settlementRepository().saveSettlement(settlement));
+
+    Event concluded = db.eventRepository().findById("E-PUB").orElseThrow();
+    concluded.transitStatus(EventStatus.FINISHED);
+    db.eventRepository().save(concluded);
+
+    db.commentRepository().save(c1);
+    Comment overwriteAttempt = new Comment("C-1", "E-PUB", "U-BUY-1", "alice", "Tampered", NOW);
+    assertThrows(RuleViolationException.class, () -> db.commentRepository().save(overwriteAttempt));
+    Comment loadedComment = db.commentRepository().findByEventId("E-PUB").get(0);
+    assertEquals("Great concert!", loadedComment.getContent());
+    assertEquals("alice", loadedComment.getAuthorUsername());
+    assertEquals(NOW, loadedComment.getCreatedAt());
+
     db.settlementRepository().saveSettlement(settlement);
-    assertEquals(
-        Money.of("-150.00"),
-        db.settlementRepository().findSettlementByEventId("E-PUB").orElseThrow().getNetIncome());
+    EventSettlement loadedSettlement =
+        db.settlementRepository().findSettlementByEventId("E-PUB").orElseThrow();
+    assertEquals(Money.of("-150.00"), loadedSettlement.getNetIncome());
+    assertEquals(Money.of("150.00"), loadedSettlement.getPenaltyAmount());
     EventSettlement dupSettlement =
         new EventSettlement(
             "S-2", "E-PUB", "U-ORG-1", Money.of("100.00"), Money.of("10.00"), Money.ZERO, NOW);
     assertThrows(
         RuleViolationException.class,
         () -> db.settlementRepository().saveSettlement(dupSettlement));
+    assertEquals(
+        "S-1",
+        db.settlementRepository().findSettlementByEventId("E-PUB").orElseThrow().getSettlementId());
 
     AuditLog log1 =
         new AuditLog(
@@ -380,12 +408,16 @@ public class RepositoryAndGatewayTest {
             UserRole.ADMIN,
             AuditAction.ADMIN_QUERY_SENSITIVE,
             "E-PUB",
-            NOW.plusMinutes(5),
+            NOW.plusNanos(50_000_000L),
             "Queried");
     db.auditLogRepository().append(log1);
     db.auditLogRepository().append(log2);
     assertThrows(RuleViolationException.class, () -> db.auditLogRepository().append(log1));
-    assertEquals(List.of(log2, log1), db.auditLogRepository().query(null));
+    List<AuditLog> queriedLogs = db.auditLogRepository().query(null);
+    assertEquals(List.of(log2, log1), queriedLogs);
+    assertEquals(AuditAction.ADMIN_QUERY_SENSITIVE, queriedLogs.get(0).getActionType());
+    assertEquals("Queried", queriedLogs.get(0).getResult());
+    assertEquals(NOW.plusNanos(50_000_000L), queriedLogs.get(0).getTimestamp());
     assertEquals(
         List.of(log2),
         db.auditLogRepository()

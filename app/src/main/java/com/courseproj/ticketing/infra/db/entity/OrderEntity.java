@@ -29,7 +29,8 @@ import java.util.Objects;
     indices = {
       @Index({"user_id", "event_id", "status"}),
       @Index({"event_id", "status"}),
-      @Index({"status", "expires_at"})
+      @Index({"status", "expires_at"}),
+      @Index(value = {"transaction_id"}, unique = true)
     })
 public final class OrderEntity {
   /** Payment mode, escrow amount, lifecycle status, and timestamps. */

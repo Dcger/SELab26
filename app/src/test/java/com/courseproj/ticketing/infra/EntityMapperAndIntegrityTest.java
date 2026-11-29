@@ -20,6 +20,9 @@ import com.courseproj.ticketing.model.OrderMode;
 import com.courseproj.ticketing.model.OrderStatus;
 import com.courseproj.ticketing.model.Ticket;
 import com.courseproj.ticketing.model.TicketStatus;
+import com.courseproj.ticketing.model.WaitlistEntry;
+import com.courseproj.ticketing.model.WaitlistStatus;
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 import org.junit.Test;
@@ -29,10 +32,10 @@ import org.junit.Test;
  * {@link EntityMappers}.
  */
 public class EntityMapperAndIntegrityTest {
-  private static final LocalDateTime BASE = LocalDateTime.of(2026, 12, 1, 10, 0);
+  private static final LocalDateTime BASE = LocalDateTime.of(2026, 12, 1, 10, 0, 0, 123_456_789);
 
   @Test
-  public void lengthPrefixedListEncodingHandlesDelimitersAndRejectsSingleFactorCorruption() {
+  public void lengthPrefixedListEncodingHandlesDelimitersOverflowAndSingleFactorCorruption() {
     List<String> trickyItems = List.of("a:b;c,d", "", "123:456\nline2", "\u3000unicode");
     String encoded = EntityMappers.encodeStringList(trickyItems);
     assertEquals(trickyItems, EntityMappers.decodeStringList(encoded, "tricky"));
@@ -44,64 +47,99 @@ public class EntityMapperAndIntegrityTest {
     assertThrows(
         ValidationException.class, () -> EntityMappers.decodeStringList(":val", "emptyLen"));
     assertThrows(
+        ValidationException.class, () -> EntityMappers.decodeStringList("-1:a", "negativeLen"));
+    assertThrows(
         ValidationException.class, () -> EntityMappers.decodeStringList("x1:a", "nonDigitLen"));
     assertThrows(
         ValidationException.class, () -> EntityMappers.decodeStringList("10:short", "truncated"));
+    assertThrows(
+        ValidationException.class,
+        () -> EntityMappers.decodeStringList("2147483647:a", "intMaxTruncated"));
+    assertThrows(
+        ValidationException.class,
+        () -> EntityMappers.decodeStringList("99999999999999:a", "longDigitOverflow"));
   }
 
   @Test
-  public void entityMappersRoundTripAllEventOrderAndTicketStatusesLosslessly() {
+  public void entityMappersRoundTripAllBoundaryEventOrderTicketAndWaitlistStatesLosslessly() {
+    Event rawDraft = new Event("E-RAW-DRAFT", "U-ORG-1", "RawDraft");
+    Event restoredRaw = EntityMappers.toDomain(EntityMappers.toEntity(rawDraft));
+    assertEquals(rawDraft.toSnapshot(), restoredRaw.toSnapshot());
+    rawDraft.transitStatus(EventStatus.CANCELED);
+    Event restoredCanceledRaw = EntityMappers.toDomain(EntityMappers.toEntity(rawDraft));
+    assertEquals(rawDraft.toSnapshot(), restoredCanceledRaw.toSnapshot());
+
     for (EventStatus status : EventStatus.values()) {
       Event original = buildValidEventForStatus(status);
       Event restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
       assertEquals(original.toSnapshot(), restored.toSnapshot());
     }
 
-    for (OrderStatus status : OrderStatus.values()) {
-      String txn =
-          (status == OrderStatus.PAID || status == OrderStatus.REFUNDED) ? "TXN-OK" : null;
-      Order original =
-          Order.rehydrate(
-              Order.PersistedState.builder()
-                  .orderId("O-" + status.name())
-                  .userId("U-1")
-                  .eventId("E-1")
-                  .mode(OrderMode.BUY)
-                  .amount(Money.of("88.50"))
-                  .status(status)
-                  .createdAt(BASE)
-                  .expiresAt(BASE.plusMinutes(15))
-                  .transactionId(txn)
-                  .build());
-      Order restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
-      assertEquals(original.getStatus(), restored.getStatus());
-      assertEquals(original.getTransactionId(), restored.getTransactionId());
-      assertEquals(original.getAmount(), restored.getAmount());
-    }
+    Event complexPublished =
+        Event.rehydrate(
+            EventSnapshot.builder()
+                .eventId("E-COMPLEX-PUB")
+                .organizerId("U-ORG-1")
+                .title("RealNameDelayed")
+                .eventTime(BASE.plusDays(8))
+                .saleStartTime(BASE)
+                .price(Money.of("199.90"))
+                .maxCapacity(50)
+                .soldCount(12)
+                .reservedCount(3)
+                .status(EventStatus.PUBLISHED)
+                .eventDelayCount(2)
+                .accruedPenalty(Money.of("999.50"))
+                .requireRealName(true)
+                .thirdPartyAuthApi("https://verify.org.example/api")
+                .rateSnapshots(
+                    new BigDecimal("0.11"), new BigDecimal("0.07"), new BigDecimal("0.19"))
+                .detail(new EventDetail("Desc", List.of("p1.png"), "v1.mp4", "Consent", "VIP"))
+                .build());
+    assertEquals(
+        complexPublished.toSnapshot(),
+        EntityMappers.toDomain(EntityMappers.toEntity(complexPublished)).toSnapshot());
 
-    for (TicketStatus status : TicketStatus.values()) {
-      boolean hasSeat =
-          status == TicketStatus.UNUSED
-              || status == TicketStatus.CHECKED_IN
-              || status == TicketStatus.EXPIRED;
-      Ticket original =
-          Ticket.rehydrate(
-              Ticket.PersistedState.builder()
-                  .ticketId("T-" + status.name())
-                  .orderId("O-1")
-                  .eventId("E-1")
-                  .userId("U-1")
-                  .seatNumber(hasSeat ? "B-12" : null)
-                  .qrCode(hasSeat ? "QR-" + status.name() : null)
-                  .purchaseTime(BASE)
-                  .paidAmount(Money.of("88.50"))
-                  .status(status)
-                  .build());
-      Ticket restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
-      assertEquals(original.getStatus(), restored.getStatus());
-      assertEquals(original.getSeatNumber(), restored.getSeatNumber());
-      assertEquals(original.getQrCode(), restored.getQrCode());
-    }
+    Event canceledPublished =
+        Event.rehydrate(
+            EventSnapshot.builder()
+                .eventId("E-CANCEL-PUB")
+                .organizerId("U-ORG-1")
+                .title("CanceledAfterSales")
+                .eventTime(BASE.plusDays(5))
+                .saleStartTime(BASE)
+                .price(Money.of("100.00"))
+                .maxCapacity(20)
+                .canceledSoldCount(6)
+                .canceledFromPublished(true)
+                .accruedPenalty(Money.of("300.00"))
+                .status(EventStatus.CANCELED)
+                .detail(new EventDetail("Desc", List.of(), "", "Consent", "Hall"))
+                .build());
+    assertEquals(
+        canceledPublished.toSnapshot(),
+        EntityMappers.toDomain(EntityMappers.toEntity(canceledPublished)).toSnapshot());
+
+    Event finishedWithLingeringReserve =
+        Event.rehydrate(
+            EventSnapshot.builder()
+                .eventId("E-FIN-RES")
+                .organizerId("U-ORG-1")
+                .title("FinishedShow")
+                .eventTime(BASE.plusDays(2))
+                .saleStartTime(BASE)
+                .price(Money.of("100.00"))
+                .maxCapacity(10)
+                .soldCount(9)
+                .reservedCount(1)
+                .status(EventStatus.FINISHED)
+                .detail(new EventDetail("Desc", List.of(), "", "Consent", "Hall"))
+                .build());
+    assertEquals(
+        finishedWithLingeringReserve.toSnapshot(),
+        EntityMappers.toDomain(EntityMappers.toEntity(finishedWithLingeringReserve)).toSnapshot());
+
+    verifyOrderTicketAndWaitlistRoundTrips();
   }
 
   @Test
@@ -112,6 +150,34 @@ public class EntityMapperAndIntegrityTest {
             new UserEntity.AccountColumns("gate", "hash", "13800000000", "INSPECTOR", false),
             new UserEntity.ProfileColumns(null, 0, null, "DEV-1", ""));
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(unverifiedInspector));
+
+    UserEntity pollutedParticipant =
+        new UserEntity(
+            "U-DIRTY-PART",
+            new UserEntity.AccountColumns("alice", "hash", "13800000000", "PARTICIPANT", true),
+            new UserEntity.ProfileColumns(BASE.toString(), 2, null, null, null));
+    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedParticipant));
+
+    UserEntity pollutedOrganizer =
+        new UserEntity(
+            "U-DIRTY-ORG",
+            new UserEntity.AccountColumns("org", "hash", "13800000000", "ORGANIZER", true),
+            new UserEntity.ProfileColumns(BASE.toString(), 0, "0.00", null, null));
+    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedOrganizer));
+
+    UserEntity pollutedInspector =
+        new UserEntity(
+            "U-DIRTY-INSP",
+            new UserEntity.AccountColumns("gate", "hash", "13800000000", "INSPECTOR", true),
+            new UserEntity.ProfileColumns(null, 1, null, "DEV-1", ""));
+    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedInspector));
+
+    UserEntity pollutedAdmin =
+        new UserEntity(
+            "U-DIRTY-ADM",
+            new UserEntity.AccountColumns("root", "hash", "13800000000", "ADMIN", true),
+            new UserEntity.ProfileColumns(null, 0, null, "STRAY-DEV", null));
+    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedAdmin));
 
     UserEntity unknownRole =
         new UserEntity(
@@ -159,6 +225,65 @@ public class EntityMapperAndIntegrityTest {
             "999.99",
             BASE.toString());
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(tamperedNetSettlement));
+  }
+
+  private static void verifyOrderTicketAndWaitlistRoundTrips() {
+    for (OrderStatus status : OrderStatus.values()) {
+      String txn =
+          (status == OrderStatus.PAID || status == OrderStatus.REFUNDED) ? "TXN-OK" : null;
+      Order original =
+          Order.rehydrate(
+              Order.PersistedState.builder()
+                  .orderId("O-" + status.name())
+                  .userId("U-1")
+                  .eventId("E-1")
+                  .mode(OrderMode.BUY)
+                  .amount(Money.of("88.50"))
+                  .status(status)
+                  .createdAt(BASE)
+                  .expiresAt(BASE.plusMinutes(15))
+                  .transactionId(txn)
+                  .build());
+      Order restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
+      assertEquals(original.getStatus(), restored.getStatus());
+      assertEquals(original.getTransactionId(), restored.getTransactionId());
+      assertEquals(original.getCreatedAt(), restored.getCreatedAt());
+    }
+
+    for (TicketStatus status : TicketStatus.values()) {
+      boolean hasSeat =
+          status == TicketStatus.UNUSED
+              || status == TicketStatus.CHECKED_IN
+              || status == TicketStatus.EXPIRED
+              || status == TicketStatus.REFUNDED;
+      Ticket original =
+          Ticket.rehydrate(
+              Ticket.PersistedState.builder()
+                  .ticketId("T-" + status.name())
+                  .orderId("O-1")
+                  .eventId("E-1")
+                  .userId("U-1")
+                  .seatNumber(hasSeat ? "B-12" : null)
+                  .qrCode(hasSeat ? "QR-" + status.name() : null)
+                  .purchaseTime(BASE)
+                  .paidAmount(Money.of("88.50"))
+                  .status(status)
+                  .build());
+      Ticket restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
+      assertEquals(original.getStatus(), restored.getStatus());
+      assertEquals(original.getSeatNumber(), restored.getSeatNumber());
+      assertEquals(original.getQrCode(), restored.getQrCode());
+      assertEquals(original.getPurchaseTime(), restored.getPurchaseTime());
+    }
+
+    for (WaitlistStatus wlStatus : WaitlistStatus.values()) {
+      WaitlistEntry original =
+          new WaitlistEntry("W-" + wlStatus.name(), "O-W", "U-1", "E-1", 3, wlStatus, BASE);
+      WaitlistEntry restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
+      assertEquals(original.getStatus(), restored.getStatus());
+      assertEquals(original.getQueueNumber(), restored.getQueueNumber());
+      assertEquals(original.getCreatedAt(), restored.getCreatedAt());
+    }
   }
 
   private static Event buildValidEventForStatus(EventStatus status) {
