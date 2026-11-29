@@ -1,0 +1,1756 @@
+--- a/app/src/main/java/com/courseproj/ticketing/gateway/MockEscrowPaymentGateway.java
++++ b/app/src/main/java/com/courseproj/ticketing/gateway/MockEscrowPaymentGateway.java
+@@ -126,6 +126,7 @@
+ 
+   private final ReentrantLock lock = new ReentrantLock();
+   private final Map<String, EscrowSessionSnapshot> sessions = new LinkedHashMap<>();
++  private final Map<String, String> orderIdByTransactionId = new LinkedHashMap<>();
+   private Money escrowBalance = Money.ZERO;
+ 
+   @Override
+@@ -141,12 +142,16 @@
+     try {
+       EscrowSessionSnapshot existing = sessions.get(cleanOrderId);
+       if (existing != null) {
+-        if (existing.orderAmount.equals(checkedAmount)
++        if (existing.status == EscrowSessionStatus.CREATED
++            && existing.orderAmount.equals(checkedAmount)
+             && existing.expiresAt.equals(checkedExpiresAt)) {
+           return existing.cashierToken;
+         }
+         throw new RuleViolationException(
+-            "Escrow payment session already exists with different parameters for " + cleanOrderId);
++            "Escrow payment session cannot be recreated in status "
++                + existing.status
++                + " for "
++                + cleanOrderId);
+       }
+       String token = CASHIER_TOKEN_PREFIX + cleanOrderId;
+       EscrowSessionSnapshot created =
+@@ -167,7 +172,8 @@
+ 
+   /**
+    * Captures buyer funds into the platform public escrow account for an existing order session.
+-   * Supports both timely payments and late bank settlements arriving after session closure.
++   * Supports both timely payments and late bank settlements arriving after session closure while
++   * rejecting cross-order transactionId replay.
+    *
+    * @param orderId target order identifier
+    * @param transactionId gateway payment transaction reference
+@@ -180,10 +186,12 @@
+     lock.lock();
+     try {
+       EscrowSessionSnapshot existing = requireExistingSession(cleanOrderId);
++      if (existing.status == EscrowSessionStatus.PAID
++          && cleanTxnId.equals(existing.transactionId)) {
++        return true;
++      }
++      assertTransactionIdUnusedByOtherOrder(cleanOrderId, cleanTxnId);
+       if (existing.status == EscrowSessionStatus.PAID) {
+-        if (cleanTxnId.equals(existing.transactionId)) {
+-          return true;
+-        }
+         throw new RuleViolationException(
+             "Escrow session already paid with a different transactionId for " + cleanOrderId);
+       }
+@@ -192,6 +200,7 @@
+             "Cannot capture payment on already refunded escrow session " + cleanOrderId);
+       }
+       Money updatedBalance = escrowBalance.add(existing.orderAmount);
++      orderIdByTransactionId.put(cleanTxnId, cleanOrderId);
+       sessions.put(
+           cleanOrderId,
+           new EscrowSessionSnapshot(
+@@ -237,13 +246,10 @@
+                 + " was already refunded with amount "
+                 + existing.refundedAmount);
+       }
+-      Money baseBalance =
+-          existing.status == EscrowSessionStatus.PAID
+-              ? escrowBalance
+-              : escrowBalance.add(existing.orderAmount);
+-      Money nextBalance = baseBalance.subtract(checkedRefund);
++      Money nextBalance = computeBalanceAfterRefund(existing, checkedRefund);
+       String effectiveTxn =
+           existing.transactionId != null ? existing.transactionId : "SETTLED-" + cleanOrderId;
++      orderIdByTransactionId.putIfAbsent(effectiveTxn, cleanOrderId);
+       sessions.put(
+           cleanOrderId,
+           new EscrowSessionSnapshot(
+@@ -261,6 +267,28 @@
+     }
+   }
+ 
++  private Money computeBalanceAfterRefund(EscrowSessionSnapshot existing, Money checkedRefund) {
++    return switch (existing.status) {
++      case PAID -> escrowBalance.subtract(checkedRefund);
++      case CLOSED -> {
++        if (!checkedRefund.equals(existing.orderAmount)) {
++          throw new RuleViolationException(
++              "Closed session only permits 100% late-callback refund for " + existing.orderId);
++        }
++        yield escrowBalance;
++      }
++      case CREATED -> {
++        if (!checkedRefund.isPositive()) {
++          throw new RuleViolationException(
++              "Uncaptured CREATED session cannot process zero refund for " + existing.orderId);
++        }
++        yield escrowBalance.add(existing.orderAmount).subtract(checkedRefund);
++      }
++      default ->
++          throw new RuleViolationException("Unsupported refund status " + existing.status);
++    };
++  }
++
+   @Override
+   public boolean closePayment(String orderId) {
+     String cleanOrderId = requireNonBlank(orderId, "orderId");
+@@ -332,6 +360,14 @@
+     }
+   }
+ 
++  private void assertTransactionIdUnusedByOtherOrder(String cleanOrderId, String cleanTxnId) {
++    String existingOwner = orderIdByTransactionId.get(cleanTxnId);
++    if (existingOwner != null && !existingOwner.equals(cleanOrderId)) {
++      throw new RuleViolationException(
++          "TransactionId " + cleanTxnId + " is already bound to order " + existingOwner);
++    }
++  }
++
+   private EscrowSessionSnapshot requireExistingSession(String cleanOrderId) {
+     EscrowSessionSnapshot existing = sessions.get(cleanOrderId);
+     if (existing == null) {
+--- a/app/src/main/java/com/courseproj/ticketing/gateway/MockThirdPartyAuthGateway.java
++++ b/app/src/main/java/com/courseproj/ticketing/gateway/MockThirdPartyAuthGateway.java
+@@ -4,6 +4,8 @@
+ import static com.courseproj.ticketing.model.DomainPreconditions.requireHttpsEndpoint;
+ 
+ import com.courseproj.ticketing.exception.AuthenticationException;
++import java.net.URI;
++import java.net.URISyntaxException;
+ import java.util.Locale;
+ import java.util.Set;
+ import java.util.concurrent.ConcurrentHashMap;
+@@ -12,8 +14,8 @@
+  * Privacy-preserving standalone simulation of external real-name verification APIs (Public
+  * Security & Organizer endpoints, REQ-002 / REQ-020).
+  *
+- * <p>Validates HTTPS endpoint integrity, simulates success, mismatch rejection, and network
+- * timeout/outage, and retains zero real-name or national ID card payloads in memory or storage.
++ * <p>Validates HTTPS endpoint integrity, normalizes scheme/host casing for outage simulation, and
++ * retains zero real-name or national ID card payloads in memory or storage.
+  */
+ public class MockThirdPartyAuthGateway implements ThirdPartyAuthGateway {
+   /** Token value simulating an upstream API timeout or network failure. */
+@@ -33,7 +35,7 @@
+    * @param apiEndpoint target HTTPS endpoint URI
+    */
+   public void markEndpointUnreachable(String apiEndpoint) {
+-    unreachableEndpoints.add(requireHttpsEndpoint(apiEndpoint, "apiEndpoint"));
++    unreachableEndpoints.add(normalizeEndpointKey(apiEndpoint));
+   }
+ 
+   /**
+@@ -42,15 +44,15 @@
+    * @param apiEndpoint target HTTPS endpoint URI
+    */
+   public void restoreEndpoint(String apiEndpoint) {
+-    unreachableEndpoints.remove(requireHttpsEndpoint(apiEndpoint, "apiEndpoint"));
++    unreachableEndpoints.remove(normalizeEndpointKey(apiEndpoint));
+   }
+ 
+   @Override
+   public boolean verifyIdentity(String apiEndpoint, String authToken) {
+-    String cleanEndpoint = requireHttpsEndpoint(apiEndpoint, "apiEndpoint");
+-    if (unreachableEndpoints.contains(cleanEndpoint)) {
++    String endpointKey = normalizeEndpointKey(apiEndpoint);
++    if (unreachableEndpoints.contains(endpointKey)) {
+       throw new AuthenticationException(
+-          "External real-name authentication endpoint is unreachable: " + cleanEndpoint);
++          "External real-name authentication endpoint is unreachable: " + endpointKey);
+     }
+     String cleanToken = optionalTrimmed(authToken);
+     if (cleanToken.isEmpty()) {
+@@ -59,9 +61,27 @@
+     String upperToken = cleanToken.toUpperCase(Locale.ROOT);
+     if (TIMEOUT_TOKEN_MARKER.equals(upperToken)) {
+       throw new AuthenticationException(
+-          "External real-name authentication timed out against " + cleanEndpoint);
++          "External real-name authentication timed out against " + endpointKey);
+     }
+     return !upperToken.startsWith(INVALID_TOKEN_PREFIX)
+         && !upperToken.startsWith(FAILED_TOKEN_PREFIX);
+   }
++
++  private static String normalizeEndpointKey(String apiEndpoint) {
++    String clean = requireHttpsEndpoint(apiEndpoint, "apiEndpoint");
++    URI parsed = URI.create(clean);
++    try {
++      return new URI(
++              parsed.getScheme().toLowerCase(Locale.ROOT),
++              parsed.getUserInfo(),
++              parsed.getHost().toLowerCase(Locale.ROOT),
++              parsed.getPort(),
++              parsed.getPath(),
++              parsed.getQuery(),
++              parsed.getFragment())
++          .toString();
++    } catch (URISyntaxException ex) {
++      return clean.toLowerCase(Locale.ROOT);
++    }
++  }
+ }
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/DaoCoreRepositories.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/DaoCoreRepositories.java
+@@ -233,8 +233,10 @@
+             OrderEntity activePending =
+                 orderDao.findByUserEventAndStatus(
+                     candidate.getUserId(), candidate.getEventId(), OrderStatus.PENDING.name());
++            String txnId = candidate.getPayment().getTransactionId();
++            OrderEntity existingByTxn = txnId == null ? null : orderDao.findByTransactionId(txnId);
+             PersistenceIntegrityValidator.validateOrderUpsert(
+-                candidate, buyer, event, existing, activePending);
++                candidate, buyer, event, existing, activePending, existingByTxn);
+             if (existing == null) {
+               orderDao.insert(candidate);
+             } else {
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java
+@@ -38,16 +38,21 @@
+ import com.courseproj.ticketing.model.WaitlistStatus;
+ import java.math.BigDecimal;
+ import java.time.LocalDateTime;
++import java.time.format.DateTimeFormatter;
+ import java.time.format.DateTimeParseException;
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.List;
++import java.util.Locale;
+ 
+ /**
+  * Lossless bidirectional mappers between pure domain models and Room SQLite {@code *Entity} rows,
+  * enforcing full domain and cross-column invariants upon rehydration.
+  */
+ public final class EntityMappers {
++  private static final DateTimeFormatter PERSISTED_DATE_TIME_FORMAT =
++      DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSSSSSSS", Locale.ROOT);
++
+   private EntityMappers() {
+     throw new AssertionError("Utility mapper class cannot be instantiated");
+   }
+@@ -135,7 +140,7 @@
+           throw new ValidationException("PARTICIPANT role requires Participant instance");
+         }
+         yield new UserEntity.ProfileColumns(
+-            participant.getRegisteredAt().toString(), 0, null, null, null);
++            formatRequiredDateTime(participant.getRegisteredAt()), 0, null, null, null);
+       }
+       case ORGANIZER -> {
+         if (!(user instanceof Organizer organizer)) {
+@@ -173,6 +178,7 @@
+     UserEntity.AccountColumns acc = requireNonNull(entity.getAccount(), "account");
+     UserEntity.ProfileColumns prof = requireNonNull(entity.getProfile(), "profile");
+     UserRole role = parseEnum(UserRole.class, acc.getRole(), "user.role");
++    verifyCleanRoleProfileColumns(role, prof);
+     return switch (role) {
+       case PARTICIPANT ->
+           new Participant(
+@@ -212,6 +218,31 @@
+             entity.getUserId(), acc.getUsername(), acc.getPasswordHash(), acc.getPhone());
+       }
+     };
++  }
++
++  private static void verifyCleanRoleProfileColumns(
++      UserRole role, UserEntity.ProfileColumns prof) {
++    if (!isCleanForRole(role, prof)) {
++      throw new ValidationException("Corrupted cross-role profile columns for role " + role);
++    }
++  }
++
++  private static boolean isCleanForRole(UserRole role, UserEntity.ProfileColumns prof) {
++    return switch (role) {
++      case PARTICIPANT -> hasNoOrganizerCols(prof) && hasNoInspectorCols(prof);
++      case ORGANIZER -> prof.getRegisteredAt() == null && hasNoInspectorCols(prof);
++      case INSPECTOR -> prof.getRegisteredAt() == null && hasNoOrganizerCols(prof);
++      case ADMIN ->
++          prof.getRegisteredAt() == null && hasNoOrganizerCols(prof) && hasNoInspectorCols(prof);
++    };
++  }
++
++  private static boolean hasNoOrganizerCols(UserEntity.ProfileColumns prof) {
++    return prof.getOrganizerDelayCount() == 0 && prof.getOrganizerSettledIncome() == null;
++  }
++
++  private static boolean hasNoInspectorCols(UserEntity.ProfileColumns prof) {
++    return prof.getInspectorDeviceId() == null && prof.getInspectorAuthorizedEvents() == null;
+   }
+ 
+   public static EventEntity toEntity(Event event) {
+@@ -315,8 +346,8 @@
+             order.getMode().name(),
+             order.getAmount().toString(),
+             order.getStatus().name(),
+-            order.getCreatedAt().toString(),
+-            order.getExpiresAt().toString(),
++            formatRequiredDateTime(order.getCreatedAt()),
++            formatRequiredDateTime(order.getExpiresAt()),
+             order.getTransactionId());
+     return new OrderEntity(order.getOrderId(), order.getUserId(), order.getEventId(), payment);
+   }
+@@ -344,7 +375,7 @@
+         new TicketEntity.CredentialColumns(
+             ticket.getSeatNumber(),
+             ticket.getQrCode(),
+-            ticket.getPurchaseTime().toString(),
++            formatRequiredDateTime(ticket.getPurchaseTime()),
+             ticket.getPaidAmount().toString(),
+             ticket.getStatus().name());
+     return new TicketEntity(
+@@ -377,7 +408,7 @@
+         entry.getEventId(),
+         entry.getQueueNumber(),
+         entry.getStatus().name(),
+-        entry.getCreatedAt().toString());
++        formatRequiredDateTime(entry.getCreatedAt()));
+   }
+ 
+   public static WaitlistEntry toDomain(WaitlistEntryEntity entity) {
+@@ -400,7 +431,7 @@
+         comment.getUserId(),
+         comment.getAuthorUsername(),
+         comment.getContent(),
+-        comment.getCreatedAt().toString());
++        formatRequiredDateTime(comment.getCreatedAt()));
+   }
+ 
+   public static Comment toDomain(CommentEntity entity) {
+@@ -423,7 +454,7 @@
+         rule.getDelayPenaltyRate().toPlainString(),
+         rule.getCancelPenaltyRate().toPlainString(),
+         rule.getTieredRefundRatesSpec(),
+-        rule.getUpdatedAt().toString());
++        formatRequiredDateTime(rule.getUpdatedAt()));
+   }
+ 
+   public static PlatformRule toDomain(PlatformRuleEntity entity) {
+@@ -447,7 +478,7 @@
+         settlement.getCommissionAmount().toString(),
+         settlement.getPenaltyAmount().toString(),
+         settlement.getNetIncome().toString(),
+-        settlement.getSettledAt().toString());
++        formatRequiredDateTime(settlement.getSettledAt()));
+   }
+ 
+   public static EventSettlement toDomain(EventSettlementEntity entity) {
+@@ -472,7 +503,7 @@
+         log.getOperatorRole().name(),
+         log.getActionType().name(),
+         log.getTargetObjectId(),
+-        log.getTimestamp().toString(),
++        formatRequiredDateTime(log.getTimestamp()),
+         log.getResult());
+   }
+ 
+@@ -488,8 +519,12 @@
+         entity.getResult());
+   }
+ 
++  private static String formatRequiredDateTime(LocalDateTime dateTime) {
++    return requireNonNull(dateTime, "dateTime").format(PERSISTED_DATE_TIME_FORMAT);
++  }
++
+   private static String formatOptionalDateTime(LocalDateTime dateTime) {
+-    return dateTime == null ? null : dateTime.toString();
++    return dateTime == null ? null : formatRequiredDateTime(dateTime);
+   }
+ 
+   private static LocalDateTime parseOptionalDateTime(String raw, String fieldName) {
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/InMemoryTicketDatabase.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/InMemoryTicketDatabase.java
+@@ -2,6 +2,7 @@
+ 
+ import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+ 
++import com.courseproj.ticketing.exception.RuleViolationException;
+ import com.courseproj.ticketing.infra.db.dao.AuditLogDao;
+ import com.courseproj.ticketing.infra.db.dao.CommentDao;
+ import com.courseproj.ticketing.infra.db.dao.EventDao;
+@@ -61,6 +62,11 @@
+   private Map<String, EventSettlementEntity> settlementRows = new LinkedHashMap<>();
+   private Map<String, AuditLogEntity> auditLogRows = new LinkedHashMap<>();
+ 
++  private int txDepth;
++  private boolean txRollbackOnly;
++  private TableSnapshot rootSnapshot;
++  private PlatformRuleEntity rootRuleSnapshot;
++
+   private final RoomTicketDatabase delegate;
+ 
+   /** Constructs an empty transactional in-memory database using the system default clock. */
+@@ -89,31 +95,56 @@
+   }
+ 
+   private void runWithRollback(Runnable action) {
+-    TableSnapshot before =
+-        new TableSnapshot(
+-            new LinkedHashMap<>(userRows),
+-            new LinkedHashMap<>(eventRows),
+-            new LinkedHashMap<>(orderRows),
+-            new LinkedHashMap<>(ticketRows),
+-            new LinkedHashMap<>(waitlistRows),
+-            new LinkedHashMap<>(commentRows),
+-            new LinkedHashMap<>(settlementRows),
+-            new LinkedHashMap<>(auditLogRows));
+-    PlatformRuleEntity beforeRule = activeRuleRow;
++    if (txDepth == 0) {
++      rootSnapshot =
++          new TableSnapshot(
++              new LinkedHashMap<>(userRows),
++              new LinkedHashMap<>(eventRows),
++              new LinkedHashMap<>(orderRows),
++              new LinkedHashMap<>(ticketRows),
++              new LinkedHashMap<>(waitlistRows),
++              new LinkedHashMap<>(commentRows),
++              new LinkedHashMap<>(settlementRows),
++              new LinkedHashMap<>(auditLogRows));
++      rootRuleSnapshot = activeRuleRow;
++      txRollbackOnly = false;
++    }
++    txDepth++;
++    boolean exitedWithException = false;
+     try {
+       action.run();
+     } catch (Throwable err) {
+-      userRows = before.users();
+-      eventRows = before.events();
+-      orderRows = before.orders();
+-      ticketRows = before.tickets();
+-      waitlistRows = before.waitlists();
+-      commentRows = before.comments();
+-      settlementRows = before.settlements();
+-      auditLogRows = before.auditLogs();
+-      activeRuleRow = beforeRule;
++      txRollbackOnly = true;
++      exitedWithException = true;
+       throw err;
+-    }
++    } finally {
++      txDepth--;
++      if (txDepth == 0) {
++        boolean mustRollback = txRollbackOnly;
++        if (mustRollback) {
++          restoreRootSnapshot();
++        }
++        rootSnapshot = null;
++        rootRuleSnapshot = null;
++        txRollbackOnly = false;
++        if (mustRollback && !exitedWithException) {
++          throw new RuleViolationException(
++              "Transaction rolled back because a nested operation failed");
++        }
++      }
++    }
++  }
++
++  private void restoreRootSnapshot() {
++    userRows = rootSnapshot.users();
++    eventRows = rootSnapshot.events();
++    orderRows = rootSnapshot.orders();
++    ticketRows = rootSnapshot.tickets();
++    waitlistRows = rootSnapshot.waitlists();
++    commentRows = rootSnapshot.comments();
++    settlementRows = rootSnapshot.settlements();
++    auditLogRows = rootSnapshot.auditLogs();
++    activeRuleRow = rootRuleSnapshot;
+   }
+ 
+   @Override
+@@ -247,6 +278,16 @@
+     @Override
+     public OrderEntity findById(String orderId) {
+       return orderRows.get(orderId);
++    }
++
++    @Override
++    public OrderEntity findByTransactionId(String transactionId) {
++      for (OrderEntity row : orderRows.values()) {
++        if (transactionId.equals(row.getPayment().getTransactionId())) {
++          return row;
++        }
++      }
++      return null;
+     }
+ 
+     @Override
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/PersistenceIntegrityValidator.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/PersistenceIntegrityValidator.java
+@@ -5,6 +5,7 @@
+ 
+ import com.courseproj.ticketing.dto.AuditLogFilter;
+ import com.courseproj.ticketing.dto.EventSearchCriteria;
++import com.courseproj.ticketing.exception.InvalidStateTransitionException;
+ import com.courseproj.ticketing.exception.RuleViolationException;
+ import com.courseproj.ticketing.exception.ValidationException;
+ import com.courseproj.ticketing.infra.db.entity.AuditLogEntity;
+@@ -50,10 +51,8 @@
+       throw new ValidationException(
+           "Username already exists: " + candidate.getAccount().getUsername());
+     }
+-    if (existingById != null
+-        && !existingById.getAccount().getRole().equals(candidate.getAccount().getRole())) {
+-      throw new RuleViolationException(
+-          "Cannot alter RBAC role of existing user " + candidate.getUserId());
++    if (existingById != null) {
++      PersistenceMutationGuards.verifyUserUpdateMonotonicity(candidate, existingById);
+     }
+   }
+ 
+@@ -65,10 +64,8 @@
+           "Event organizerId must reference an existing ORGANIZER account: "
+               + candidate.getOrganizerId());
+     }
+-    if (existingEvent != null
+-        && !existingEvent.getOrganizerId().equals(candidate.getOrganizerId())) {
+-      throw new RuleViolationException(
+-          "Cannot transfer ownership of existing event " + candidate.getEventId());
++    if (existingEvent != null) {
++      PersistenceMutationGuards.verifyEventUpdateMonotonicity(candidate, existingEvent);
+     }
+   }
+ 
+@@ -77,7 +74,8 @@
+       UserEntity buyer,
+       EventEntity event,
+       OrderEntity existingOrder,
+-      OrderEntity activePendingForPair) {
++      OrderEntity activePendingForPair,
++      OrderEntity existingByTxn) {
+     if (buyer == null || !UserRole.PARTICIPANT.name().equals(buyer.getAccount().getRole())) {
+       throw new ValidationException(
+           "Order userId must reference an existing PARTICIPANT account: " + candidate.getUserId());
+@@ -92,24 +90,15 @@
+       throw new RuleViolationException(
+           "User already holds an active PENDING order for event " + candidate.getEventId());
+     }
++    if (candidate.getPayment().getTransactionId() != null
++        && existingByTxn != null
++        && !existingByTxn.getOrderId().equals(candidate.getOrderId())) {
++      throw new RuleViolationException(
++          "Duplicate payment transactionId across orders: "
++              + candidate.getPayment().getTransactionId());
++    }
+     if (existingOrder != null) {
+-      verifyImmutableOrderCore(candidate, existingOrder);
+-    }
+-  }
+-
+-  private static void verifyImmutableOrderCore(OrderEntity candidate, OrderEntity existing) {
+-    OrderEntity.PaymentColumns nextPay = candidate.getPayment();
+-    OrderEntity.PaymentColumns prevPay = existing.getPayment();
+-    boolean sameImmutableCore =
+-        existing.getUserId().equals(candidate.getUserId())
+-            && existing.getEventId().equals(candidate.getEventId())
+-            && prevPay.getMode().equals(nextPay.getMode())
+-            && prevPay.getAmount().equals(nextPay.getAmount())
+-            && prevPay.getCreatedAt().equals(nextPay.getCreatedAt())
+-            && prevPay.getExpiresAt().equals(nextPay.getExpiresAt());
+-    if (!sameImmutableCore) {
+-      throw new RuleViolationException(
+-          "Immutable order attributes cannot be modified for order " + candidate.getOrderId());
++      PersistenceMutationGuards.verifyOrderUpdateMonotonicity(candidate, existingOrder);
+     }
+   }
+ 
+@@ -126,6 +115,7 @@
+           "Ticket userId, eventId, and paidAmount must match originating order "
+               + order.getOrderId());
+     }
++    PersistenceMutationGuards.verifyTicketOrderEligibility(candidate, order);
+   }
+ 
+   static void validateTicketUniqueness(
+@@ -146,24 +136,9 @@
+           "Duplicate ticket QR code rejected: " + candidate.getCredential().getQrCode());
+     }
+     if (existingById != null) {
+-      verifyImmutableTicketCore(candidate, existingById);
++      PersistenceMutationGuards.verifyTicketUpdateMonotonicity(candidate, existingById);
+     }
+     verifyActiveSeatExclusivity(candidate, eventTickets);
+-  }
+-
+-  private static void verifyImmutableTicketCore(TicketEntity candidate, TicketEntity existing) {
+-    boolean sameCore =
+-        existing.getOrderId().equals(candidate.getOrderId())
+-            && existing.getEventId().equals(candidate.getEventId())
+-            && existing.getUserId().equals(candidate.getUserId())
+-            && existing.getCredential().getPurchaseTime()
+-                .equals(candidate.getCredential().getPurchaseTime())
+-            && existing.getCredential().getPaidAmount()
+-                .equals(candidate.getCredential().getPaidAmount());
+-    if (!sameCore) {
+-      throw new RuleViolationException(
+-          "Immutable ticket attributes cannot be modified for ticket " + candidate.getTicketId());
+-    }
+   }
+ 
+   private static void verifyActiveSeatExclusivity(
+@@ -200,6 +175,7 @@
+       throw new ValidationException(
+           "WaitlistEntry must reference a matching WAITLIST order, user, and event");
+     }
++    PersistenceMutationGuards.verifyWaitlistOrderStatus(candidate, order);
+   }
+ 
+   static void validateWaitlistUniqueness(
+@@ -219,24 +195,8 @@
+       throw new RuleViolationException(
+           "Participant already holds an active WAITING entry for event " + candidate.getEventId());
+     }
+-    verifyUniqueQueueNumberAndImmutability(candidate, existingById, eventEntries);
+-  }
+-
+-  private static void verifyUniqueQueueNumberAndImmutability(
+-      WaitlistEntryEntity candidate,
+-      WaitlistEntryEntity existingById,
+-      Collection<WaitlistEntryEntity> eventEntries) {
+     if (existingById != null) {
+-      boolean sameCore =
+-          existingById.getOrderId().equals(candidate.getOrderId())
+-              && existingById.getUserId().equals(candidate.getUserId())
+-              && existingById.getEventId().equals(candidate.getEventId())
+-              && existingById.getQueueNumber() == candidate.getQueueNumber()
+-              && existingById.getCreatedAt().equals(candidate.getCreatedAt());
+-      if (!sameCore) {
+-        throw new RuleViolationException(
+-            "Immutable waitlist entry attributes cannot be modified: " + candidate.getWaitlistId());
+-      }
++      PersistenceMutationGuards.verifyWaitlistUpdateMonotonicity(candidate, existingById);
+     }
+     for (WaitlistEntryEntity other : eventEntries) {
+       if (!other.getWaitlistId().equals(candidate.getWaitlistId())
+@@ -265,9 +225,19 @@
+     if (event == null || author == null) {
+       throw new ValidationException("Comment must reference existing event and author user");
+     }
++    if (!UserRole.PARTICIPANT.name().equals(author.getAccount().getRole())) {
++      throw new RuleViolationException(
++          "Only PARTICIPANT accounts may publish comments; found role: "
++              + author.getAccount().getRole());
++    }
+     if (!Objects.equals(author.getAccount().getUsername(), candidate.getAuthorUsername())) {
+       throw new ValidationException(
+           "Comment authorUsername must match persisted username of user " + candidate.getUserId());
++    }
++    if (!EventStatus.FINISHED.name().equals(event.getSchedule().getStatus())) {
++      throw new InvalidStateTransitionException(
++          "Comments can only be published after event reaches FINISHED; current: "
++              + event.getSchedule().getStatus());
+     }
+     if (existingComment != null) {
+       throw new RuleViolationException(
+@@ -287,6 +257,12 @@
+     if (!event.getOrganizerId().equals(candidate.getOrganizerId())) {
+       throw new ValidationException(
+           "EventSettlement organizerId must match owning organizer of event " + event.getEventId());
++    }
++    String eventStatus = event.getSchedule().getStatus();
++    if (!EventStatus.FINISHED.name().equals(eventStatus)
++        && !EventStatus.CANCELED.name().equals(eventStatus)) {
++      throw new InvalidStateTransitionException(
++          "EventSettlement requires FINISHED or CANCELED event; current: " + eventStatus);
+     }
+     if (existingById != null || existingByEvent != null) {
+       throw new RuleViolationException(
+--- /dev/null
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/PersistenceMutationGuards.java
+@@ -0,0 +1,228 @@
++package com.courseproj.ticketing.infra.db;
++
++import com.courseproj.ticketing.exception.InvalidStateTransitionException;
++import com.courseproj.ticketing.exception.RuleViolationException;
++import com.courseproj.ticketing.infra.db.entity.EventEntity;
++import com.courseproj.ticketing.infra.db.entity.OrderEntity;
++import com.courseproj.ticketing.infra.db.entity.TicketEntity;
++import com.courseproj.ticketing.infra.db.entity.UserEntity;
++import com.courseproj.ticketing.infra.db.entity.WaitlistEntryEntity;
++import com.courseproj.ticketing.model.Event;
++import com.courseproj.ticketing.model.EventStatus;
++import com.courseproj.ticketing.model.OrderMode;
++import com.courseproj.ticketing.model.OrderStatus;
++import com.courseproj.ticketing.model.Ticket;
++import com.courseproj.ticketing.model.TicketStatus;
++import com.courseproj.ticketing.model.UserRole;
++import com.courseproj.ticketing.model.WaitlistStatus;
++import java.util.Objects;
++
++/**
++ * Forward state-machine monotonicity and immutable-credential guards enforced when updating
++ * existing persisted records in {@link RoomTicketDatabase} and {@link InMemoryTicketDatabase}.
++ */
++final class PersistenceMutationGuards {
++  private PersistenceMutationGuards() {
++    throw new AssertionError("Utility guard class cannot be instantiated");
++  }
++
++  static void verifyUserUpdateMonotonicity(UserEntity candidate, UserEntity existing) {
++    if (!existing.getAccount().getRole().equals(candidate.getAccount().getRole())) {
++      throw new RuleViolationException(
++          "Cannot alter RBAC role of existing user " + candidate.getUserId());
++    }
++    if (existing.getAccount().isRealNameVerified()
++        && !candidate.getAccount().isRealNameVerified()) {
++      throw new RuleViolationException(
++          "Cannot downgrade realNameVerified flag on user " + candidate.getUserId());
++    }
++    String role = existing.getAccount().getRole();
++    if (UserRole.PARTICIPANT.name().equals(role)
++        && !Objects.equals(
++            existing.getProfile().getRegisteredAt(), candidate.getProfile().getRegisteredAt())) {
++      throw new RuleViolationException(
++          "Cannot alter registeredAt of participant " + candidate.getUserId());
++    }
++    if (UserRole.ORGANIZER.name().equals(role)
++        && candidate.getProfile().getOrganizerDelayCount()
++            < existing.getProfile().getOrganizerDelayCount()) {
++      throw new RuleViolationException(
++          "Organizer delayCount cannot decrease for " + candidate.getUserId());
++    }
++  }
++
++  static void verifyEventUpdateMonotonicity(EventEntity candidate, EventEntity existing) {
++    if (!existing.getOrganizerId().equals(candidate.getOrganizerId())) {
++      throw new RuleViolationException(
++          "Cannot transfer ownership of existing event " + candidate.getEventId());
++    }
++    Event prev = EntityMappers.toDomain(existing);
++    Event next = EntityMappers.toDomain(candidate);
++    if (prev.getStatus() != next.getStatus() && !prev.canTransitTo(next.getStatus())) {
++      throw new InvalidStateTransitionException(
++          "Illegal persisted event transition from "
++              + prev.getStatus()
++              + " to "
++              + next.getStatus());
++    }
++    if (isLockedEventContract(prev.getStatus(), next.getStatus())) {
++      verifyLockedEventContractUnchanged(prev, next);
++    }
++  }
++
++  private static boolean isLockedEventContract(EventStatus prevStatus, EventStatus nextStatus) {
++    if (prevStatus == EventStatus.PUBLISHED
++        || prevStatus == EventStatus.CANCELED
++        || prevStatus == EventStatus.FINISHED) {
++      return true;
++    }
++    return prevStatus == EventStatus.PENDING_REVIEW && nextStatus == EventStatus.PUBLISHED;
++  }
++
++  private static void verifyLockedEventContractUnchanged(Event prev, Event next) {
++    if (!prev.getPrice().equals(next.getPrice())) {
++      throw new RuleViolationException("Cannot modify ticket price of locked/published event");
++    }
++    if (next.getMaxCapacity() < prev.getMaxCapacity()) {
++      throw new RuleViolationException("Cannot shrink maxCapacity of locked/published event");
++    }
++    if (next.getEventDelayCount() < prev.getEventDelayCount()
++        || next.calculateTriggeredPenalty().compareTo(prev.calculateTriggeredPenalty()) < 0) {
++      throw new RuleViolationException("Cannot decrease delay count or accrued penalty on event");
++    }
++    boolean sameRates =
++        prev.getCommissionRateSnapshot().compareTo(next.getCommissionRateSnapshot()) == 0
++            && prev.getDelayPenaltyRateSnapshot().compareTo(next.getDelayPenaltyRateSnapshot()) == 0
++            && prev.getCancelPenaltyRateSnapshot().compareTo(next.getCancelPenaltyRateSnapshot())
++                == 0;
++    if (!sameRates) {
++      throw new RuleViolationException("Cannot alter locked rate snapshots on published event");
++    }
++  }
++
++  static void verifyOrderUpdateMonotonicity(OrderEntity candidate, OrderEntity existing) {
++    OrderEntity.PaymentColumns nextPay = candidate.getPayment();
++    OrderEntity.PaymentColumns prevPay = existing.getPayment();
++    boolean sameImmutableCore =
++        existing.getUserId().equals(candidate.getUserId())
++            && existing.getEventId().equals(candidate.getEventId())
++            && prevPay.getMode().equals(nextPay.getMode())
++            && prevPay.getAmount().equals(nextPay.getAmount())
++            && prevPay.getCreatedAt().equals(nextPay.getCreatedAt())
++            && prevPay.getExpiresAt().equals(nextPay.getExpiresAt());
++    if (!sameImmutableCore) {
++      throw new RuleViolationException(
++          "Immutable order attributes cannot be modified for order " + candidate.getOrderId());
++    }
++    if (prevPay.getTransactionId() != null
++        && !prevPay.getTransactionId().equals(nextPay.getTransactionId())) {
++      throw new RuleViolationException(
++          "Persisted payment transactionId cannot be overwritten on order "
++              + candidate.getOrderId());
++    }
++    OrderStatus prevStatus = OrderStatus.valueOf(prevPay.getStatus());
++    OrderStatus nextStatus = OrderStatus.valueOf(nextPay.getStatus());
++    if (!isAllowedOrderTransition(prevStatus, nextStatus)) {
++      throw new InvalidStateTransitionException(
++          "Illegal persisted order transition from " + prevStatus + " to " + nextStatus);
++    }
++  }
++
++  private static boolean isAllowedOrderTransition(OrderStatus prev, OrderStatus next) {
++    if (prev == next) {
++      return true;
++    }
++    return switch (prev) {
++      case PENDING -> next == OrderStatus.PAID || next == OrderStatus.CLOSED;
++      case PAID, CLOSED -> next == OrderStatus.REFUNDED;
++      case REFUNDED -> false;
++    };
++  }
++
++  static void verifyTicketOrderEligibility(TicketEntity candidate, OrderEntity order) {
++    OrderMode orderMode = OrderMode.valueOf(order.getPayment().getMode());
++    OrderStatus orderStatus = OrderStatus.valueOf(order.getPayment().getStatus());
++    TicketStatus ticketStatus = TicketStatus.valueOf(candidate.getCredential().getStatus());
++    if (orderMode == OrderMode.BUY
++        && (ticketStatus == TicketStatus.WAITLISTING
++            || ticketStatus == TicketStatus.WAITLIST_REFUNDED)) {
++      throw new RuleViolationException(
++          "BUY order cannot be associated with waitlist ticket status " + ticketStatus);
++    }
++    boolean refundState =
++        ticketStatus == TicketStatus.REFUNDED || ticketStatus == TicketStatus.WAITLIST_REFUNDED;
++    if (refundState) {
++      if (orderStatus != OrderStatus.PAID && orderStatus != OrderStatus.REFUNDED) {
++        throw new RuleViolationException(
++            "Refunded ticket requires PAID or REFUNDED order; found: " + orderStatus);
++      }
++    } else if (orderStatus != OrderStatus.PAID) {
++      throw new RuleViolationException(
++          "Active or waitlisting ticket requires PAID order; found: " + orderStatus);
++    }
++  }
++
++  static void verifyTicketUpdateMonotonicity(TicketEntity candidate, TicketEntity existing) {
++    boolean sameCore =
++        existing.getOrderId().equals(candidate.getOrderId())
++            && existing.getEventId().equals(candidate.getEventId())
++            && existing.getUserId().equals(candidate.getUserId())
++            && existing.getCredential().getPurchaseTime()
++                .equals(candidate.getCredential().getPurchaseTime())
++            && existing.getCredential().getPaidAmount()
++                .equals(candidate.getCredential().getPaidAmount());
++    if (!sameCore) {
++      throw new RuleViolationException(
++          "Immutable ticket attributes cannot be modified for ticket " + candidate.getTicketId());
++    }
++    Ticket prev = EntityMappers.toDomain(existing);
++    Ticket next = EntityMappers.toDomain(candidate);
++    if (prev.getSeatNumber() != null
++        && (!Objects.equals(prev.getSeatNumber(), next.getSeatNumber())
++            || !Objects.equals(prev.getQrCode(), next.getQrCode()))) {
++      throw new RuleViolationException(
++          "Issued seatNumber and qrCode cannot be altered on ticket " + candidate.getTicketId());
++    }
++    if (prev.getStatus() != next.getStatus() && !prev.canTransitTo(next.getStatus())) {
++      throw new InvalidStateTransitionException(
++          "Illegal persisted ticket transition from "
++              + prev.getStatus()
++              + " to "
++              + next.getStatus());
++    }
++  }
++
++  static void verifyWaitlistOrderStatus(WaitlistEntryEntity candidate, OrderEntity order) {
++    OrderStatus orderStatus = OrderStatus.valueOf(order.getPayment().getStatus());
++    WaitlistStatus wlStatus = WaitlistStatus.valueOf(candidate.getStatus());
++    if (wlStatus == WaitlistStatus.WAITING || wlStatus == WaitlistStatus.FULFILLED) {
++      if (orderStatus != OrderStatus.PAID) {
++        throw new RuleViolationException(
++            "Active/fulfilled waitlist entry requires PAID order; found: " + orderStatus);
++      }
++    } else if (orderStatus != OrderStatus.PAID && orderStatus != OrderStatus.REFUNDED) {
++      throw new RuleViolationException(
++          "Refunded waitlist entry requires PAID or REFUNDED order; found: " + orderStatus);
++    }
++  }
++
++  static void verifyWaitlistUpdateMonotonicity(
++      WaitlistEntryEntity candidate, WaitlistEntryEntity existing) {
++    boolean sameCore =
++        existing.getOrderId().equals(candidate.getOrderId())
++            && existing.getUserId().equals(candidate.getUserId())
++            && existing.getEventId().equals(candidate.getEventId())
++            && existing.getQueueNumber() == candidate.getQueueNumber()
++            && existing.getCreatedAt().equals(candidate.getCreatedAt());
++    if (!sameCore) {
++      throw new RuleViolationException(
++          "Immutable waitlist entry attributes cannot be modified: " + candidate.getWaitlistId());
++    }
++    WaitlistStatus prev = WaitlistStatus.valueOf(existing.getStatus());
++    WaitlistStatus next = WaitlistStatus.valueOf(candidate.getStatus());
++    if (prev != next && prev != WaitlistStatus.WAITING) {
++      throw new InvalidStateTransitionException(
++          "Illegal persisted waitlist transition from " + prev + " to " + next);
++    }
++  }
++}
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/dao/EventDao.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/dao/EventDao.java
+@@ -25,6 +25,9 @@
+   @Query("SELECT * FROM events WHERE organizer_id = :organizerId ORDER BY event_id ASC")
+   List<EventEntity> findByOrganizerId(String organizerId);
+ 
+-  @Query("SELECT * FROM events WHERE status = :status ORDER BY event_time ASC, event_id ASC")
++  @Query(
++      "SELECT * FROM events WHERE status = :status "
++          + "ORDER BY CASE WHEN event_time IS NULL THEN 1 ELSE 0 END ASC, "
++          + "event_time ASC, event_id ASC")
+   List<EventEntity> findByStatus(String status);
+ }
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/dao/OrderDao.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/dao/OrderDao.java
+@@ -22,6 +22,9 @@
+   @Query("SELECT * FROM orders WHERE order_id = :orderId LIMIT 1")
+   OrderEntity findById(String orderId);
+ 
++  @Query("SELECT * FROM orders WHERE transaction_id = :transactionId LIMIT 1")
++  OrderEntity findByTransactionId(String transactionId);
++
+   @Query(
+       "SELECT * FROM orders WHERE user_id = :userId AND event_id = :eventId "
+           + "AND status = :pendingStatus LIMIT 1")
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/entity/OrderEntity.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/entity/OrderEntity.java
+@@ -29,7 +29,8 @@
+     indices = {
+       @Index({"user_id", "event_id", "status"}),
+       @Index({"event_id", "status"}),
+-      @Index({"status", "expires_at"})
++      @Index({"status", "expires_at"}),
++      @Index(value = {"transaction_id"}, unique = true)
+     })
+ public final class OrderEntity {
+   /** Payment mode, escrow amount, lifecycle status, and timestamps. */
+--- a/app/src/test/java/com/courseproj/ticketing/infra/EntityMapperAndIntegrityTest.java
++++ b/app/src/test/java/com/courseproj/ticketing/infra/EntityMapperAndIntegrityTest.java
+@@ -20,6 +20,9 @@
+ import com.courseproj.ticketing.model.OrderStatus;
+ import com.courseproj.ticketing.model.Ticket;
+ import com.courseproj.ticketing.model.TicketStatus;
++import com.courseproj.ticketing.model.WaitlistEntry;
++import com.courseproj.ticketing.model.WaitlistStatus;
++import java.math.BigDecimal;
+ import java.time.LocalDateTime;
+ import java.util.List;
+ import org.junit.Test;
+@@ -29,10 +32,10 @@
+  * {@link EntityMappers}.
+  */
+ public class EntityMapperAndIntegrityTest {
+-  private static final LocalDateTime BASE = LocalDateTime.of(2026, 12, 1, 10, 0);
++  private static final LocalDateTime BASE = LocalDateTime.of(2026, 12, 1, 10, 0, 0, 123_456_789);
+ 
+   @Test
+-  public void lengthPrefixedListEncodingHandlesDelimitersAndRejectsSingleFactorCorruption() {
++  public void lengthPrefixedListEncodingHandlesDelimitersOverflowAndSingleFactorCorruption() {
+     List<String> trickyItems = List.of("a:b;c,d", "", "123:456\nline2", "\u3000unicode");
+     String encoded = EntityMappers.encodeStringList(trickyItems);
+     assertEquals(trickyItems, EntityMappers.decodeStringList(encoded, "tricky"));
+@@ -44,19 +47,187 @@
+     assertThrows(
+         ValidationException.class, () -> EntityMappers.decodeStringList(":val", "emptyLen"));
+     assertThrows(
++        ValidationException.class, () -> EntityMappers.decodeStringList("-1:a", "negativeLen"));
++    assertThrows(
+         ValidationException.class, () -> EntityMappers.decodeStringList("x1:a", "nonDigitLen"));
+     assertThrows(
+         ValidationException.class, () -> EntityMappers.decodeStringList("10:short", "truncated"));
++    assertThrows(
++        ValidationException.class,
++        () -> EntityMappers.decodeStringList("2147483647:a", "intMaxTruncated"));
++    assertThrows(
++        ValidationException.class,
++        () -> EntityMappers.decodeStringList("99999999999999:a", "longDigitOverflow"));
+   }
+ 
+   @Test
+-  public void entityMappersRoundTripAllEventOrderAndTicketStatusesLosslessly() {
++  public void entityMappersRoundTripAllBoundaryEventOrderTicketAndWaitlistStatesLosslessly() {
++    Event rawDraft = new Event("E-RAW-DRAFT", "U-ORG-1", "RawDraft");
++    Event restoredRaw = EntityMappers.toDomain(EntityMappers.toEntity(rawDraft));
++    assertEquals(rawDraft.toSnapshot(), restoredRaw.toSnapshot());
++    rawDraft.transitStatus(EventStatus.CANCELED);
++    Event restoredCanceledRaw = EntityMappers.toDomain(EntityMappers.toEntity(rawDraft));
++    assertEquals(rawDraft.toSnapshot(), restoredCanceledRaw.toSnapshot());
++
+     for (EventStatus status : EventStatus.values()) {
+       Event original = buildValidEventForStatus(status);
+       Event restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
+       assertEquals(original.toSnapshot(), restored.toSnapshot());
+     }
+ 
++    Event complexPublished =
++        Event.rehydrate(
++            EventSnapshot.builder()
++                .eventId("E-COMPLEX-PUB")
++                .organizerId("U-ORG-1")
++                .title("RealNameDelayed")
++                .eventTime(BASE.plusDays(8))
++                .saleStartTime(BASE)
++                .price(Money.of("199.90"))
++                .maxCapacity(50)
++                .soldCount(12)
++                .reservedCount(3)
++                .status(EventStatus.PUBLISHED)
++                .eventDelayCount(2)
++                .accruedPenalty(Money.of("999.50"))
++                .requireRealName(true)
++                .thirdPartyAuthApi("https://verify.org.example/api")
++                .rateSnapshots(
++                    new BigDecimal("0.11"), new BigDecimal("0.07"), new BigDecimal("0.19"))
++                .detail(new EventDetail("Desc", List.of("p1.png"), "v1.mp4", "Consent", "VIP"))
++                .build());
++    assertEquals(
++        complexPublished.toSnapshot(),
++        EntityMappers.toDomain(EntityMappers.toEntity(complexPublished)).toSnapshot());
++
++    Event canceledPublished =
++        Event.rehydrate(
++            EventSnapshot.builder()
++                .eventId("E-CANCEL-PUB")
++                .organizerId("U-ORG-1")
++                .title("CanceledAfterSales")
++                .eventTime(BASE.plusDays(5))
++                .saleStartTime(BASE)
++                .price(Money.of("100.00"))
++                .maxCapacity(20)
++                .canceledSoldCount(6)
++                .canceledFromPublished(true)
++                .accruedPenalty(Money.of("300.00"))
++                .status(EventStatus.CANCELED)
++                .detail(new EventDetail("Desc", List.of(), "", "Consent", "Hall"))
++                .build());
++    assertEquals(
++        canceledPublished.toSnapshot(),
++        EntityMappers.toDomain(EntityMappers.toEntity(canceledPublished)).toSnapshot());
++
++    Event finishedWithLingeringReserve =
++        Event.rehydrate(
++            EventSnapshot.builder()
++                .eventId("E-FIN-RES")
++                .organizerId("U-ORG-1")
++                .title("FinishedShow")
++                .eventTime(BASE.plusDays(2))
++                .saleStartTime(BASE)
++                .price(Money.of("100.00"))
++                .maxCapacity(10)
++                .soldCount(9)
++                .reservedCount(1)
++                .status(EventStatus.FINISHED)
++                .detail(new EventDetail("Desc", List.of(), "", "Consent", "Hall"))
++                .build());
++    assertEquals(
++        finishedWithLingeringReserve.toSnapshot(),
++        EntityMappers.toDomain(EntityMappers.toEntity(finishedWithLingeringReserve)).toSnapshot());
++
++    verifyOrderTicketAndWaitlistRoundTrips();
++  }
++
++  @Test
++  public void entityMappersRejectSingleFactorCorruptedDatabaseColumns() {
++    UserEntity unverifiedInspector =
++        new UserEntity(
++            "U-BAD-INSP",
++            new UserEntity.AccountColumns("gate", "hash", "13800000000", "INSPECTOR", false),
++            new UserEntity.ProfileColumns(null, 0, null, "DEV-1", ""));
++    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(unverifiedInspector));
++
++    UserEntity pollutedParticipant =
++        new UserEntity(
++            "U-DIRTY-PART",
++            new UserEntity.AccountColumns("alice", "hash", "13800000000", "PARTICIPANT", true),
++            new UserEntity.ProfileColumns(BASE.toString(), 2, null, null, null));
++    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedParticipant));
++
++    UserEntity pollutedOrganizer =
++        new UserEntity(
++            "U-DIRTY-ORG",
++            new UserEntity.AccountColumns("org", "hash", "13800000000", "ORGANIZER", true),
++            new UserEntity.ProfileColumns(BASE.toString(), 0, "0.00", null, null));
++    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedOrganizer));
++
++    UserEntity pollutedInspector =
++        new UserEntity(
++            "U-DIRTY-INSP",
++            new UserEntity.AccountColumns("gate", "hash", "13800000000", "INSPECTOR", true),
++            new UserEntity.ProfileColumns(null, 1, null, "DEV-1", ""));
++    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedInspector));
++
++    UserEntity pollutedAdmin =
++        new UserEntity(
++            "U-DIRTY-ADM",
++            new UserEntity.AccountColumns("root", "hash", "13800000000", "ADMIN", true),
++            new UserEntity.ProfileColumns(null, 0, null, "STRAY-DEV", null));
++    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedAdmin));
++
++    UserEntity unknownRole =
++        new UserEntity(
++            "U-BAD-ROLE",
++            new UserEntity.AccountColumns("u1", "hash", "13800000000", "SUPERUSER", true),
++            new UserEntity.ProfileColumns(null, 0, null, null, null));
++    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(unknownRole));
++
++    EventEntity strayDetailOnEmptyDraft =
++        new EventEntity(
++            "E-BAD-DET",
++            "U-ORG-1",
++            new EventEntity.ScheduleColumns("Draft", null, null, "0.00", "DRAFT"),
++            new EventEntity.InventoryColumns(0, 0, 0, 0, 0, false),
++            new EventEntity.GovernanceColumns(false, "", "0.085", "0.050", "0.150", "0.00"),
++            new EventEntity.DetailColumns(false, "StrayDesc", null, null, null, null));
++    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(strayDetailOnEmptyDraft));
++
++    OrderEntity badTimestampOrder =
++        new OrderEntity(
++            "O-BAD-TS",
++            "U-1",
++            "E-1",
++            new OrderEntity.PaymentColumns(
++                "BUY", "100.00", "PENDING", "NOT-A-DATE", BASE.plusMinutes(15).toString(), null));
++    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(badTimestampOrder));
++
++    TicketEntity unpaidCredentialMismatch =
++        new TicketEntity(
++            "T-BAD-CRED",
++            "O-1",
++            "E-1",
++            "U-1",
++            new TicketEntity.CredentialColumns(null, null, BASE.toString(), "100.00", "UNUSED"));
++    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(unpaidCredentialMismatch));
++
++    EventSettlementEntity tamperedNetSettlement =
++        new EventSettlementEntity(
++            "S-TAMPER",
++            "E-1",
++            "U-ORG-1",
++            "1000.00",
++            "85.00",
++            "0.00",
++            "999.99",
++            BASE.toString());
++    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(tamperedNetSettlement));
++  }
++
++  private static void verifyOrderTicketAndWaitlistRoundTrips() {
+     for (OrderStatus status : OrderStatus.values()) {
+       String txn =
+           (status == OrderStatus.PAID || status == OrderStatus.REFUNDED) ? "TXN-OK" : null;
+@@ -76,14 +247,15 @@
+       Order restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
+       assertEquals(original.getStatus(), restored.getStatus());
+       assertEquals(original.getTransactionId(), restored.getTransactionId());
+-      assertEquals(original.getAmount(), restored.getAmount());
++      assertEquals(original.getCreatedAt(), restored.getCreatedAt());
+     }
+ 
+     for (TicketStatus status : TicketStatus.values()) {
+       boolean hasSeat =
+           status == TicketStatus.UNUSED
+               || status == TicketStatus.CHECKED_IN
+-              || status == TicketStatus.EXPIRED;
++              || status == TicketStatus.EXPIRED
++              || status == TicketStatus.REFUNDED;
+       Ticket original =
+           Ticket.rehydrate(
+               Ticket.PersistedState.builder()
+@@ -101,64 +273,17 @@
+       assertEquals(original.getStatus(), restored.getStatus());
+       assertEquals(original.getSeatNumber(), restored.getSeatNumber());
+       assertEquals(original.getQrCode(), restored.getQrCode());
++      assertEquals(original.getPurchaseTime(), restored.getPurchaseTime());
+     }
+-  }
+-
+-  @Test
+-  public void entityMappersRejectSingleFactorCorruptedDatabaseColumns() {
+-    UserEntity unverifiedInspector =
+-        new UserEntity(
+-            "U-BAD-INSP",
+-            new UserEntity.AccountColumns("gate", "hash", "13800000000", "INSPECTOR", false),
+-            new UserEntity.ProfileColumns(null, 0, null, "DEV-1", ""));
+-    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(unverifiedInspector));
+-
+-    UserEntity unknownRole =
+-        new UserEntity(
+-            "U-BAD-ROLE",
+-            new UserEntity.AccountColumns("u1", "hash", "13800000000", "SUPERUSER", true),
+-            new UserEntity.ProfileColumns(null, 0, null, null, null));
+-    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(unknownRole));
+-
+-    EventEntity strayDetailOnEmptyDraft =
+-        new EventEntity(
+-            "E-BAD-DET",
+-            "U-ORG-1",
+-            new EventEntity.ScheduleColumns("Draft", null, null, "0.00", "DRAFT"),
+-            new EventEntity.InventoryColumns(0, 0, 0, 0, 0, false),
+-            new EventEntity.GovernanceColumns(false, "", "0.085", "0.050", "0.150", "0.00"),
+-            new EventEntity.DetailColumns(false, "StrayDesc", null, null, null, null));
+-    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(strayDetailOnEmptyDraft));
+-
+-    OrderEntity badTimestampOrder =
+-        new OrderEntity(
+-            "O-BAD-TS",
+-            "U-1",
+-            "E-1",
+-            new OrderEntity.PaymentColumns(
+-                "BUY", "100.00", "PENDING", "NOT-A-DATE", BASE.plusMinutes(15).toString(), null));
+-    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(badTimestampOrder));
+-
+-    TicketEntity unpaidCredentialMismatch =
+-        new TicketEntity(
+-            "T-BAD-CRED",
+-            "O-1",
+-            "E-1",
+-            "U-1",
+-            new TicketEntity.CredentialColumns(null, null, BASE.toString(), "100.00", "UNUSED"));
+-    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(unpaidCredentialMismatch));
+-
+-    EventSettlementEntity tamperedNetSettlement =
+-        new EventSettlementEntity(
+-            "S-TAMPER",
+-            "E-1",
+-            "U-ORG-1",
+-            "1000.00",
+-            "85.00",
+-            "0.00",
+-            "999.99",
+-            BASE.toString());
+-    assertThrows(ValidationException.class, () -> EntityMappers.toDomain(tamperedNetSettlement));
++
++    for (WaitlistStatus wlStatus : WaitlistStatus.values()) {
++      WaitlistEntry original =
++          new WaitlistEntry("W-" + wlStatus.name(), "O-W", "U-1", "E-1", 3, wlStatus, BASE);
++      WaitlistEntry restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
++      assertEquals(original.getStatus(), restored.getStatus());
++      assertEquals(original.getQueueNumber(), restored.getQueueNumber());
++      assertEquals(original.getCreatedAt(), restored.getCreatedAt());
++    }
+   }
+ 
+   private static Event buildValidEventForStatus(EventStatus status) {
+--- a/app/src/test/java/com/courseproj/ticketing/infra/RepositoryAndGatewayTest.java
++++ b/app/src/test/java/com/courseproj/ticketing/infra/RepositoryAndGatewayTest.java
+@@ -11,6 +11,7 @@
+ import com.courseproj.ticketing.dto.EventDraftCommand;
+ import com.courseproj.ticketing.dto.EventSearchCriteria;
+ import com.courseproj.ticketing.exception.AuthenticationException;
++import com.courseproj.ticketing.exception.InvalidStateTransitionException;
+ import com.courseproj.ticketing.exception.RuleViolationException;
+ import com.courseproj.ticketing.exception.ValidationException;
+ import com.courseproj.ticketing.gateway.MockEscrowPaymentGateway;
+@@ -172,6 +173,7 @@
+         () -> gateway.createEscrowPayment("O-100", Money.of("120.00"), expires));
+ 
+     EscrowSessionSnapshot created = gateway.findSession("O-100").orElseThrow();
++    assertEquals(Money.of("100.00"), created.getOrderAmount());
+     assertEquals(DomainConstants.PLATFORM_ESCROW_ACCOUNT_ID, created.getBeneficiaryAccountId());
+     assertEquals(EscrowSessionStatus.CREATED, created.getStatus());
+ 
+@@ -217,12 +219,17 @@
+     db.userRepository().save(insp);
+     db.userRepository().save(admin);
+ 
+-    assertEquals(buyer, db.userRepository().findByUsername("alice").orElseThrow());
+-    assertEquals(
+-        Money.of("50.00"),
+-        db.userRepository().findOrganizerById("U-ORG-1").orElseThrow().getTotalSettledIncome());
++    Participant loadedBuyer =
++        (Participant) db.userRepository().findByUsername("alice").orElseThrow();
++    assertEquals(NOW.minusDays(2), loadedBuyer.getRegisteredAt());
++    assertEquals("13800000001", loadedBuyer.getPhone());
++    assertTrue(loadedBuyer.isRealNameVerified());
++    Organizer loadedOrg = db.userRepository().findOrganizerById("U-ORG-1").orElseThrow();
++    assertEquals(1, loadedOrg.getDelayCount());
++    assertEquals(Money.of("50.00"), loadedOrg.getTotalSettledIncome());
+     assertTrue(db.userRepository().findOrganizerById("U-BUY-1").isEmpty());
+     Inspector loadedInsp = db.userRepository().findInspectorById("U-INSP-1").orElseThrow();
++    assertEquals("DEV-01", loadedInsp.getDeviceId());
+     assertEquals(List.of("E:1;special", "E-2"), loadedInsp.getAuthorizedEventIds());
+ 
+     Participant dupName =
+@@ -307,8 +314,11 @@
+     Ticket collidingSeat =
+         Ticket.issueForPaidOrder("T-SEAT-DUP", secondOrder, "A-01", "QR-002", NOW);
+     assertThrows(RuleViolationException.class, () -> db.ticketRepository().save(collidingSeat));
++    assertTrue(db.ticketRepository().findById("T-SEAT-DUP").isEmpty());
+     Ticket collidingQr = Ticket.issueForPaidOrder("T-QR-DUP", secondOrder, "A-02", "QR-001", NOW);
+     assertThrows(RuleViolationException.class, () -> db.ticketRepository().save(collidingQr));
++    assertTrue(db.ticketRepository().findById("T-QR-DUP").isEmpty());
++    assertEquals("A-01", db.ticketRepository().findById("T-1").orElseThrow().getSeatNumber());
+ 
+     firstTicket.transitState(TicketStatus.REFUNDED);
+     db.ticketRepository().save(firstTicket);
+@@ -344,26 +354,48 @@
+     assertEquals(customRule, db.settlementRepository().getCurrentRule());
+ 
+     Comment c1 = new Comment("C-1", "E-PUB", "U-BUY-1", "alice", "Great concert!", NOW);
++    assertThrows(
++        InvalidStateTransitionException.class, () -> db.commentRepository().save(c1));
++    assertTrue(db.commentRepository().findByEventId("E-PUB").isEmpty());
++
++    EventSettlement settlement =
++        new EventSettlement(
++            "S-1", "E-PUB", "U-ORG-1", Money.ZERO, Money.ZERO, Money.of("150.00"), NOW);
++    assertThrows(
++        InvalidStateTransitionException.class,
++        () -> db.settlementRepository().saveSettlement(settlement));
++
++    Event concluded = db.eventRepository().findById("E-PUB").orElseThrow();
++    concluded.transitStatus(EventStatus.FINISHED);
++    db.eventRepository().save(concluded);
++
+     db.commentRepository().save(c1);
+     Comment overwriteAttempt = new Comment("C-1", "E-PUB", "U-BUY-1", "alice", "Tampered", NOW);
+     assertThrows(RuleViolationException.class, () -> db.commentRepository().save(overwriteAttempt));
+-    assertEquals(
+-        "Great concert!", db.commentRepository().findByEventId("E-PUB").get(0).getContent());
+-
+-    EventSettlement settlement =
+-        new EventSettlement(
+-            "S-1", "E-PUB", "U-ORG-1", Money.ZERO, Money.ZERO, Money.of("150.00"), NOW);
++    Comment loadedComment = db.commentRepository().findByEventId("E-PUB").get(0);
++    assertEquals("Great concert!", loadedComment.getContent());
++    assertEquals("alice", loadedComment.getAuthorUsername());
++    assertEquals(NOW, loadedComment.getCreatedAt());
++
+     db.settlementRepository().saveSettlement(settlement);
+-    assertEquals(
+-        Money.of("-150.00"),
+-        db.settlementRepository().findSettlementByEventId("E-PUB").orElseThrow().getNetIncome());
++    EventSettlement loadedSettlement =
++        db.settlementRepository().findSettlementByEventId("E-PUB").orElseThrow();
++    assertEquals(Money.of("-150.00"), loadedSettlement.getNetIncome());
++    assertEquals(Money.of("150.00"), loadedSettlement.getPenaltyAmount());
+     EventSettlement dupSettlement =
+         new EventSettlement(
+             "S-2", "E-PUB", "U-ORG-1", Money.of("100.00"), Money.of("10.00"), Money.ZERO, NOW);
+     assertThrows(
+         RuleViolationException.class,
+         () -> db.settlementRepository().saveSettlement(dupSettlement));
+-
++    assertEquals(
++        "S-1",
++        db.settlementRepository().findSettlementByEventId("E-PUB").orElseThrow().getSettlementId());
++
++    verifyAuditLogAppendOnlyAndRollback(db);
++  }
++
++  private static void verifyAuditLogAppendOnlyAndRollback(TicketDatabase db) {
+     AuditLog log1 =
+         new AuditLog(
+             "L-1",
+@@ -380,12 +412,16 @@
+             UserRole.ADMIN,
+             AuditAction.ADMIN_QUERY_SENSITIVE,
+             "E-PUB",
+-            NOW.plusMinutes(5),
++            NOW.plusNanos(50_000_000L),
+             "Queried");
+     db.auditLogRepository().append(log1);
+     db.auditLogRepository().append(log2);
+     assertThrows(RuleViolationException.class, () -> db.auditLogRepository().append(log1));
+-    assertEquals(List.of(log2, log1), db.auditLogRepository().query(null));
++    List<AuditLog> queriedLogs = db.auditLogRepository().query(null);
++    assertEquals(List.of(log2, log1), queriedLogs);
++    assertEquals(AuditAction.ADMIN_QUERY_SENSITIVE, queriedLogs.get(0).getActionType());
++    assertEquals("Queried", queriedLogs.get(0).getResult());
++    assertEquals(NOW.plusNanos(50_000_000L), queriedLogs.get(0).getTimestamp());
+     assertEquals(
+         List.of(log2),
+         db.auditLogRepository()
+--- /dev/null
++++ b/app/src/test/java/com/courseproj/ticketing/infra/RepositoryRoundOneAuditRegressionTest.java
+@@ -0,0 +1,382 @@
++package com.courseproj.ticketing.infra;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertThrows;
++import static org.junit.Assert.assertTrue;
++
++import com.courseproj.ticketing.dto.EventDraftCommand;
++import com.courseproj.ticketing.exception.AuthenticationException;
++import com.courseproj.ticketing.exception.InvalidStateTransitionException;
++import com.courseproj.ticketing.exception.RuleViolationException;
++import com.courseproj.ticketing.exception.ValidationException;
++import com.courseproj.ticketing.gateway.MockEscrowPaymentGateway;
++import com.courseproj.ticketing.gateway.MockEscrowPaymentGateway.EscrowSessionStatus;
++import com.courseproj.ticketing.gateway.MockThirdPartyAuthGateway;
++import com.courseproj.ticketing.infra.db.InMemoryTicketDatabase;
++import com.courseproj.ticketing.infra.db.RoomTicketDatabase;
++import com.courseproj.ticketing.infra.db.TicketDatabase;
++import com.courseproj.ticketing.model.Comment;
++import com.courseproj.ticketing.model.DomainConstants;
++import com.courseproj.ticketing.model.Event;
++import com.courseproj.ticketing.model.EventDetail;
++import com.courseproj.ticketing.model.EventSnapshot;
++import com.courseproj.ticketing.model.EventStatus;
++import com.courseproj.ticketing.model.Money;
++import com.courseproj.ticketing.model.Order;
++import com.courseproj.ticketing.model.OrderMode;
++import com.courseproj.ticketing.model.OrderStatus;
++import com.courseproj.ticketing.model.Organizer;
++import com.courseproj.ticketing.model.Participant;
++import com.courseproj.ticketing.model.PlatformRule;
++import com.courseproj.ticketing.model.Ticket;
++import com.courseproj.ticketing.model.TicketStatus;
++import com.courseproj.ticketing.model.WaitlistEntry;
++import com.courseproj.ticketing.model.WaitlistStatus;
++import java.math.BigDecimal;
++import java.time.Clock;
++import java.time.Instant;
++import java.time.LocalDateTime;
++import java.time.ZoneOffset;
++import java.util.List;
++import org.junit.Test;
++
++/**
++ * Targeted deterministic regression suite covering Round 1 M2 audit findings (#1-#10 and S-1..S-3).
++ */
++public class RepositoryRoundOneAuditRegressionTest {
++  private static final LocalDateTime NOW = LocalDateTime.of(2026, 12, 1, 12, 0);
++  private static final Clock CLOCK =
++      Clock.fixed(Instant.parse("2026-12-01T12:00:00Z"), ZoneOffset.UTC);
++
++  @Test
++  public void escrowGatewayBlocksUnpaidZeroOrClosedPartialRefundsAndCrossOrderTxnReplay() {
++    MockEscrowPaymentGateway gateway = new MockEscrowPaymentGateway();
++    LocalDateTime expires = NOW.plusMinutes(15);
++
++    gateway.createEscrowPayment("O-CLOSED", Money.of("100.00"), expires);
++    assertTrue(gateway.closePayment("O-CLOSED"));
++    assertThrows(
++        RuleViolationException.class, () -> gateway.refund("O-CLOSED", Money.of("20.00")));
++    assertEquals(Money.ZERO, gateway.getEscrowBalance());
++    assertEquals(
++        EscrowSessionStatus.CLOSED, gateway.findSession("O-CLOSED").orElseThrow().getStatus());
++    assertThrows(
++        RuleViolationException.class,
++        () -> gateway.createEscrowPayment("O-CLOSED", Money.of("100.00"), expires));
++    assertEquals(
++        EscrowSessionStatus.CLOSED, gateway.findSession("O-CLOSED").orElseThrow().getStatus());
++
++    gateway.createEscrowPayment("O-CREATED", Money.of("100.00"), expires);
++    assertThrows(RuleViolationException.class, () -> gateway.refund("O-CREATED", Money.ZERO));
++    assertEquals(Money.ZERO, gateway.getEscrowBalance());
++    assertEquals(
++        EscrowSessionStatus.CREATED, gateway.findSession("O-CREATED").orElseThrow().getStatus());
++
++    gateway.createEscrowPayment("O-OTHER", Money.of("50.00"), expires);
++    assertTrue(gateway.captureEscrowPayment("O-CREATED", "TXN-SHARED"));
++    assertEquals(Money.of("100.00"), gateway.getEscrowBalance());
++    assertThrows(
++        RuleViolationException.class, () -> gateway.captureEscrowPayment("O-OTHER", "TXN-SHARED"));
++    assertEquals(Money.of("100.00"), gateway.getEscrowBalance());
++    assertEquals(
++        EscrowSessionStatus.CREATED, gateway.findSession("O-OTHER").orElseThrow().getStatus());
++
++    MockThirdPartyAuthGateway authGateway = new MockThirdPartyAuthGateway();
++    authGateway.markEndpointUnreachable("https://Auth.Gov.Mock/verify");
++    assertThrows(
++        AuthenticationException.class,
++        () -> authGateway.verifyIdentity("https://auth.gov.mock/verify", "PASS-01"));
++    authGateway.restoreEndpoint("https://AUTH.GOV.MOCK/verify");
++    assertTrue(authGateway.verifyIdentity("https://auth.gov.mock/verify", "PASS-01"));
++  }
++
++  @Test
++  public void ticketAndWaitlistRejectUnpaidOrdersMismatchedModesAndDuplicateOrderTransactions() {
++    TicketDatabase db = new InMemoryTicketDatabase(CLOCK);
++    seedOrganizerParticipantAndPublishedEvent(db);
++    Participant p2 = new Participant("U-BUY-2", "bob", "h2", "13800000002", true, NOW);
++    db.userRepository().save(p2);
++
++    Order pendingBuy =
++        new Order(
++            "O-PEND-BUY",
++            "U-BUY-1",
++            "E-PUB",
++            OrderMode.BUY,
++            Money.of("100.00"),
++            NOW,
++            NOW.plusMinutes(15));
++    db.orderRepository().save(pendingBuy);
++
++    Ticket unpaidTicket =
++        Ticket.rehydrate(
++            Ticket.PersistedState.builder()
++                .ticketId("T-UNPAID")
++                .orderId("O-PEND-BUY")
++                .eventId("E-PUB")
++                .userId("U-BUY-1")
++                .seatNumber("A-01")
++                .qrCode("QR-UNPAID")
++                .purchaseTime(NOW)
++                .paidAmount(Money.of("100.00"))
++                .status(TicketStatus.UNUSED)
++                .build());
++    assertThrows(RuleViolationException.class, () -> db.ticketRepository().save(unpaidTicket));
++    assertTrue(db.ticketRepository().findById("T-UNPAID").isEmpty());
++
++    pendingBuy.markPaid("TXN-BUY-1", NOW.plusMinutes(1));
++    db.orderRepository().save(pendingBuy);
++    Ticket buyWaitlistMismatch =
++        Ticket.createWaitlisting(
++            "T-BAD-MODE", "O-PEND-BUY", "E-PUB", "U-BUY-1", Money.of("100.00"), NOW);
++    assertThrows(
++        RuleViolationException.class, () -> db.ticketRepository().save(buyWaitlistMismatch));
++    assertTrue(db.ticketRepository().findById("T-BAD-MODE").isEmpty());
++
++    Order replayTxnOrder =
++        new Order(
++            "O-REPLAY",
++            "U-BUY-2",
++            "E-PUB",
++            OrderMode.BUY,
++            Money.of("100.00"),
++            NOW,
++            NOW.plusMinutes(15));
++    replayTxnOrder.markPaid("TXN-BUY-1", NOW.plusMinutes(2));
++    assertThrows(RuleViolationException.class, () -> db.orderRepository().save(replayTxnOrder));
++    assertTrue(db.orderRepository().findById("O-REPLAY").isEmpty());
++
++    Order pendingWl =
++        new Order(
++            "O-PEND-WL",
++            "U-BUY-2",
++            "E-PUB",
++            OrderMode.WAITLIST,
++            Money.of("100.00"),
++            NOW,
++            NOW.plusMinutes(15));
++    db.orderRepository().save(pendingWl);
++    WaitlistEntry unpaidWl =
++        new WaitlistEntry(
++            "W-UNPAID", "O-PEND-WL", "U-BUY-2", "E-PUB", 1, WaitlistStatus.WAITING, NOW);
++    assertThrows(RuleViolationException.class, () -> db.waitlistRepository().save(unpaidWl));
++    assertTrue(db.waitlistRepository().findByOrderId("O-PEND-WL").isEmpty());
++  }
++
++  @Test
++  public void updateGuardsBlockReverseTransitionsAndTamperingOnTicketOrderEventWaitlistAndUser() {
++    TicketDatabase db = new InMemoryTicketDatabase(CLOCK);
++    seedOrganizerParticipantAndPublishedEvent(db);
++
++    Order order =
++        new Order(
++            "O-1",
++            "U-BUY-1",
++            "E-PUB",
++            OrderMode.WAITLIST,
++            Money.of("100.00"),
++            NOW,
++            NOW.plusMinutes(15));
++    order.markPaid("TXN-ORIG", NOW);
++    db.orderRepository().save(order);
++
++    Order tamperedTxn =
++        Order.rehydrate(
++            Order.PersistedState.builder()
++                .orderId("O-1")
++                .userId("U-BUY-1")
++                .eventId("E-PUB")
++                .mode(OrderMode.WAITLIST)
++                .amount(Money.of("100.00"))
++                .status(OrderStatus.PAID)
++                .createdAt(NOW)
++                .expiresAt(NOW.plusMinutes(15))
++                .transactionId("TXN-TAMPER")
++                .build());
++    assertThrows(RuleViolationException.class, () -> db.orderRepository().save(tamperedTxn));
++    assertEquals("TXN-ORIG", db.orderRepository().findById("O-1").orElseThrow().getTransactionId());
++
++    WaitlistEntry wl =
++        new WaitlistEntry("W-1", "O-1", "U-BUY-1", "E-PUB", 1, WaitlistStatus.WAITING, NOW);
++    db.waitlistRepository().save(wl);
++    wl.transitTo(WaitlistStatus.FULFILLED);
++    db.waitlistRepository().save(wl);
++    WaitlistEntry revivedWl =
++        new WaitlistEntry("W-1", "O-1", "U-BUY-1", "E-PUB", 1, WaitlistStatus.WAITING, NOW);
++    assertThrows(
++        InvalidStateTransitionException.class, () -> db.waitlistRepository().save(revivedWl));
++    assertEquals(
++        WaitlistStatus.FULFILLED,
++        db.waitlistRepository().findByOrderId("O-1").orElseThrow().getStatus());
++
++    Ticket ticket = Ticket.issueForPaidOrder("T-1", order, "A-01", "QR-ORIG", NOW);
++    ticket.transitState(TicketStatus.CHECKED_IN);
++    db.ticketRepository().save(ticket);
++
++    Ticket revivedTicket =
++        Ticket.rehydrate(
++            Ticket.PersistedState.builder()
++                .ticketId("T-1")
++                .orderId("O-1")
++                .eventId("E-PUB")
++                .userId("U-BUY-1")
++                .seatNumber("A-01")
++                .qrCode("QR-ORIG")
++                .purchaseTime(NOW)
++                .paidAmount(Money.of("100.00"))
++                .status(TicketStatus.UNUSED)
++                .build());
++    assertThrows(
++        InvalidStateTransitionException.class, () -> db.ticketRepository().save(revivedTicket));
++    assertEquals(
++        TicketStatus.CHECKED_IN, db.ticketRepository().findById("T-1").orElseThrow().getStatus());
++
++    Ticket tamperedQrTicket =
++        Ticket.rehydrate(
++            Ticket.PersistedState.builder()
++                .ticketId("T-1")
++                .orderId("O-1")
++                .eventId("E-PUB")
++                .userId("U-BUY-1")
++                .seatNumber("A-01")
++                .qrCode("QR-NEW")
++                .purchaseTime(NOW)
++                .paidAmount(Money.of("100.00"))
++                .status(TicketStatus.CHECKED_IN)
++                .build());
++    assertThrows(RuleViolationException.class, () -> db.ticketRepository().save(tamperedQrTicket));
++    assertEquals("QR-ORIG", db.ticketRepository().findById("T-1").orElseThrow().getQrCode());
++
++    verifyEventAndUserUpdateMonotonicity(db);
++  }
++
++  @Test
++  public void organizerCommentRejectionNullDraftOrderingAndNestedRollbackParity() {
++    TicketDatabase db = new InMemoryTicketDatabase(CLOCK);
++    seedOrganizerParticipantAndPublishedEvent(db);
++
++    Event rawDraft = new Event("E-A-RAW", "U-ORG-1", "RawDraft");
++    db.eventRepository().save(rawDraft);
++    Event cfgDraft = new Event("E-B-CFG", "U-ORG-1", "CfgDraft");
++    cfgDraft.applyDraft(
++        EventDraftCommand.standard(
++            "CfgDraft",
++            NOW.plusDays(3),
++            NOW,
++            Money.of("50.00"),
++            10,
++            new EventDetail("Desc", List.of(), "", "Consent", "Zone")));
++    db.eventRepository().save(cfgDraft);
++    List<Event> drafts = db.eventRepository().findByStatus(EventStatus.DRAFT);
++    assertEquals(
++        List.of("E-B-CFG", "E-A-RAW"),
++        List.of(drafts.get(0).getEventId(), drafts.get(1).getEventId()));
++
++    Event pub = db.eventRepository().findById("E-PUB").orElseThrow();
++    pub.transitStatus(EventStatus.FINISHED);
++    db.eventRepository().save(pub);
++
++    Comment orgComment =
++        new Comment("C-ORG", "E-PUB", "U-ORG-1", "org1", "Official self-praise!", NOW);
++    assertThrows(RuleViolationException.class, () -> db.commentRepository().save(orgComment));
++    assertTrue(db.commentRepository().findByEventId("E-PUB").isEmpty());
++
++    int count =
++        db.transactionManager()
++            .executeInTransaction(
++                () -> {
++                  db.userRepository()
++                      .save(new Participant("U-TX-OK", "dave", "h", "13600000009", true, NOW));
++                  return 1;
++                });
++    assertEquals(1, count);
++    assertTrue(db.userRepository().findById("U-TX-OK").isPresent());
++
++    PlatformRule ruleBefore = db.settlementRepository().getCurrentRule();
++    assertThrows(
++        RuleViolationException.class,
++        () ->
++            db.transactionManager()
++                .runInTransaction(
++                    () -> {
++                      db.settlementRepository()
++                          .saveCurrentRule(
++                              new PlatformRule(
++                                  "R-TEMP",
++                                  new BigDecimal("0.12"),
++                                  new BigDecimal("0.05"),
++                                  new BigDecimal("0.15"),
++                                  DomainConstants.DEFAULT_TIERED_REFUND_SPEC,
++                                  NOW));
++                      db.userRepository()
++                          .save(new Participant("U-NEST", "eve", "h", "13600000010", true, NOW));
++                      try {
++                        db.transactionManager()
++                            .runInTransaction(
++                                () -> {
++                                  throw new ValidationException("inner failure");
++                                });
++                      } catch (ValidationException ignored) {
++                        // Outer caller attempts to swallow inner transaction failure.
++                      }
++                    }));
++    assertTrue(db.userRepository().findById("U-NEST").isEmpty());
++    assertEquals(ruleBefore, db.settlementRepository().getCurrentRule());
++
++    assertThrows(ValidationException.class, () -> RoomTicketDatabase.from(null));
++    assertThrows(
++        ValidationException.class, () -> db.transactionManager().executeInTransaction(null));
++    assertThrows(ValidationException.class, () -> db.transactionManager().runInTransaction(null));
++  }
++
++  private static void verifyEventAndUserUpdateMonotonicity(TicketDatabase db) {
++    Event tamperedPrice =
++        Event.rehydrate(
++            EventSnapshot.builder()
++                .eventId("E-PUB")
++                .organizerId("U-ORG-1")
++                .title("Main Show")
++                .eventTime(NOW.plusDays(5))
++                .saleStartTime(NOW.minusHours(1))
++                .price(Money.of("999.00"))
++                .maxCapacity(10)
++                .status(EventStatus.PUBLISHED)
++                .detail(new EventDetail("Desc", List.of(), "", "Consent", "Zone A"))
++                .build());
++    assertThrows(RuleViolationException.class, () -> db.eventRepository().save(tamperedPrice));
++    assertEquals(
++        Money.of("100.00"), db.eventRepository().findById("E-PUB").orElseThrow().getPrice());
++
++    Organizer org = db.userRepository().findOrganizerById("U-ORG-1").orElseThrow();
++    org.recordDelay();
++    db.userRepository().save(org);
++    Organizer zeroedDelay =
++        new Organizer("U-ORG-1", "org1", "hash", "13900000000", true, 0, Money.ZERO);
++    assertThrows(RuleViolationException.class, () -> db.userRepository().save(zeroedDelay));
++    assertEquals(1, db.userRepository().findOrganizerById("U-ORG-1").orElseThrow().getDelayCount());
++
++    Participant downgradedBuyer =
++        new Participant("U-BUY-1", "alice", "hash", "13800000000", false, NOW.minusDays(1));
++    assertThrows(RuleViolationException.class, () -> db.userRepository().save(downgradedBuyer));
++    assertTrue(db.userRepository().findById("U-BUY-1").orElseThrow().isRealNameVerified());
++  }
++
++  private static void seedOrganizerParticipantAndPublishedEvent(TicketDatabase db) {
++    db.userRepository()
++        .save(new Organizer("U-ORG-1", "org1", "hash", "13900000000", true, 0, Money.ZERO));
++    db.userRepository()
++        .save(new Participant("U-BUY-1", "alice", "hash", "13800000000", true, NOW.minusDays(1)));
++    Event event = new Event("E-PUB", "U-ORG-1", "Main Show");
++    event.applyDraft(
++        EventDraftCommand.standard(
++            "Main Show",
++            NOW.plusDays(5),
++            NOW.minusHours(1),
++            Money.of("100.00"),
++            10,
++            new EventDetail("Desc", List.of(), "", "Consent", "Zone A")));
++    event.submitForReview(PlatformRule.defaultRule(NOW));
++    event.transitStatus(EventStatus.PUBLISHED);
++    db.eventRepository().save(event);
++  }
++}

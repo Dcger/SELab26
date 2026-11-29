@@ -11,3 +11,5 @@
 {"time": "20261129T105422.400330Z", "action": "gate_started", "attempt": "round-1/fix-20261129T105422.325090Z", "command": ["./gradlew", "checkstyle", "testDebugUnitTest", "--rerun-tasks"]}
 {"time": "20261129T105438.429728Z", "action": "gate_finished", "attempt": "round-1/fix-20261129T105422.325090Z", "exit_code": 0}
 {"time": "20261129T105438.430954Z", "action": "transition", "scope": "M2 存储与网关模块（Room实体/DAO、共享双向水合映射、ACID快照回滚事务、实名与公户托管支付模拟网关及单测）", "base": "812abc63de2f90aa987b50725e42058883a0ff9b", "round": 2, "phase": "review"}
+{"time": "20261129T105451.157752Z", "action": "review_started", "attempt": "round-2/agy-20261129T105451.138574Z", "model": "gemini-4-neon-high", "effort": "high"}
+{"time": "20261129T110224.043782Z", "action": "review_received", "attempt": "round-2/agy-20261129T105451.138574Z", "exit_code": 0}
