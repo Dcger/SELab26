@@ -1,0 +1,6 @@
+{
+  "scope": "M2 存储与网关模块（Room实体/DAO、共享双向水合映射、ACID快照回滚事务、实名与公户托管支付模拟网关及单测）",
+  "base": "812abc63de2f90aa987b50725e42058883a0ff9b",
+  "round": 1,
+  "phase": "review"
+}
