@@ -9,11 +9,14 @@ import com.courseproj.ticketing.infra.db.TicketDatabase;
 import com.courseproj.ticketing.infra.db.TicketingRoomDatabase;
 import com.courseproj.ticketing.model.Event;
 import com.courseproj.ticketing.model.EventDetail;
+import com.courseproj.ticketing.model.EventStatus;
 import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.Order;
+import com.courseproj.ticketing.model.OrderStatus;
 import com.courseproj.ticketing.model.PlatformRule;
 import com.courseproj.ticketing.model.UserAccount;
 import com.courseproj.ticketing.model.UserRole;
+import com.courseproj.ticketing.model.WaitlistEntry;
 import com.courseproj.ticketing.service.AuthService;
 import com.courseproj.ticketing.service.CheckInService;
 import com.courseproj.ticketing.service.CommentService;
@@ -21,13 +24,14 @@ import com.courseproj.ticketing.service.EventService;
 import com.courseproj.ticketing.service.SettlementService;
 import com.courseproj.ticketing.service.TicketOrderService;
 import com.courseproj.ticketing.service.WaitlistService;
-import java.time.Clock;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
- * Standalone application dependency container wiring Room SQLite repositories, mock gateways,
- * services, and initial demo seed data for manual acceptance testing.
+ * Standalone application dependency container wiring Room SQLite repositories, rehydrated escrow
+ * gateway, adjustable test clock, business services, and idempotent demo seed data.
  */
 public class AppContainer {
   public static final String DEMO_ADMIN_USER = "admin";
@@ -44,7 +48,8 @@ public class AppContainer {
   private final TicketDatabase db;
   private final MockThirdPartyAuthGateway authGateway;
   private final MockEscrowPaymentGateway paymentGateway;
-  private final Clock clock;
+  private final MutableAppClock clock;
+  private final Runnable clearStorageAction;
 
   private final AuthService authService;
   private final EventService eventService;
@@ -55,10 +60,26 @@ public class AppContainer {
   private final CommentService commentService;
 
   public AppContainer(Context context) {
-    this.clock = Clock.systemDefaultZone();
+    this(createRoomBundle(context, new MutableAppClock()));
+  }
+
+  private record RoomBundle(TicketDatabase db, MutableAppClock clock, Runnable clearAction) {}
+
+  private static RoomBundle createRoomBundle(Context context, MutableAppClock clock) {
     TicketingRoomDatabase roomDb =
         TicketingRoomDatabase.createPersistent(context, TicketingRoomDatabase.DEFAULT_DB_NAME);
-    this.db = RoomTicketDatabase.from(roomDb, clock);
+    return new RoomBundle(RoomTicketDatabase.from(roomDb, clock), clock, roomDb::clearAllTables);
+  }
+
+  private AppContainer(RoomBundle bundle) {
+    this(bundle.db(), bundle.clock(), bundle.clearAction());
+  }
+
+  /** Package/test constructor supporting JVM tests without Android Context. */
+  public AppContainer(TicketDatabase db, MutableAppClock clock, Runnable clearStorageAction) {
+    this.db = db;
+    this.clock = clock;
+    this.clearStorageAction = clearStorageAction;
     this.authGateway = new MockThirdPartyAuthGateway();
     this.paymentGateway = new MockEscrowPaymentGateway();
 
@@ -69,6 +90,34 @@ public class AppContainer {
     this.settlementService = new SettlementService(db, authService, clock);
     this.checkInService = new CheckInService(db, authService);
     this.commentService = new CommentService(db, authService);
+    rehydrateEscrowGateway();
+  }
+
+  /**
+   * Restores in-memory escrow sessions from all persisted SQLite orders so refunds, cancellations,
+   * and timeout sweeps remain functional across process restarts.
+   */
+  public final void rehydrateEscrowGateway() {
+    for (EventStatus eventStatus : EventStatus.values()) {
+      for (Event ev : db.eventRepository().findByStatus(eventStatus)) {
+        for (OrderStatus orderStatus : OrderStatus.values()) {
+          for (Order order :
+              db.orderRepository().findByEventAndStatus(ev.getEventId(), orderStatus)) {
+            paymentGateway.rehydrateOrderSession(order);
+          }
+        }
+      }
+    }
+  }
+
+  /** Computes a same-calendar-day future show time that never crosses midnight after 21:00. */
+  public static LocalDateTime computeSameDayShowTime(LocalDateTime now) {
+    LocalDateTime lateTonight = now.toLocalDate().atTime(23, 55);
+    if (now.isBefore(lateTonight)) {
+      return lateTonight;
+    }
+    LocalDateTime endOfDay = now.toLocalDate().atTime(23, 59, 59);
+    return now.isBefore(endOfDay) ? endOfDay : now.plusSeconds(1);
   }
 
   /** Seeds idempotent demo accounts, events, and a sample ticket on first launch. */
@@ -76,7 +125,7 @@ public class AppContainer {
     if (db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()) {
       return;
     }
-    LocalDateTime now = LocalDateTime.now(clock);
+    LocalDateTime now = clock.now();
     UserAccount admin =
         authService.register(
             DEMO_ADMIN_USER, "13600000001", DEMO_ADMIN_PASS, UserRole.ADMIN, "PASS-ADMIN");
@@ -93,50 +142,74 @@ public class AppContainer {
             DEMO_SCANNER_USER, "13700000001", DEMO_SCANNER_PASS, UserRole.INSPECTOR, "PASS-SCAN");
 
     settlementService.configureRules(admin.getUserId(), PlatformRule.defaultRule(now));
+    seedSampleEvents(admin, org, buyer, scanner, now);
+  }
 
+  private void seedSampleEvents(
+      UserAccount admin,
+      UserAccount org,
+      UserAccount buyer,
+      UserAccount scanner,
+      LocalDateTime now) {
+    LocalDateTime sameDayShow = computeSameDayShowTime(now);
+    LocalDateTime startOfToday = now.toLocalDate().atStartOfDay();
     Event todayShow =
-        eventService.createDraft(
-            org.getUserId(),
+        publishSample(
+            org,
+            admin,
+            scanner,
             EventDraftCommand.standard(
-                "校园草坪音乐节（今日可检票）",
-                now.plusHours(3),
-                now.minusHours(2),
+                "校园草坪音乐节（今日可购可检票）",
+                sameDayShow,
+                startOfToday,
                 Money.of("120.00"),
                 10,
                 new EventDetail(
                     "户外现场音乐演出，今日即可体验购票与扫码核验。",
                     List.of("poster_music.png"),
-                    "入场请出示电子票二维码",
+                    "https://media.mock/music.mp4",
                     "本人已知晓阶梯退票与检票规则。",
                     "南操场大舞台")));
-    eventService.submitForAudit(org.getUserId(), todayShow.getEventId());
-    eventService.auditEvent(admin.getUserId(), todayShow.getEventId(), true);
-    eventService.assignInspector(org.getUserId(), todayShow.getEventId(), scanner.getUserId());
 
     Order sampleOrder =
         ticketOrderService.submitOrder(buyer.getUserId(), todayShow.getEventId(), true, null, now);
     ticketOrderService.onPaymentSuccess(sampleOrder.getOrderId(), "TXN-DEMO-001", now);
 
-    Event realNameShow =
-        eventService.createDraft(
-            org.getUserId(),
-            new EventDraftCommand(
-                "交响乐新年专场（实名+限量2座）",
-                now.plusDays(10),
-                now.minusHours(1),
-                Money.of("200.00"),
-                2,
-                true,
-                "https://org-auth.mock/verify",
-                new EventDetail(
-                    "实名制限量专场，满员后可测试预付款候补队列。",
-                    List.of("poster_symphony.png"),
-                    "需持有效实名认证令牌购票",
-                    "同意实名制购票与退票手续费条款。",
-                    "大礼堂音乐厅")));
-    eventService.submitForAudit(org.getUserId(), realNameShow.getEventId());
-    eventService.auditEvent(admin.getUserId(), realNameShow.getEventId(), true);
-    eventService.assignInspector(org.getUserId(), realNameShow.getEventId(), scanner.getUserId());
+    publishSample(
+        org,
+        admin,
+        scanner,
+        new EventDraftCommand(
+            "交响乐新年专场（实名+限量2座）",
+            now.plusDays(10),
+            now.minusHours(1),
+            Money.of("200.00"),
+            2,
+            true,
+            "https://org-auth.mock/verify",
+            new EventDetail(
+                "实名制限量专场，满员后可测试预付款候补队列。",
+                List.of("poster_symphony.png"),
+                "",
+                "同意实名制购票与退票手续费条款。",
+                "大礼堂音乐厅")));
+
+    publishSample(
+        org,
+        admin,
+        scanner,
+        EventDraftCommand.standard(
+            "春季巡演标准场（10座测30%与退票）",
+            now.plusDays(8),
+            now.minusHours(1),
+            Money.of("100.00"),
+            10,
+            new EventDetail(
+                "标准10座场次，方便测试30%余票分界、阶梯退票与推迟免责退票。",
+                List.of("poster_tour.png"),
+                "",
+                "本人同意阶梯退票与场次变更规则。",
+                "体育馆 A 区")));
 
     Event pendingShow =
         eventService.createDraft(
@@ -150,10 +223,69 @@ public class AppContainer {
                 new EventDetail(
                     "待审核演示活动，可在管理员控制台执行通过或驳回。",
                     List.of("poster_ai.png"),
-                    "审核通过后正式开售",
+                    "",
                     "同意参会知情同意书。",
                     "报告厅 B101")));
     eventService.submitForAudit(org.getUserId(), pendingShow.getEventId());
+  }
+
+  private Event publishSample(
+      UserAccount org, UserAccount admin, UserAccount scanner, EventDraftCommand command) {
+    Event draft = eventService.createDraft(org.getUserId(), command);
+    eventService.submitForAudit(org.getUserId(), draft.getEventId());
+    Event published = eventService.auditEvent(admin.getUserId(), draft.getEventId(), true);
+    eventService.assignInspector(org.getUserId(), published.getEventId(), scanner.getUserId());
+    return published;
+  }
+
+  /** Resets database, escrow sessions, and simulated clock, then re-seeds demo data cleanly. */
+  public void resetDemoData() {
+    if (clearStorageAction != null) {
+      clearStorageAction.run();
+    }
+    paymentGateway.clearAllSessions();
+    clock.resetToSystemTime();
+    seedDemoDataIfEmpty();
+  }
+
+  /**
+   * Executes coordinated post-deadline cleanup for an event: sweeps expired pending orders,
+   * refunds unfilled waitlists, and expires unchecked tickets / finishes the event.
+   */
+  public String runDeadlineCleanup(String eventId, LocalDateTime atTime) {
+    int closedOrders = ticketOrderService.sweepExpiredOrders(atTime);
+    int refundedWaitlist = waitlistService.refundUnfilledWaitlist(eventId, atTime);
+    int expiredTickets = checkInService.expireUncheckedTickets(eventId, atTime);
+    return "超时关单: "
+        + closedOrders
+        + " | 候补全退: "
+        + refundedWaitlist
+        + " | 缺席过期: "
+        + expiredTickets;
+  }
+
+  /** Lists active PENDING orders belonging to a participant across all published events. */
+  public List<Order> listUserPendingOrders(String participantUserId) {
+    List<Order> result = new ArrayList<>();
+    for (Event ev : db.eventRepository().findByStatus(EventStatus.PUBLISHED)) {
+      Optional<Order> pending =
+          db.orderRepository().findPendingOrderByUserAndEvent(participantUserId, ev.getEventId());
+      pending.ifPresent(result::add);
+    }
+    return result;
+  }
+
+  /** Finds a participant's active waitlist entry for display of queueNumber. */
+  public Optional<WaitlistEntry> findActiveWaitlistEntry(String participantUserId, String eventId) {
+    return db.waitlistRepository().findActiveByUserAndEvent(participantUserId, eventId);
+  }
+
+  public MutableAppClock clock() {
+    return clock;
+  }
+
+  public LocalDateTime now() {
+    return clock.now();
   }
 
   public TicketDatabase database() {

@@ -16,8 +16,9 @@ import com.courseproj.ticketing.ui.client.ClientDashboardActivity;
 import com.courseproj.ticketing.ui.common.UiKit;
 import com.courseproj.ticketing.ui.scanner.ScannerTerminalActivity;
 
-/** Entry activity hosting real-name registration, login, and one-tap demo role switching. */
+/** Entry activity hosting real-name registration, login, clock controls, and demo role switcher. */
 public class MainActivity extends AppCompatActivity {
+  private LinearLayout root;
   private EditText usernameInput;
   private EditText passwordInput;
 
@@ -25,12 +26,24 @@ public class MainActivity extends AppCompatActivity {
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
     setTitle("活动票务与报名系统");
-    LinearLayout root = UiKit.createScrollableRoot(this);
+    root = UiKit.createScrollableRoot(this);
+    render();
+  }
+
+  @Override
+  protected void onResume() {
+    super.onResume();
+    render();
+  }
+
+  private void render() {
+    root.removeAllViews();
+    UiKit.addClockBanner(this, root, this::render);
 
     LinearLayout loginCard = UiKit.card(this);
     loginCard.addView(UiKit.heading(this, "账号登录"));
     usernameInput = UiKit.input(this, "用户名", AppContainer.DEMO_BUYER_USER);
-    passwordInput = UiKit.input(this, "密码", AppContainer.DEMO_BUYER_PASS);
+    passwordInput = UiKit.passwordInput(this, "密码", AppContainer.DEMO_BUYER_PASS);
     loginCard.addView(usernameInput);
     loginCard.addView(passwordInput);
     loginCard.addView(UiKit.button(this, "登录", v -> performLogin()));
@@ -40,7 +53,9 @@ public class MainActivity extends AppCompatActivity {
     LinearLayout quickCard = UiKit.card(this);
     quickCard.addView(UiKit.heading(this, "演示账号一键切换"));
     quickCard.addView(
-        UiKit.body(this, "预置数据已自动初始化：含今日可检票音乐节、实名限量场次及待审核场次。"));
+        UiKit.body(
+            this,
+            "已预置：今日音乐节(含buyer门票，当日可扫码)、实名2座场(测候补)、10座标准场(测30%与退票)、待审核论坛。"));
     quickCard.addView(
         UiKit.button(
             this,
@@ -66,7 +81,23 @@ public class MainActivity extends AppCompatActivity {
             this,
             "平台管理员 (admin)",
             v -> quickLogin(AppContainer.DEMO_ADMIN_USER, AppContainer.DEMO_ADMIN_PASS)));
+    quickCard.addView(UiKit.button(this, "重置演示数据与时钟", v -> confirmReset()));
     root.addView(quickCard);
+  }
+
+  private void confirmReset() {
+    new AlertDialog.Builder(this)
+        .setTitle("重置演示数据")
+        .setMessage("清空本地数据库、重置模拟时钟并重新初始化全部演示账号与场次？")
+        .setPositiveButton(
+            "确认重置",
+            (d, w) -> {
+              UiKit.container(this).resetDemoData();
+              UiKit.toast(this, "演示数据已重置");
+              render();
+            })
+        .setNegativeButton("取消", null)
+        .show();
   }
 
   private void performLogin() {
@@ -90,7 +121,7 @@ public class MainActivity extends AppCompatActivity {
 
     EditText userEt = UiKit.input(this, "用户名", "");
     EditText phoneEt = UiKit.input(this, "手机号", "13800009999");
-    EditText passEt = UiKit.input(this, "密码", "Pass123!");
+    EditText passEt = UiKit.passwordInput(this, "密码", "Pass123!");
     EditText tokenEt = UiKit.input(this, "公安实名令牌（填 INVALID/TIMEOUT 测拦截）", "PASS-NEW");
     Spinner roleSpinner = new Spinner(this);
     roleSpinner.setAdapter(

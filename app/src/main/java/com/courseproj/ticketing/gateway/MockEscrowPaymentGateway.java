@@ -7,6 +7,8 @@ import com.courseproj.ticketing.exception.RuleViolationException;
 import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.model.DomainConstants;
 import com.courseproj.ticketing.model.Money;
+import com.courseproj.ticketing.model.Order;
+import com.courseproj.ticketing.model.OrderStatus;
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -391,6 +393,65 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
     } finally {
       lock.unlock();
     }
+  }
+
+  /**
+   * Rehydrates an escrow session from a persisted {@link Order} upon standalone app restart so
+   * existing PENDING and PAID orders remain refundable and closable.
+   *
+   * @param order persisted order record
+   */
+  public void rehydrateOrderSession(Order order) {
+    requireNonNull(order, "order");
+    lock.lock();
+    try {
+      String orderId = order.getOrderId();
+      if (sessions.containsKey(orderId)) {
+        return;
+      }
+      EscrowSessionStatus status = mapOrderStatus(order.getStatus());
+      String txn = order.getTransactionId();
+      Money refunded = status == EscrowSessionStatus.REFUNDED ? order.getAmount() : Money.ZERO;
+      if (status == EscrowSessionStatus.PAID) {
+        escrowBalance = escrowBalance.add(order.getAmount());
+      }
+      if (txn != null) {
+        orderIdByTransactionId.put(txn, orderId);
+      }
+      sessions.put(
+          orderId,
+          new EscrowSessionSnapshot(
+              orderId,
+              CASHIER_TOKEN_PREFIX + orderId,
+              order.getAmount(),
+              order.getExpiresAt(),
+              status,
+              txn,
+              refunded));
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** Clears all in-memory escrow sessions and resets balance to zero (for demo reset). */
+  public void clearAllSessions() {
+    lock.lock();
+    try {
+      sessions.clear();
+      orderIdByTransactionId.clear();
+      escrowBalance = Money.ZERO;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private static EscrowSessionStatus mapOrderStatus(OrderStatus orderStatus) {
+    return switch (orderStatus) {
+      case PENDING -> EscrowSessionStatus.CREATED;
+      case PAID -> EscrowSessionStatus.PAID;
+      case CLOSED -> EscrowSessionStatus.CLOSED;
+      case REFUNDED -> EscrowSessionStatus.REFUNDED;
+    };
   }
 
   private String allocateSyntheticTransactionId(String cleanOrderId) {

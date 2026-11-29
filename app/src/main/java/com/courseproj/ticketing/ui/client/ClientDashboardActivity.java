@@ -1,86 +1,137 @@
 package com.courseproj.ticketing.ui.client;
 
 import android.os.Bundle;
+import android.widget.ArrayAdapter;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.Spinner;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import com.courseproj.ticketing.di.AppContainer;
-import com.courseproj.ticketing.dto.EventDraftCommand;
 import com.courseproj.ticketing.dto.EventSearchCriteria;
-import com.courseproj.ticketing.dto.OrganizerStatsDto;
 import com.courseproj.ticketing.dto.ParticipantEventView;
 import com.courseproj.ticketing.model.Comment;
 import com.courseproj.ticketing.model.Event;
 import com.courseproj.ticketing.model.EventDetail;
 import com.courseproj.ticketing.model.EventStatus;
-import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.Order;
+import com.courseproj.ticketing.model.RemainingStatus;
 import com.courseproj.ticketing.model.Ticket;
 import com.courseproj.ticketing.model.TicketStatus;
-import com.courseproj.ticketing.model.UserAccount;
 import com.courseproj.ticketing.model.UserRole;
+import com.courseproj.ticketing.model.WaitlistEntry;
 import com.courseproj.ticketing.ui.common.UiKit;
 import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
- * Client UI module hosting participant storefront/ticket views and organizer management views
- * corresponding to UML {@code ClientUI}.
+ * Client UI module hosting participant storefront/ticket/comment views and delegating organizer
+ * workflows to {@link OrganizerViewRenderer}, corresponding to UML {@code ClientUI}.
  */
 public class ClientDashboardActivity extends AppCompatActivity {
-  private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+  private static final String[] STATUS_LABELS = {"全部余票状态", "AMPLE(充裕)", "TIGHT(紧张)",
+      "SOLD_OUT(无票)"};
 
   private String userId;
   private UserRole role;
-  private String username;
   private LinearLayout root;
   private String searchKeyword = "";
+  private int selectedStatusIndex;
+  private boolean includeUpcoming = true;
 
   @Override
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
     userId = getIntent().getStringExtra(UiKit.EXTRA_USER_ID);
-    role = UserRole.valueOf(getIntent().getStringExtra(UiKit.EXTRA_USER_ROLE));
-    username = getIntent().getStringExtra(UiKit.EXTRA_USERNAME);
+    String roleRaw = getIntent().getStringExtra(UiKit.EXTRA_USER_ROLE);
+    String username = getIntent().getStringExtra(UiKit.EXTRA_USERNAME);
+    if (userId == null || roleRaw == null) {
+      finish();
+      return;
+    }
+    role = UserRole.valueOf(roleRaw);
     setTitle((role == UserRole.PARTICIPANT ? "参与者主页 - " : "组织方工作台 - ") + username);
     root = UiKit.createScrollableRoot(this);
     refresh();
   }
 
+  @Override
+  protected void onResume() {
+    super.onResume();
+    if (root != null) {
+      refresh();
+    }
+  }
+
   private void refresh() {
     root.removeAllViews();
+    UiKit.addClockBanner(this, root, this::refresh);
     if (role == UserRole.PARTICIPANT) {
       renderParticipantView();
     } else {
-      renderOrganizerView();
+      new OrganizerViewRenderer(this, userId, root, this::refresh).render();
     }
   }
 
   private void renderParticipantView() {
     AppContainer c = UiKit.container(this);
+    renderSearchCard();
+    renderPublishedEvents(c);
+    renderPendingOrders(c);
+    renderParticipantTickets(c);
+    renderFinishedEventsForComments(c);
+  }
+
+  private void renderSearchCard() {
     LinearLayout searchCard = UiKit.card(this);
     searchCard.addView(UiKit.heading(this, "活动搜索（余票脱敏）"));
     EditText kwEt = UiKit.input(this, "输入关键词搜索活动", searchKeyword);
+    Spinner statusSpinner = new Spinner(this);
+    statusSpinner.setAdapter(
+        new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, STATUS_LABELS));
+    statusSpinner.setSelection(selectedStatusIndex);
+    CheckBox upcomingCb = new CheckBox(this);
+    upcomingCb.setText("包含即将开售活动");
+    upcomingCb.setChecked(includeUpcoming);
     searchCard.addView(kwEt);
+    searchCard.addView(statusSpinner);
+    searchCard.addView(upcomingCb);
     searchCard.addView(
         UiKit.button(
             this,
             "搜索 / 刷新",
             v -> {
               searchKeyword = UiKit.textOf(kwEt);
+              selectedStatusIndex = statusSpinner.getSelectedItemPosition();
+              includeUpcoming = upcomingCb.isChecked();
               refresh();
             }));
     root.addView(searchCard);
+  }
 
+  private RemainingStatus selectedRemainingFilter() {
+    if (selectedStatusIndex == 1) {
+      return RemainingStatus.AMPLE;
+    }
+    if (selectedStatusIndex == 2) {
+      return RemainingStatus.TIGHT;
+    }
+    if (selectedStatusIndex == 3) {
+      return RemainingStatus.SOLD_OUT;
+    }
+    return null;
+  }
+
+  private void renderPublishedEvents(AppContainer c) {
     List<ParticipantEventView> events =
         c.eventService()
             .searchEventsForParticipant(
-                new EventSearchCriteria(searchKeyword, null, null, null, true));
-    root.addView(UiKit.heading(this, "可报名活动 (" + events.size() + ")"));
+                new EventSearchCriteria(
+                    searchKeyword, null, null, selectedRemainingFilter(), includeUpcoming));
+    root.addView(UiKit.heading(this, "已发布活动 (" + events.size() + ")"));
     for (ParticipantEventView ev : events) {
       LinearLayout card = UiKit.card(this);
       card.addView(UiKit.body(this, "【" + ev.getTitle() + "】"));
@@ -91,45 +142,87 @@ public class ClientDashboardActivity extends AppCompatActivity {
                   + ev.getPrice()
                   + " | 余票状态: "
                   + ev.getRemainingStatus()
-                  + (ev.isDelayed() ? " | 已推迟(可免责全退)" : "")));
+                  + (ev.isDelayed() ? " | 已推迟(免责全退)" : "")));
       card.addView(
           UiKit.body(
               this,
-              "时间: "
-                  + ev.getEventTime().format(TIME_FMT)
-                  + " | 实名要求: "
+              "开演: "
+                  + UiKit.formatTime(ev.getEventTime())
+                  + " | 开售: "
+                  + UiKit.formatTime(ev.getSaleStartTime())
+                  + " | 实名: "
                   + (ev.isRequireRealName() ? "是" : "否")));
-      card.addView(
-          UiKit.body(
-              this,
-              "规则快照: 佣金 "
-                  + ev.getDisplayedCommissionRate()
-                  + " / 取消违约 "
-                  + ev.getDisplayedCancelPenaltyRate()));
+      card.addView(UiKit.button(this, "查看活动详情与规则", v -> showEventDetail(ev)));
       card.addView(UiKit.button(this, "购票 / 预付款候补", v -> showPurchaseDialog(ev)));
-      card.addView(UiKit.button(this, "查看 / 发表评论", v -> showCommentsDialog(ev)));
+      card.addView(
+          UiKit.button(this, "评论区", v -> showCommentsDialog(ev.getEventId(), ev.getTitle())));
       root.addView(card);
     }
-
-    renderParticipantTickets(c);
   }
 
-  private void renderParticipantTickets(AppContainer c) {
-    List<Ticket> myTickets = c.ticketOrderService().listParticipantTickets(userId);
-    root.addView(UiKit.heading(this, "我的门票 (" + myTickets.size() + ")"));
-    for (Ticket t : myTickets) {
+  private void renderPendingOrders(AppContainer c) {
+    List<Order> pending = c.listUserPendingOrders(userId);
+    if (pending.isEmpty()) {
+      return;
+    }
+    root.addView(UiKit.heading(this, "我的待支付订单 (" + pending.size() + ")"));
+    for (Order o : pending) {
       LinearLayout card = UiKit.card(this);
       card.addView(
           UiKit.body(
               this,
-              "票号: "
-                  + t.getTicketId()
-                  + "\n状态: "
+              "订单: "
+                  + o.getOrderId().substring(0, Math.min(8, o.getOrderId().length()))
+                  + " | 模式: "
+                  + o.getMode()
+                  + " | 金额: ¥"
+                  + o.getAmount()
+                  + "\n截止支付: "
+                  + UiKit.formatTime(o.getExpiresAt())));
+      card.addView(
+          UiKit.button(
+              this,
+              "完成托管支付",
+              v -> completePendingPayment(o.getOrderId())));
+      card.addView(
+          UiKit.button(
+              this,
+              "取消/关闭待支付订单",
+              v -> cancelPendingOrder(o.getOrderId())));
+      root.addView(card);
+    }
+  }
+
+  private void renderParticipantTickets(AppContainer c) {
+    List<Ticket> myTickets = c.ticketOrderService().listParticipantTickets(userId);
+    root.addView(UiKit.heading(this, "我的门票与候补 (" + myTickets.size() + ")"));
+    for (Ticket t : myTickets) {
+      LinearLayout card = UiKit.card(this);
+      String eventTitle =
+          c.database()
+              .eventRepository()
+              .findById(t.getEventId())
+              .map(Event::getTitle)
+              .orElse(t.getEventId());
+      String extraLine = "";
+      if (t.getStatus() == TicketStatus.WAITLISTING) {
+        Optional<WaitlistEntry> wl = c.findActiveWaitlistEntry(userId, t.getEventId());
+        extraLine =
+            wl.map(e -> "\n候补排队序号: #" + e.getQueueNumber() + "（有退票/扩容将自动递补，到期未成全额退费）")
+                .orElse("\n候补队列等待中");
+      }
+      card.addView(
+          UiKit.body(
+              this,
+              "【"
+                  + eventTitle
+                  + "】\n状态: "
                   + t.getStatus()
                   + " | 座位: "
-                  + (t.getSeatNumber() == null ? "候补待分配" : t.getSeatNumber())
+                  + (t.getSeatNumber() == null ? "待分配" : t.getSeatNumber())
                   + " | 实付: ¥"
-                  + t.getPaidAmount()));
+                  + t.getPaidAmount()
+                  + extraLine));
       if (t.getQrCode() != null && t.getStatus() == TicketStatus.UNUSED) {
         card.addView(
             UiKit.button(
@@ -141,12 +234,56 @@ public class ClientDashboardActivity extends AppCompatActivity {
                         "电子票二维码（单次有效）",
                         t.getQrCode(),
                         "座位: " + t.getSeatNumber() + " | 状态: " + t.getStatus())));
-      }
-      if (t.getStatus() == TicketStatus.UNUSED || t.getStatus() == TicketStatus.WAITLISTING) {
         card.addView(UiKit.button(this, "申请退票", v -> performRefund(t.getTicketId())));
       }
+      card.addView(
+          UiKit.button(this, "查看 / 发表评论", v -> showCommentsDialog(t.getEventId(), eventTitle)));
       root.addView(card);
     }
+  }
+
+  private void renderFinishedEventsForComments(AppContainer c) {
+    List<Event> finished = c.database().eventRepository().findByStatus(EventStatus.FINISHED);
+    if (finished.isEmpty()) {
+      return;
+    }
+    root.addView(UiKit.heading(this, "已完结活动（可查看与发表评价）(" + finished.size() + ")"));
+    for (Event ev : finished) {
+      LinearLayout card = UiKit.card(this);
+      card.addView(
+          UiKit.body(
+              this,
+              "【" + ev.getTitle() + "】 已完结 | 原定: " + UiKit.formatTime(ev.getEventTime())));
+      card.addView(
+          UiKit.button(
+              this, "打开事后评论区", v -> showCommentsDialog(ev.getEventId(), ev.getTitle())));
+      root.addView(card);
+    }
+  }
+
+  private void showEventDetail(ParticipantEventView ev) {
+    EventDetail d = ev.getDetail();
+    UiKit.alert(
+        this,
+        ev.getTitle(),
+        "简介: "
+            + d.getDescription()
+            + "\n图片: "
+            + d.getImageUrls()
+            + "\n视频: "
+            + (d.getVideoUrl().isEmpty() ? "无" : d.getVideoUrl())
+            + "\n座位说明: "
+            + d.getSeatLayoutInfo()
+            + "\n开售时间: "
+            + UiKit.formatTime(ev.getSaleStartTime())
+            + "\n举办时间: "
+            + UiKit.formatTime(ev.getEventTime())
+            + "\n平台快照: 佣金 "
+            + ev.getDisplayedCommissionRate()
+            + " / 取消违约 "
+            + ev.getDisplayedCancelPenaltyRate()
+            + "\n知情同意书: "
+            + d.getInformedConsentText());
   }
 
   private void showPurchaseDialog(ParticipantEventView ev) {
@@ -160,7 +297,7 @@ public class ClientDashboardActivity extends AppCompatActivity {
     consentCb.setChecked(true);
     box.addView(consentCb);
 
-    EditText tokenEt = UiKit.input(this, "活动实名令牌（填 INVALID 测拦截）", "PASS-EVENT");
+    EditText tokenEt = UiKit.input(this, "活动实名令牌（填 INVALID/TIMEOUT 测拦截）", "PASS-EVENT");
     if (ev.isRequireRealName()) {
       box.addView(tokenEt);
     }
@@ -172,7 +309,7 @@ public class ClientDashboardActivity extends AppCompatActivity {
             "下单并完成支付",
             (d, w) -> submitOrder(ev, consentCb.isChecked(), UiKit.textOf(tokenEt), true))
         .setNeutralButton(
-            "仅下单不支付",
+            "仅下单不支付（测超时）",
             (d, w) -> submitOrder(ev, consentCb.isChecked(), UiKit.textOf(tokenEt), false))
         .setNegativeButton("取消", null)
         .show();
@@ -182,7 +319,7 @@ public class ClientDashboardActivity extends AppCompatActivity {
       ParticipantEventView ev, boolean consent, String token, boolean payImmediately) {
     try {
       AppContainer c = UiKit.container(this);
-      LocalDateTime now = LocalDateTime.now();
+      LocalDateTime now = c.now();
       Order order =
           c.ticketOrderService()
               .submitOrder(
@@ -192,7 +329,7 @@ public class ClientDashboardActivity extends AppCompatActivity {
             .onPaymentSuccess(order.getOrderId(), "TXN-" + UUID.randomUUID(), now);
         UiKit.toast(this, "支付成功！模式：" + order.getMode());
       } else {
-        UiKit.toast(this, "已生成待支付订单：" + order.getOrderId() + "（可在管理员台清扫超时）");
+        UiKit.toast(this, "已生成待支付订单，截止 " + UiKit.formatTime(order.getExpiresAt()));
       }
       refresh();
     } catch (RuntimeException ex) {
@@ -200,30 +337,48 @@ public class ClientDashboardActivity extends AppCompatActivity {
     }
   }
 
-  private void performRefund(String ticketId) {
+  private void completePendingPayment(String orderId) {
     try {
-      Ticket refunded =
-          UiKit.container(this).ticketOrderService().refundTicket(userId, ticketId,
-              LocalDateTime.now());
-      UiKit.toast(this, "退票成功，状态更新为：" + refunded.getStatus());
+      AppContainer c = UiKit.container(this);
+      c.ticketOrderService().onPaymentSuccess(orderId, "TXN-" + UUID.randomUUID(), c.now());
+      UiKit.toast(this, "支付回调处理完成");
       refresh();
     } catch (RuntimeException ex) {
-      UiKit.alert(this, "退票失败", ex.getMessage());
+      UiKit.alert(this, "支付失败", ex.getMessage());
     }
   }
 
-  private void showCommentsDialog(ParticipantEventView ev) {
+  private void cancelPendingOrder(String orderId) {
+    try {
+      AppContainer c = UiKit.container(this);
+      boolean closed = c.ticketOrderService().closeExpiredOrFailedOrder(orderId, c.now());
+      UiKit.toast(this, closed ? "已关闭订单并释放预占" : "订单已支付或已关闭");
+      refresh();
+    } catch (RuntimeException ex) {
+      UiKit.alert(this, "关单失败", ex.getMessage());
+    }
+  }
+
+  private void performRefund(String ticketId) {
+    try {
+      AppContainer c = UiKit.container(this);
+      Ticket refunded = c.ticketOrderService().refundTicket(userId, ticketId, c.now());
+      UiKit.toast(this, "退票成功，状态：" + refunded.getStatus());
+      refresh();
+    } catch (RuntimeException ex) {
+      UiKit.alert(this, "退票被拦截", ex.getMessage());
+    }
+  }
+
+  private void showCommentsDialog(String eventId, String title) {
     AppContainer c = UiKit.container(this);
-    List<Comment> list = c.commentService().listComments(ev.getEventId());
+    List<Comment> list = c.commentService().listComments(eventId);
     StringBuilder sb = new StringBuilder();
     if (list.isEmpty()) {
       sb.append("暂无评论。");
     } else {
       for (Comment cm : list) {
-        sb.append(cm.getAuthorUsername())
-            .append(": ")
-            .append(cm.getContent())
-            .append("\n");
+        sb.append(cm.getAuthorUsername()).append(": ").append(cm.getContent()).append("\n");
       }
     }
     LinearLayout box = new LinearLayout(this);
@@ -235,15 +390,13 @@ public class ClientDashboardActivity extends AppCompatActivity {
     box.addView(contentEt);
 
     new AlertDialog.Builder(this)
-        .setTitle("活动评论 - " + ev.getTitle())
+        .setTitle("评论区 - " + title)
         .setView(box)
         .setPositiveButton(
             "发表评论",
             (d, w) -> {
               try {
-                c.commentService()
-                    .postComment(
-                        userId, ev.getEventId(), UiKit.textOf(contentEt), LocalDateTime.now());
+                c.commentService().postComment(userId, eventId, UiKit.textOf(contentEt), c.now());
                 UiKit.toast(this, "评论发表成功");
               } catch (RuntimeException ex) {
                 UiKit.alert(this, "发评被拦截", ex.getMessage());
@@ -251,185 +404,5 @@ public class ClientDashboardActivity extends AppCompatActivity {
             })
         .setNegativeButton("关闭", null)
         .show();
-  }
-
-  private void renderOrganizerView() {
-    AppContainer c = UiKit.container(this);
-    root.addView(UiKit.button(this, "+ 新建活动草稿", v -> showCreateDraftDialog()));
-    root.addView(UiKit.button(this, "刷新列表", v -> refresh()));
-
-    List<Event> events = c.database().eventRepository().findByOrganizerId(userId);
-    root.addView(UiKit.heading(this, "我组织的活动 (" + events.size() + ")"));
-    for (Event ev : events) {
-      LinearLayout card = UiKit.card(this);
-      card.addView(UiKit.body(this, "【" + ev.getTitle() + "】 (" + ev.getStatus() + ")"));
-      card.addView(
-          UiKit.body(
-              this,
-              "票价: ¥"
-                  + ev.getPrice()
-                  + " | 已售/预占/容量: "
-                  + ev.getSoldCount()
-                  + "/"
-                  + ev.getReservedCount()
-                  + "/"
-                  + ev.getMaxCapacity()
-                  + " | 推迟次数: "
-                  + ev.getEventDelayCount()));
-      if (ev.getStatus() == EventStatus.DRAFT || ev.getStatus() == EventStatus.REJECTED) {
-        card.addView(
-            UiKit.button(
-                this,
-                "提交平台审核（固化费率快照）",
-                v -> runOrgAction(() -> c.eventService().submitForAudit(userId, ev.getEventId()),
-                    "已提交审核")));
-      }
-      if (ev.getStatus() == EventStatus.PUBLISHED) {
-        card.addView(
-            UiKit.button(
-                this,
-                "免费扩容 +5 座",
-                v -> runOrgAction(
-                    () -> c.eventService().expandCapacity(userId, ev.getEventId(), 5,
-                        LocalDateTime.now()),
-                    "扩容成功")));
-        card.addView(
-            UiKit.button(
-                this,
-                "推迟活动 (+7天)",
-                v -> runOrgAction(
-                    () -> c.eventService().delayEvent(userId, ev.getEventId(),
-                        ev.getEventTime().plusDays(7), LocalDateTime.now()),
-                    "活动已推迟")));
-        card.addView(
-            UiKit.button(
-                this,
-                "取消活动并全额退款",
-                v -> runOrgAction(
-                    () -> c.eventService().cancelEvent(userId, ev.getEventId(),
-                        LocalDateTime.now()),
-                    "活动已取消并退款")));
-        card.addView(
-            UiKit.button(
-                this,
-                "授权演示检票员 (scanner)",
-                v -> assignDemoInspector(ev.getEventId())));
-        card.addView(
-            UiKit.button(
-                this,
-                "模拟次日完结并过期未验票",
-                v -> runOrgAction(
-                    () -> c.checkInService().expireUncheckedTickets(ev.getEventId(),
-                        ev.getEventTime().plusDays(1)),
-                    "已完结活动并处理缺席票")));
-      }
-      if (ev.getMaxCapacity() > 0) {
-        card.addView(UiKit.button(this, "查看脱敏统计与收益", v -> showStats(ev.getEventId())));
-      }
-      root.addView(card);
-    }
-  }
-
-  private void showCreateDraftDialog() {
-    LinearLayout box = new LinearLayout(this);
-    box.setOrientation(LinearLayout.VERTICAL);
-    int pad = UiKit.dp(this, 16);
-    box.setPadding(pad, pad, pad, pad);
-    EditText titleEt = UiKit.input(this, "活动标题", "春季摇滚夜");
-    EditText priceEt = UiKit.input(this, "票价（元）", "150.00");
-    EditText capEt = UiKit.input(this, "总容量", "20");
-    CheckBox realNameCb = new CheckBox(this);
-    realNameCb.setText("要求活动实名购票");
-    box.addView(titleEt);
-    box.addView(priceEt);
-    box.addView(capEt);
-    box.addView(realNameCb);
-
-    new AlertDialog.Builder(this)
-        .setTitle("新建活动草稿")
-        .setView(box)
-        .setPositiveButton(
-            "创建",
-            (d, w) -> {
-              try {
-                LocalDateTime now = LocalDateTime.now();
-                boolean rn = realNameCb.isChecked();
-                EventDraftCommand cmd =
-                    new EventDraftCommand(
-                        UiKit.textOf(titleEt),
-                        now.plusDays(10),
-                        now.minusMinutes(10),
-                        Money.of(UiKit.textOf(priceEt)),
-                        Integer.parseInt(UiKit.textOf(capEt)),
-                        rn,
-                        rn ? "https://org-auth.mock/verify" : null,
-                        new EventDetail(
-                            "现场活动简介",
-                            List.of("poster.png"),
-                            "请提前入场",
-                            "同意退票与检票规则",
-                            "主会场"));
-                UiKit.container(this).eventService().createDraft(userId, cmd);
-                UiKit.toast(this, "草稿创建成功");
-                refresh();
-              } catch (RuntimeException ex) {
-                UiKit.alert(this, "创建失败", ex.getMessage());
-              }
-            })
-        .setNegativeButton("取消", null)
-        .show();
-  }
-
-  private void assignDemoInspector(String eventId) {
-    try {
-      AppContainer c = UiKit.container(this);
-      UserAccount scanner =
-          c.database()
-              .userRepository()
-              .findByUsername(AppContainer.DEMO_SCANNER_USER)
-              .orElseThrow();
-      c.eventService().assignInspector(userId, eventId, scanner.getUserId());
-      UiKit.toast(this, "已授权检票员 scanner");
-    } catch (RuntimeException ex) {
-      UiKit.alert(this, "授权失败", ex.getMessage());
-    }
-  }
-
-  private void showStats(String eventId) {
-    try {
-      OrganizerStatsDto s =
-          UiKit.container(this)
-              .settlementService()
-              .viewDesensitizedStats(userId, eventId, LocalDateTime.now());
-      UiKit.alert(
-          this,
-          "脱敏统计（零购票人隐私）",
-          "总容量: "
-              + s.maxCapacity()
-              + "\n有效持票人数: "
-              + s.activeParticipantCount()
-              + "\n余票档位: "
-              + s.remainingStatus()
-              + "\n按日销量: "
-              + s.salesCountByDate()
-              + "\n总票房: ¥"
-              + s.grossTicketRevenue()
-              + "\n预估/已结算净收益: ¥"
-              + s.estimatedOrSettledNetIncome()
-              + "\n组织方累计推迟次数: "
-              + s.organizerDelayCount());
-    } catch (RuntimeException ex) {
-      UiKit.alert(this, "查询统计失败", ex.getMessage());
-    }
-  }
-
-  private void runOrgAction(Runnable action, String successMsg) {
-    try {
-      action.run();
-      UiKit.toast(this, successMsg);
-      refresh();
-    } catch (RuntimeException ex) {
-      UiKit.alert(this, "操作失败", ex.getMessage());
-    }
   }
 }

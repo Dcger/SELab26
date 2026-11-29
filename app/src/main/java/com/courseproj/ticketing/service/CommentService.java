@@ -27,15 +27,15 @@ public class CommentService {
     return db.transactionManager().executeInTransaction(() -> {
       var actor = auth.requireAuthenticatedRole(userId, UserRole.PARTICIPANT);
       var event = db.eventRepository().findById(eventId)
-          .orElseThrow(() -> new ValidationException("场次不存在"));
+          .orElseThrow(() -> new ValidationException("Event not found"));
       if (event.getStatus() != EventStatus.FINISHED || now.isBefore(event.getEventTime())) {
-        throw new RuleViolationException("活动尚未完结");
+        throw new RuleViolationException("Comments open only after the event has finished");
       }
       boolean eligible = db.ticketRepository().findByUserId(actor.getUserId()).stream()
           .anyMatch(ticket -> event.getEventId().equals(ticket.getEventId())
               && ticket.isValidPurchaseForComment() && !now.isBefore(ticket.getPurchaseTime()));
       if (!eligible) {
-        throw new RuleViolationException("仅本场有效持票人可发评");
+        throw new RuleViolationException("Only valid ticket holders may comment on this event");
       }
       Comment comment = new Comment(UUID.randomUUID().toString(), event.getEventId(),
           actor.getUserId(), actor.getUsername(), content, now);

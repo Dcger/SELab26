@@ -20,6 +20,8 @@ import java.util.UUID;
 
 /** Single-use admission during the event's local check-in date. */
 public class CheckInService {
+  private static final String SYSTEM_OPERATOR_ID = "SYSTEM";
+
   private final TicketDatabase db;
   private final AuthService auth;
 
@@ -34,10 +36,10 @@ public class CheckInService {
     return db.transactionManager().executeInTransaction(() -> {
       Inspector inspector = (Inspector) auth.requireAuthenticatedRole(inspectorUserId,
           UserRole.INSPECTOR);
-      if (!inspector.isAuthorizedFor(eventId)) {
-        throw new PermissionDeniedException("未获得本场检票授权");
-      }
       Event event = event(eventId);
+      if (!inspector.isAuthorizedFor(event.getEventId())) {
+        throw new PermissionDeniedException("Inspector is not authorized for this event");
+      }
       var ticket = db.ticketRepository().findByQrCode(qrCode);
       CheckInResultDto result = CheckInResultDto.invalid("INVALID");
       String target = event.getEventId();
@@ -75,9 +77,17 @@ public class CheckInService {
           expired++;
         }
       }
+      boolean transitioned = false;
       if (event.getStatus() == EventStatus.PUBLISHED) {
         event.transitStatus(EventStatus.FINISHED);
         db.eventRepository().save(event);
+        transitioned = true;
+      }
+      if (expired > 0 || transitioned) {
+        db.auditLogRepository().append(new AuditLog(DomainConstants.AUDIT_LOG_ID_PREFIX
+            + UUID.randomUUID(), SYSTEM_OPERATOR_ID, UserRole.ADMIN,
+            AuditAction.EVENT_UPDATE, event.getEventId(), now,
+            "FINISHED_EXPIRED_TICKETS=" + expired));
       }
       return expired;
     });
@@ -85,6 +95,6 @@ public class CheckInService {
 
   private Event event(String id) {
     return db.eventRepository().findById(id)
-        .orElseThrow(() -> new ValidationException("场次不存在"));
+        .orElseThrow(() -> new ValidationException("Event not found"));
   }
 }

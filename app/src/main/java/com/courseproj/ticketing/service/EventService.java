@@ -7,6 +7,7 @@ import com.courseproj.ticketing.dto.EventSearchCriteria;
 import com.courseproj.ticketing.dto.ParticipantEventView;
 import com.courseproj.ticketing.exception.InvalidStateTransitionException;
 import com.courseproj.ticketing.exception.PermissionDeniedException;
+import com.courseproj.ticketing.exception.RuleViolationException;
 import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.gateway.PaymentGateway;
 import com.courseproj.ticketing.infra.db.TicketDatabase;
@@ -16,6 +17,8 @@ import com.courseproj.ticketing.model.DomainConstants;
 import com.courseproj.ticketing.model.Event;
 import com.courseproj.ticketing.model.EventStatus;
 import com.courseproj.ticketing.model.Organizer;
+import com.courseproj.ticketing.model.Ticket;
+import com.courseproj.ticketing.model.TicketStatus;
 import com.courseproj.ticketing.model.UserAccount;
 import com.courseproj.ticketing.model.UserRole;
 import java.time.Clock;
@@ -89,10 +92,12 @@ public class EventService {
 
   public Event delayEvent(
       String organizerUserId, String eventId, LocalDateTime newEventTime, LocalDateTime now) {
+    requireNonNull(now, "now");
     return db.transactionManager().executeInTransaction(() -> {
       Organizer actor = organizer(organizerUserId);
       Event event = ownedEvent(actor, eventId);
       assertCheckInDateOpen(event, now);
+      assertNoCheckedInOrExpiredTickets(event.getEventId());
       event.postponeTo(newEventTime, now);
       actor.recordDelay();
       db.userRepository().save(actor);
@@ -108,17 +113,21 @@ public class EventService {
       assertCheckInDateOpen(event, now);
       event.transitStatus(EventStatus.CANCELED);
       save(event, actor, AuditAction.EVENT_CANCEL, now);
-      waitlists.refundCanceledEvent(event);
+      waitlists.refundCanceledEvent(event, now);
       return event;
     });
   }
 
   public Event expandCapacity(
       String organizerUserId, String eventId, int additionalSeats, LocalDateTime now) {
+    requireNonNull(now, "now");
     return db.transactionManager().executeInTransaction(() -> {
       Organizer actor = organizer(organizerUserId);
       Event event = ownedEvent(actor, eventId);
       assertCheckInDateOpen(event, now);
+      if (event.getStatus() == EventStatus.PUBLISHED && !now.isBefore(event.getEventTime())) {
+        throw new InvalidStateTransitionException("Cannot expand capacity after event start time");
+      }
       event.expandMaxCapacity(additionalSeats);
       save(event, actor, AuditAction.EVENT_EXPAND, now);
       waitlists.triggerAutoFill(eventId, additionalSeats, now);
@@ -130,6 +139,10 @@ public class EventService {
     db.transactionManager().runInTransaction(() -> {
       Organizer actor = organizer(organizerUserId);
       Event event = ownedEvent(actor, eventId);
+      if (event.getStatus() != EventStatus.PUBLISHED) {
+        throw new InvalidStateTransitionException(
+            "Inspectors can only be assigned to PUBLISHED events");
+      }
       var inspector = db.userRepository().findInspectorById(inspectorUserId)
           .orElseThrow(() -> new ValidationException("Expected inspector account"));
       inspector.grantEventAuthorization(event.getEventId());
@@ -137,6 +150,16 @@ public class EventService {
       audit(event, actor, AuditAction.INSPECTOR_ASSIGN, LocalDateTime.now(clock),
           inspector.getUserId());
     });
+  }
+
+  private void assertNoCheckedInOrExpiredTickets(String eventId) {
+    for (Ticket ticket : db.ticketRepository().findByEventId(eventId)) {
+      if (ticket.getStatus() == TicketStatus.CHECKED_IN
+          || ticket.getStatus() == TicketStatus.EXPIRED) {
+        throw new RuleViolationException(
+            "Cannot delay an event with checked-in or expired tickets");
+      }
+    }
   }
 
   private static void assertCheckInDateOpen(Event event, LocalDateTime now) {

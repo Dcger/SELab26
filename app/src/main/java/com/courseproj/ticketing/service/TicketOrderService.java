@@ -49,24 +49,18 @@ public class TicketOrderService {
   public Order submitOrder(String participantUserId, String eventId, boolean agreedToConsent,
       String realNameAuthToken, LocalDateTime now) {
     requireNonNull(now, "now");
+    String buyer = participantId(participantUserId);
+    Event precheck = waitlists.event(eventId);
+    validateOrderPreconditions(buyer, precheck, agreedToConsent, now);
+    // Execute external third-party identity check outside global escrow/DB locks.
+    if (precheck.isRequireRealName()
+        && !identity.verifyIdentity(precheck.getThirdPartyAuthApi(), realNameAuthToken)) {
+      throw new AuthenticationException("Event identity verification failed");
+    }
     return waitlists.withEscrow(() -> {
-      String buyer = participantId(participantUserId);
+      String lockedBuyer = participantId(participantUserId);
       Event event = waitlists.event(eventId);
-      if (!agreedToConsent) {
-        throw new ValidationException("Informed consent is required");
-      }
-      if (!event.checkSaleAvailable(now)) {
-        throw new InvalidStateTransitionException("Ticket sales are closed");
-      }
-      String id = event.getEventId();
-      if (db.orderRepository().findPendingOrderByUserAndEvent(buyer, id).isPresent()
-          || db.waitlistRepository().findActiveByUserAndEvent(buyer, id).isPresent()) {
-        throw new RuleViolationException("Participant already has a pending order or queue entry");
-      }
-      if (event.isRequireRealName()
-          && !identity.verifyIdentity(event.getThirdPartyAuthApi(), realNameAuthToken)) {
-        throw new AuthenticationException("Event identity verification failed");
-      }
+      validateOrderPreconditions(lockedBuyer, event, agreedToConsent, now);
       OrderMode mode = event.availableStock() > 0 ? OrderMode.BUY : OrderMode.WAITLIST;
       if (mode == OrderMode.BUY) {
         event.reserveOneSeat();
@@ -75,13 +69,28 @@ public class TicketOrderService {
       Duration hold = Duration.ofMinutes(DomainConstants.DEFAULT_ORDER_EXPIRATION_MINUTES);
       LocalDateTime expires = Duration.between(now, event.getEventTime()).compareTo(hold) < 0
           ? event.getEventTime() : now.plus(hold);
-      Order order = new Order(UUID.randomUUID().toString(), buyer, id, mode, event.getPrice(),
-          now, expires);
+      Order order = new Order(UUID.randomUUID().toString(), lockedBuyer, event.getEventId(), mode,
+          event.getPrice(), now, expires);
       db.orderRepository().save(order);
       requireNonBlank(payments.createEscrowPayment(order.getOrderId(), order.getAmount(), expires),
           "cashierToken");
       return order;
     });
+  }
+
+  private void validateOrderPreconditions(
+      String buyer, Event event, boolean agreedToConsent, LocalDateTime now) {
+    if (!agreedToConsent) {
+      throw new ValidationException("Informed consent is required");
+    }
+    if (!event.checkSaleAvailable(now)) {
+      throw new InvalidStateTransitionException("Ticket sales are closed");
+    }
+    String id = event.getEventId();
+    if (db.orderRepository().findPendingOrderByUserAndEvent(buyer, id).isPresent()
+        || db.waitlistRepository().findActiveByUserAndEvent(buyer, id).isPresent()) {
+      throw new RuleViolationException("Participant already has a pending order or queue entry");
+    }
   }
 
   public void onPaymentSuccess(String orderId, String transactionId, LocalDateTime now) {
@@ -112,7 +121,8 @@ public class TicketOrderService {
           event.confirmReservedSeatSold();
           db.eventRepository().save(event);
           String ticketId = UUID.randomUUID().toString();
-          db.ticketRepository().save(Ticket.issueForPaidOrder(ticketId, order, ticketId,
+          String seat = waitlists.allocateSeatNumber(event.getEventId());
+          db.ticketRepository().save(Ticket.issueForPaidOrder(ticketId, order, seat,
               UUID.randomUUID().toString(), now));
         } else {
           waitlists.enqueueWaitlist(order, now);
@@ -193,7 +203,7 @@ public class TicketOrderService {
       }
       Event event = waitlists.event(ticket.getEventId());
       if (ticket.getStatus() != TicketStatus.UNUSED || event.getStatus() != EventStatus.PUBLISHED
-          || event.isCheckInClosed(now)) {
+          || !now.isBefore(event.getEventTime())) {
         throw new InvalidStateTransitionException("Ticket is no longer eligible for refund");
       }
       if (now.isBefore(ticket.getPurchaseTime())) {

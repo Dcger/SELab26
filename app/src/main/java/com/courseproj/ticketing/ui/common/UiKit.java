@@ -8,6 +8,7 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -21,12 +22,17 @@ import android.widget.Toast;
 import androidx.appcompat.app.AlertDialog;
 import com.courseproj.ticketing.TicketingApplication;
 import com.courseproj.ticketing.di.AppContainer;
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 
 /** Minimal UI helpers shared by thin Android activities to avoid duplicating layout boilerplate. */
 public final class UiKit {
   public static final String EXTRA_USER_ID = "extra_user_id";
   public static final String EXTRA_USER_ROLE = "extra_user_role";
   public static final String EXTRA_USERNAME = "extra_username";
+  public static final DateTimeFormatter TIME_FMT =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
   private UiKit() {
     throw new UnsupportedOperationException("Utility class");
@@ -59,14 +65,14 @@ public final class UiKit {
   public static TextView heading(Context ctx, String text) {
     TextView tv = new TextView(ctx);
     tv.setText(text);
-    tv.setTextSize(18f);
+    tv.setTextSize(17f);
     tv.setTypeface(Typeface.DEFAULT_BOLD);
     tv.setTextColor(Color.parseColor("#1E293B"));
     LinearLayout.LayoutParams lp =
         new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-    lp.topMargin = dp(ctx, 10);
-    lp.bottomMargin = dp(ctx, 6);
+    lp.topMargin = dp(ctx, 8);
+    lp.bottomMargin = dp(ctx, 4);
     tv.setLayoutParams(lp);
     return tv;
   }
@@ -98,12 +104,24 @@ public final class UiKit {
     return box;
   }
 
+  public static LinearLayout row(Context ctx) {
+    LinearLayout row = new LinearLayout(ctx);
+    row.setOrientation(LinearLayout.HORIZONTAL);
+    return row;
+  }
+
   public static EditText input(Context ctx, String hint, String initial) {
     EditText et = new EditText(ctx);
     et.setHint(hint);
     if (initial != null) {
       et.setText(initial);
     }
+    return et;
+  }
+
+  public static EditText passwordInput(Context ctx, String hint, String initial) {
+    EditText et = input(ctx, hint, initial);
+    et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
     return et;
   }
 
@@ -118,6 +136,66 @@ public final class UiKit {
     lp.topMargin = dp(ctx, 4);
     btn.setLayoutParams(lp);
     return btn;
+  }
+
+  public static Button compactButton(Context ctx, String label, View.OnClickListener listener) {
+    Button btn = new Button(ctx);
+    btn.setText(label);
+    btn.setAllCaps(false);
+    btn.setTextSize(12f);
+    btn.setOnClickListener(listener);
+    LinearLayout.LayoutParams lp =
+        new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+    lp.rightMargin = dp(ctx, 4);
+    btn.setLayoutParams(lp);
+    return btn;
+  }
+
+  /** Renders a compact time-control banner shared across screens for manual time-window testing. */
+  public static void addClockBanner(Activity activity, LinearLayout parent, Runnable onChanged) {
+    AppContainer c = container(activity);
+    LinearLayout box = card(activity);
+    String mode = c.clock().isSimulated() ? " [模拟推进中]" : " [系统时间]";
+    box.addView(body(activity, "系统时钟: " + formatTime(c.now()) + mode));
+    LinearLayout row = row(activity);
+    row.addView(
+        compactButton(
+            activity,
+            "+16分",
+            v -> {
+              c.clock().advance(Duration.ofMinutes(16));
+              onChanged.run();
+            }));
+    row.addView(
+        compactButton(
+            activity,
+            "+1天",
+            v -> {
+              c.clock().advance(Duration.ofDays(1));
+              onChanged.run();
+            }));
+    row.addView(
+        compactButton(
+            activity,
+            "+7天",
+            v -> {
+              c.clock().advance(Duration.ofDays(7));
+              onChanged.run();
+            }));
+    row.addView(
+        compactButton(
+            activity,
+            "重置时间",
+            v -> {
+              c.clock().resetToSystemTime();
+              onChanged.run();
+            }));
+    box.addView(row);
+    parent.addView(box);
+  }
+
+  public static String formatTime(LocalDateTime time) {
+    return time == null ? "-" : time.format(TIME_FMT);
   }
 
   public static void toast(Context ctx, String message) {
