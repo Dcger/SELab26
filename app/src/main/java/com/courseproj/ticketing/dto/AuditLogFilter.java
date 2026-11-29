@@ -1,5 +1,7 @@
 package com.courseproj.ticketing.dto;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
+
 import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.model.AuditAction;
 import com.courseproj.ticketing.model.AuditLog;
@@ -8,7 +10,7 @@ import java.time.LocalDateTime;
 /**
  * Multi-condition query filter for platform administrator audit log inspection (REQ-016).
  */
-public class AuditLogFilter {
+public final class AuditLogFilter {
   private final LocalDateTime fromTime;
   private final LocalDateTime toTime;
   private final String operatorId;
@@ -32,7 +34,8 @@ public class AuditLogFilter {
     }
     this.fromTime = fromTime;
     this.toTime = toTime;
-    this.operatorId = operatorId == null || operatorId.trim().isEmpty() ? null : operatorId.trim();
+    String cleanOperator = optionalTrimmed(operatorId);
+    this.operatorId = cleanOperator.isEmpty() ? null : cleanOperator;
     this.actionType = actionType;
   }
 

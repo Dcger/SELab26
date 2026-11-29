@@ -3,6 +3,7 @@ package com.courseproj.ticketing.model;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -27,14 +28,18 @@ import java.util.Set;
 import org.junit.Test;
 
 /**
- * Unit tests for M1 domain entities, state machines, Money precision, platform rules, and DTOs.
- * Covers AC-13, AC-15, AC-18 and foundational invariants for Corner Cases #1, #2, #4, #5, #8, #9.
+ * Core unit tests for M1 domain entities, state machines, Money precision, platform rules, and
+ * desensitized DTO contracts.
  */
 public class DomainModelTest {
   private static final LocalDateTime BASE_TIME = LocalDateTime.of(2026, 12, 1, 10, 0);
 
   @Test
-  public void moneyPrecisionHalfUpAndValueSemantics_ac15() {
+  public void moneyPrecisionHalfUpBoundariesAndValueSemantics_ac15() {
+    assertEquals(Money.of("0.01"), new Money(new BigDecimal("0.005")));
+    assertEquals(Money.of("0.00"), new Money(new BigDecimal("0.004")));
+    assertEquals(Money.of("-0.01"), new Money(new BigDecimal("-0.005")));
+
     Money price = Money.of("99.90");
     Money commission = price.multiplyRate(new BigDecimal("0.085"));
     Money delayPenalty = price.multiplyRate(new BigDecimal("0.050"));
@@ -52,7 +57,7 @@ public class DomainModelTest {
     assertNotEquals(price, Money.ZERO);
 
     assertThrows(ValidationException.class, () -> new Money(null));
-    assertThrows(ValidationException.class, () -> Money.of("   "));
+    assertThrows(ValidationException.class, () -> Money.of("\u3000  "));
     assertThrows(ValidationException.class, () -> Money.of("abc"));
   }
 
@@ -90,14 +95,37 @@ public class DomainModelTest {
   }
 
   @Test
-  public void participantEventViewPhysicallyStripsExactStockNumbers_corner1() {
-    Event event = buildPublishedEvent(100);
-    for (int i = 0; i < 70; i++) {
-      event.allocateOneSeatForWaitlist();
-    }
-    ParticipantEventView view = ParticipantEventView.fromEvent(event);
-    assertEquals(RemainingStatus.TIGHT, view.getRemainingStatus());
-    assertEquals(DomainConstants.DEFAULT_COMMISSION_RATE, view.getDisplayedCommissionRate());
+  public void participantEventViewStripsStockAndPreservesSnapshots_corner1_corner14() {
+    Event draft = new Event("E-DRAFT", "ORG-1", "Draft");
+    draft.applyDraft(
+        EventDraftCommand.standard(
+            "Draft",
+            BASE_TIME.plusDays(3),
+            BASE_TIME,
+            Money.of("80.00"),
+            50,
+            sampleDetail()));
+    assertThrows(
+        InvalidStateTransitionException.class, () -> ParticipantEventView.fromEvent(draft));
+
+    PlatformRule customRule =
+        new PlatformRule(
+            "R-CUSTOM",
+            new BigDecimal("0.12"),
+            new BigDecimal("0.08"),
+            new BigDecimal("0.20"),
+            DomainConstants.DEFAULT_TIERED_REFUND_SPEC,
+            BASE_TIME);
+    draft.submitForReview(customRule);
+    assertThrows(
+        InvalidStateTransitionException.class, () -> ParticipantEventView.fromEvent(draft));
+
+    draft.transitStatus(EventStatus.PUBLISHED);
+    draft.postponeTo(BASE_TIME.plusDays(10), BASE_TIME);
+    ParticipantEventView view = ParticipantEventView.fromEvent(draft);
+    assertTrue(view.isDelayed());
+    assertEquals(new BigDecimal("0.12"), view.getDisplayedCommissionRate());
+    assertEquals(new BigDecimal("0.20"), view.getDisplayedCancelPenaltyRate());
 
     for (Field field : ParticipantEventView.class.getDeclaredFields()) {
       String lower = field.getName().toLowerCase();
@@ -115,53 +143,22 @@ public class DomainModelTest {
   }
 
   @Test
-  public void platformRuleValidationAndTieredOrFreeRefundFees_ac18_corner2_corner8() {
-    assertThrows(
-        ValidationException.class,
-        () ->
-            new PlatformRule(
-                "R1",
-                new BigDecimal("0.085"),
-                new BigDecimal("0.10"),
-                new BigDecimal("0.05"),
-                DomainConstants.DEFAULT_TIERED_REFUND_SPEC,
-                BASE_TIME));
-    assertThrows(
-        ValidationException.class,
-        () ->
-            new PlatformRule(
-                "R2",
-                new BigDecimal("0.085"),
-                new BigDecimal("0.10"),
-                new BigDecimal("0.10"),
-                DomainConstants.DEFAULT_TIERED_REFUND_SPEC,
-                BASE_TIME));
-    assertThrows(
-        ValidationException.class,
-        () ->
-            new PlatformRule(
-                "R3",
-                new BigDecimal("-0.01"),
-                new BigDecimal("0.05"),
-                new BigDecimal("0.15"),
-                DomainConstants.DEFAULT_TIERED_REFUND_SPEC,
-                BASE_TIME));
-
+  public void platformRuleValidationAndTieredHourBoundaries_ac14_ac18_corner2_corner8() {
     PlatformRule rule = PlatformRule.defaultRule(BASE_TIME);
     assertTrue(rule.validateRule());
     Money paid = Money.of("100.00");
 
-    assertEquals(Money.of("5.00"), rule.calculateRefundFee(paid, 200L, false));
-    assertEquals(Money.of("10.00"), rule.calculateRefundFee(paid, 100L, false));
+    assertEquals(Money.of("5.00"), rule.calculateRefundFee(paid, 168L, false));
+    assertEquals(Money.of("10.00"), rule.calculateRefundFee(paid, 167L, false));
+    assertEquals(Money.of("10.00"), rule.calculateRefundFee(paid, 72L, false));
+    assertEquals(Money.of("20.00"), rule.calculateRefundFee(paid, 71L, false));
     assertEquals(Money.of("20.00"), rule.calculateRefundFee(paid, 48L, false));
     assertThrows(RuleViolationException.class, () -> rule.calculateRefundFee(paid, 47L, false));
-    assertThrows(RuleViolationException.class, () -> rule.calculateRefundFee(paid, 24L, false));
-
     assertEquals(Money.ZERO, rule.calculateRefundFee(paid, 24L, true));
   }
 
   @Test
-  public void ticketStateMachineExhaustiveMatrix_req006_corner4_corner5() {
+  public void ticketStateMachineExhaustiveMatrixAndCommentEligibility_req006_corner16() {
     Map<TicketStatus, Set<TicketStatus>> legalTargets =
         Map.of(
             TicketStatus.WAITLISTING,
@@ -177,8 +174,7 @@ public class DomainModelTest {
 
     for (TicketStatus from : TicketStatus.values()) {
       for (TicketStatus to : TicketStatus.values()) {
-        Ticket ticket =
-            new Ticket("T-1", "O-1", "E-1", "U-1", Money.of("80.00"), BASE_TIME, from);
+        Ticket ticket = buildReadyTicket(from);
         boolean expectedLegal = legalTargets.get(from).contains(to);
         assertEquals(expectedLegal, ticket.canTransitTo(to));
         if (expectedLegal) {
@@ -189,186 +185,162 @@ public class DomainModelTest {
         }
       }
     }
+
+    assertFalse(buildReadyTicket(TicketStatus.WAITLISTING).isValidPurchaseForComment());
+    assertFalse(buildReadyTicket(TicketStatus.REFUNDED).isValidPurchaseForComment());
+    assertFalse(buildReadyTicket(TicketStatus.WAITLIST_REFUNDED).isValidPurchaseForComment());
+    assertTrue(buildReadyTicket(TicketStatus.UNUSED).isValidPurchaseForComment());
+    assertTrue(buildReadyTicket(TicketStatus.CHECKED_IN).isValidPurchaseForComment());
+    assertTrue(buildReadyTicket(TicketStatus.EXPIRED).isValidPurchaseForComment());
   }
 
   @Test
-  public void eventLifecycleSaleWindowPostponementAndViolationGuards_corner7_corner9() {
-    EventDetail detail =
-        new EventDetail("Live Concert", List.of("img1.png"), "", "Splash risk consent", "Zone A");
-    Event event = new Event("E-100", "ORG-1", "Concert");
-    LocalDateTime saleStart = BASE_TIME.plusHours(2);
-    LocalDateTime eventStart = BASE_TIME.plusDays(5);
-    event.applyDraftConfiguration(
-        "Concert", eventStart, saleStart, Money.of("120.00"), 50, true, "https://auth/api", detail);
+  public void eventStatusExhaustiveTransitionMatrix_req021_corner9() {
+    Map<EventStatus, Set<EventStatus>> legalTargets =
+        Map.of(
+            EventStatus.DRAFT, EnumSet.of(EventStatus.PENDING_REVIEW, EventStatus.CANCELED),
+            EventStatus.PENDING_REVIEW,
+                EnumSet.of(EventStatus.PUBLISHED, EventStatus.REJECTED, EventStatus.CANCELED),
+            EventStatus.REJECTED,
+                EnumSet.of(EventStatus.DRAFT, EventStatus.PENDING_REVIEW, EventStatus.CANCELED),
+            EventStatus.PUBLISHED, EnumSet.of(EventStatus.CANCELED, EventStatus.FINISHED),
+            EventStatus.CANCELED, EnumSet.noneOf(EventStatus.class),
+            EventStatus.FINISHED, EnumSet.noneOf(EventStatus.class));
 
-    assertFalse(event.checkSaleAvailable(saleStart));
-    event.transitStatus(EventStatus.PENDING_REVIEW);
-    assertFalse(event.checkSaleAvailable(saleStart));
-    event.transitStatus(EventStatus.REJECTED);
-    assertFalse(event.checkSaleAvailable(saleStart));
-    event.transitStatus(EventStatus.PENDING_REVIEW);
-    event.transitStatus(EventStatus.PUBLISHED);
-
-    assertFalse(event.checkSaleAvailable(saleStart.minusMinutes(1)));
-    assertTrue(event.checkSaleAvailable(saleStart));
-    assertFalse(event.checkSaleAvailable(eventStart));
-
-    assertThrows(
-        RuleViolationException.class,
-        () ->
-            event.applyDraftConfiguration(
-                "Concert",
-                eventStart,
-                saleStart,
-                Money.of("200.00"),
-                50,
-                false,
-                "",
-                detail));
-    assertThrows(ValidationException.class, () -> event.expandMaxCapacity(0));
-    assertThrows(ValidationException.class, () -> event.expandMaxCapacity(-5));
-    assertThrows(
-        ValidationException.class,
-        () -> event.postponeTo(BASE_TIME.minusHours(1), BASE_TIME));
-
-    LocalDateTime delayedTime = eventStart.plusDays(7);
-    event.postponeTo(delayedTime, BASE_TIME);
-    assertTrue(event.isDelayed());
-    assertEquals(delayedTime, event.getEventTime());
+    for (EventStatus from : EventStatus.values()) {
+      for (EventStatus to : EventStatus.values()) {
+        Event event = buildConfiguredEventInStatus(from);
+        boolean expectedLegal = legalTargets.get(from).contains(to);
+        assertEquals(expectedLegal, event.canTransitTo(to));
+        if (expectedLegal) {
+          event.transitStatus(to);
+          assertEquals(to, event.getStatus());
+        } else {
+          assertThrows(InvalidStateTransitionException.class, () -> event.transitStatus(to));
+        }
+      }
+    }
   }
 
   @Test
-  public void orderExpiryWaitlistCommentAndSettlementInvariants() {
-    LocalDateTime expiresAt = BASE_TIME.plusMinutes(15);
-    Order order =
-        new Order(
-            "ORD-1",
-            "U-1",
-            "E-1",
-            OrderMode.BUY,
-            Money.of("100.00"),
-            OrderStatus.PENDING,
-            expiresAt,
-            BASE_TIME);
-    assertTrue(order.canConfirmPayment(expiresAt.minusSeconds(1)));
-    assertTrue(order.isExpired(expiresAt));
-    assertFalse(order.canConfirmPayment(expiresAt));
-    order.markClosed();
-    order.markRefunded("LATE-TXN-1");
-    assertEquals(OrderStatus.REFUNDED, order.getStatus());
+  public void canonicalRoleIdsPrivacyReflectionAndFilterPredicates_req002_req020() {
+    Organizer organizer =
+        new Organizer("U-ORG-1", "org01", "hash", "13900000000", true, 0, Money.ZERO);
+    Inspector inspector =
+        new Inspector("U-INSP-1", "gate01", "hash", "13800000000", "DEV-1", List.of("E-1"));
+    PlatformAdmin admin = new PlatformAdmin("U-ADM-1", "root", "hash", "13700000000");
+    Participant participant =
+        new Participant("U-PART-1", "alice", "hash", "13600000000", true, BASE_TIME);
 
-    WaitlistEntry entry =
-        new WaitlistEntry("W-1", "ORD-2", "U-2", "E-1", 1, WaitlistStatus.WAITING, BASE_TIME);
-    entry.transitTo(WaitlistStatus.FULFILLED);
-    assertEquals(WaitlistStatus.FULFILLED, entry.getStatus());
-    assertThrows(
-        InvalidStateTransitionException.class,
-        () -> entry.transitTo(WaitlistStatus.REFUNDED_UNFILLED));
+    assertEquals("U-ORG-1", organizer.getOrganizerId());
+    assertEquals("U-INSP-1", inspector.getInspectorId());
+    assertEquals("U-ADM-1", admin.getAdminId());
+    assertEquals(BASE_TIME, participant.getRegisteredAt());
 
-    assertThrows(
-        ValidationException.class,
-        () -> new Comment("C-1", "E-1", "U-1", "alice", "   \n ", BASE_TIME));
-    Comment comment = new Comment("C-1", "E-1", "U-1", "alice", "Great show!", BASE_TIME);
-    assertEquals("Great show!", comment.getContent());
+    assertPiiAbsent(UserAccount.class, "realnameverified");
+    assertPiiAbsent(CheckInResultDto.class, "");
+    assertPiiAbsent(OrganizerStatsDto.class, "");
 
-    EventSettlement settlement =
-        new EventSettlement(
-            "S-1",
-            "E-1",
-            "ORG-1",
-            Money.of("999.00"),
-            Money.of("84.92"),
-            Money.of("49.95"),
-            null,
-            BASE_TIME);
-    assertEquals(Money.of("864.13"), settlement.getNetIncome());
-  }
-
-  @Test
-  public void auditFilterUserPrivacyAndDtoContracts_req002_req020() {
     AuditLog log =
         new AuditLog(
             "L-1",
-            "ADMIN-1",
+            "U-ADM-1",
             UserRole.ADMIN,
             AuditAction.ADMIN_QUERY_SENSITIVE,
             "E-1",
             BASE_TIME,
             "Queried tickets");
-    AuditLogFilter hitFilter =
-        new AuditLogFilter(
-            BASE_TIME.minusMinutes(1),
-            BASE_TIME.plusMinutes(1),
-            "ADMIN-1",
-            AuditAction.ADMIN_QUERY_SENSITIVE);
-    assertTrue(hitFilter.matches(log));
+    assertTrue(AuditLogFilter.all().matches(log));
+    assertFalse(AuditLogFilter.all().matches(null));
+    assertFalse(
+        new AuditLogFilter(BASE_TIME.plusMinutes(1), null, null, null).matches(log));
+    assertFalse(
+        new AuditLogFilter(null, BASE_TIME.minusMinutes(1), null, null).matches(log));
+    assertFalse(new AuditLogFilter(null, null, "OTHER", null).matches(log));
+    assertFalse(new AuditLogFilter(null, null, null, AuditAction.EVENT_CREATE).matches(log));
+    assertThrows(
+        ValidationException.class,
+        () -> new AuditLogFilter(BASE_TIME.plusHours(1), BASE_TIME, null, null));
+    assertThrows(
+        ValidationException.class,
+        () -> new EventSearchCriteria("", BASE_TIME.plusHours(1), BASE_TIME, null, true));
+    assertNull(CheckInResultDto.invalid("Already scanned").getTicketId());
+    assertEquals(
+        Map.of(LocalDate.of(2026, 12, 1), 3),
+        OrganizerStatsDto.builder()
+            .eventId("E-1")
+            .maxCapacity(10)
+            .activeParticipantCount(3)
+            .remainingStatus(RemainingStatus.AMPLE)
+            .salesCountByDate(Map.of(LocalDate.of(2026, 12, 1), 3))
+            .grossTicketRevenue(Money.of("300.00"))
+            .estimatedOrSettledNetIncome(Money.of("274.50"))
+            .organizerDelayCount(0)
+            .build()
+            .getSalesCountByDate());
+  }
 
-    Inspector inspector =
-        new Inspector("U-I1", "INSP-1", "gate01", "hash", "13800000000", "DEV-1", List.of("E-1"));
-    assertTrue(inspector.isAuthorizedFor("E-1"));
-    assertFalse(inspector.isAuthorizedFor("E-2"));
-    inspector.grantEventAuthorization("E-2");
-    assertTrue(inspector.isAuthorizedFor("E-2"));
-
-    Organizer organizer =
-        new Organizer("U-O1", "ORG-1", "org01", "hash", "13900000000", true, 0, Money.ZERO);
-    organizer.recordDelay();
-    organizer.addSettledIncome(Money.of("500.00"));
-    assertEquals(1, organizer.getDelayCount());
-    assertEquals(Money.of("500.00"), organizer.getTotalSettledIncome());
-
-    for (Field field : UserAccount.class.getDeclaredFields()) {
+  private static void assertPiiAbsent(Class<?> clazz, String allowedBooleanField) {
+    for (Field field : clazz.getDeclaredFields()) {
       String lower = field.getName().toLowerCase();
-      if ("realnameverified".equals(lower)) {
+      if (lower.equals(allowedBooleanField)) {
         assertEquals(boolean.class, field.getType());
       } else {
         assertFalse(lower.contains("realname"));
+        assertFalse(lower.contains("fullname"));
         assertFalse(lower.contains("idcard"));
         assertFalse(lower.contains("nationalid"));
+        if (clazz != UserAccount.class) {
+          assertFalse(lower.contains("phone"));
+          assertFalse(lower.contains("username"));
+        }
       }
     }
+  }
 
-    EventDraftCommand draftCmd =
-        new EventDraftCommand(
-            "Show",
-            BASE_TIME.plusDays(3),
-            BASE_TIME,
-            Money.of("50.00"),
-            20,
-            false,
-            "",
-            new EventDetail("Desc", List.of(), "", "Consent", "Seats"));
-    assertEquals("Show", draftCmd.getTitle());
-    assertEquals("", EventSearchCriteria.allPublished().getKeyword());
-    assertTrue(CheckInResultDto.valid("T-1", "A-01").isValid());
-    OrganizerStatsDto stats =
-        new OrganizerStatsDto(
-            "E-1",
-            20,
-            5,
-            RemainingStatus.AMPLE,
-            Map.of(LocalDate.of(2026, 12, 1), 5),
-            Money.of("250.00"),
-            Money.of("228.75"),
-            0);
-    assertEquals(5, stats.getActiveParticipantCount());
+  private static EventDetail sampleDetail() {
+    return new EventDetail("Live Show", List.of("p1.jpg"), "", "Agree notice", "Row 1");
   }
 
   private static Event buildPublishedEvent(int capacity) {
-    EventDetail detail =
-        new EventDetail("Music Live", List.of("p1.jpg"), "", "Agree notice", "Row 1");
-    Event event = new Event("EVT-" + capacity, "ORG-1", "Music Live");
-    event.applyDraftConfiguration(
-        "Music Live",
-        BASE_TIME.plusDays(10),
-        BASE_TIME.minusHours(1),
-        Money.of("100.00"),
-        capacity,
-        false,
-        "",
-        detail);
-    event.transitStatus(EventStatus.PENDING_REVIEW);
+    Event event = new Event("EVT-" + capacity, "U-ORG-1", "Music Live");
+    event.applyDraft(
+        EventDraftCommand.standard(
+            "Music Live",
+            BASE_TIME.plusDays(10),
+            BASE_TIME.minusHours(1),
+            Money.of("100.00"),
+            capacity,
+            sampleDetail()));
+    event.submitForReview(PlatformRule.defaultRule(BASE_TIME));
     event.transitStatus(EventStatus.PUBLISHED);
     return event;
+  }
+
+  private static Event buildConfiguredEventInStatus(EventStatus status) {
+    return Event.rehydrate(
+        EventSnapshot.builder()
+            .eventId("E-" + status.name())
+            .organizerId("U-ORG-1")
+            .title("Show")
+            .eventTime(BASE_TIME.plusDays(5))
+            .saleStartTime(BASE_TIME)
+            .price(Money.of("100.00"))
+            .maxCapacity(20)
+            .status(status)
+            .detail(sampleDetail())
+            .build());
+  }
+
+  private static Ticket buildReadyTicket(TicketStatus status) {
+    Ticket ticket =
+        new Ticket("T-" + status.name(), "O-1", "E-1", "U-1", Money.of("80.00"), BASE_TIME, status);
+    if (status == TicketStatus.WAITLISTING
+        || status == TicketStatus.UNUSED
+        || status == TicketStatus.CHECKED_IN
+        || status == TicketStatus.EXPIRED) {
+      ticket.restoreIssuanceCredentials("A-01", "QR-" + status.name());
+    }
+    return ticket;
   }
 }

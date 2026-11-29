@@ -5,6 +5,7 @@ import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNegat
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 import static com.courseproj.ticketing.model.DomainPreconditions.requirePositive;
 
+import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.RemainingStatus;
 import java.time.LocalDate;
@@ -15,7 +16,7 @@ import java.util.TreeMap;
 /**
  * Desensitized event statistics view for organizers containing daily aggregates without PII.
  */
-public class OrganizerStatsDto {
+public final class OrganizerStatsDto {
   private final String eventId;
   private final int maxCapacity;
   private final int activeParticipantCount;
@@ -25,41 +26,47 @@ public class OrganizerStatsDto {
   private final Money estimatedOrSettledNetIncome;
   private final int organizerDelayCount;
 
-  /**
-   * Constructs desensitized statistics summary for an organizer's event (REQ-015 / REQ-020).
-   *
-   * @param eventId event identifier
-   * @param maxCapacity configured maximum capacity
-   * @param activeParticipantCount total valid registered ticket holders
-   * @param remainingStatus current remaining capacity tier
-   * @param salesCountByDate aggregated ticket sales grouped by purchase calendar date
-   * @param grossTicketRevenue total active ticket revenue in escrow
-   * @param estimatedOrSettledNetIncome net organizer income after commission and penalties
-   * @param organizerDelayCount organizer postponement count
-   */
-  public OrganizerStatsDto(
-      String eventId,
-      int maxCapacity,
-      int activeParticipantCount,
-      RemainingStatus remainingStatus,
-      Map<LocalDate, Integer> salesCountByDate,
-      Money grossTicketRevenue,
-      Money estimatedOrSettledNetIncome,
-      int organizerDelayCount) {
-    this.eventId = requireNonBlank(eventId, "eventId");
-    this.maxCapacity = requirePositive(maxCapacity, "maxCapacity");
+  private OrganizerStatsDto(Builder builder) {
+    this.eventId = requireNonBlank(builder.eventId, "eventId");
+    this.maxCapacity = requirePositive(builder.maxCapacity, "maxCapacity");
     this.activeParticipantCount =
-        requireNonNegative(activeParticipantCount, "activeParticipantCount");
-    this.remainingStatus = requireNonNull(remainingStatus, "remainingStatus");
-    Map<LocalDate, Integer> sortedCopy = new TreeMap<>();
-    if (salesCountByDate != null) {
-      sortedCopy.putAll(salesCountByDate);
+        requireNonNegative(builder.activeParticipantCount, "activeParticipantCount");
+    if (this.activeParticipantCount > this.maxCapacity) {
+      throw new ValidationException("activeParticipantCount cannot exceed maxCapacity");
     }
-    this.salesCountByDate = Collections.unmodifiableMap(sortedCopy);
-    this.grossTicketRevenue = requireNonNull(grossTicketRevenue, "grossTicketRevenue");
+    this.remainingStatus = requireNonNull(builder.remainingStatus, "remainingStatus");
+    Money candidateGross = requireNonNull(builder.grossTicketRevenue, "grossTicketRevenue");
+    if (candidateGross.isNegative()) {
+      throw new ValidationException("grossTicketRevenue must not be negative");
+    }
+    this.grossTicketRevenue = candidateGross;
     this.estimatedOrSettledNetIncome =
-        requireNonNull(estimatedOrSettledNetIncome, "estimatedOrSettledNetIncome");
-    this.organizerDelayCount = requireNonNegative(organizerDelayCount, "organizerDelayCount");
+        requireNonNull(builder.estimatedOrSettledNetIncome, "estimatedOrSettledNetIncome");
+    this.organizerDelayCount =
+        requireNonNegative(builder.organizerDelayCount, "organizerDelayCount");
+    this.salesCountByDate = sanitizeDailySales(builder.salesCountByDate);
+  }
+
+  private static Map<LocalDate, Integer> sanitizeDailySales(Map<LocalDate, Integer> rawMap) {
+    Map<LocalDate, Integer> sortedCopy = new TreeMap<>();
+    if (rawMap != null) {
+      for (Map.Entry<LocalDate, Integer> entry : rawMap.entrySet()) {
+        LocalDate dateKey = requireNonNull(entry.getKey(), "salesDateKey");
+        Integer countVal = requireNonNull(entry.getValue(), "dailySalesCount");
+        requireNonNegative(countVal, "dailySalesCount");
+        sortedCopy.put(dateKey, countVal);
+      }
+    }
+    return Collections.unmodifiableMap(sortedCopy);
+  }
+
+  /**
+   * Returns a fluent builder for constructing a desensitized {@link OrganizerStatsDto}.
+   *
+   * @return new Builder instance
+   */
+  public static Builder builder() {
+    return new Builder();
   }
 
   public String getEventId() {
@@ -92,5 +99,63 @@ public class OrganizerStatsDto {
 
   public int getOrganizerDelayCount() {
     return organizerDelayCount;
+  }
+
+  /** Fluent builder for {@link OrganizerStatsDto}. */
+  public static final class Builder {
+    private String eventId;
+    private int maxCapacity;
+    private int activeParticipantCount;
+    private RemainingStatus remainingStatus;
+    private Map<LocalDate, Integer> salesCountByDate;
+    private Money grossTicketRevenue;
+    private Money estimatedOrSettledNetIncome;
+    private int organizerDelayCount;
+
+    private Builder() {}
+
+    public Builder eventId(String value) {
+      this.eventId = value;
+      return this;
+    }
+
+    public Builder maxCapacity(int value) {
+      this.maxCapacity = value;
+      return this;
+    }
+
+    public Builder activeParticipantCount(int value) {
+      this.activeParticipantCount = value;
+      return this;
+    }
+
+    public Builder remainingStatus(RemainingStatus value) {
+      this.remainingStatus = value;
+      return this;
+    }
+
+    public Builder salesCountByDate(Map<LocalDate, Integer> value) {
+      this.salesCountByDate = value;
+      return this;
+    }
+
+    public Builder grossTicketRevenue(Money value) {
+      this.grossTicketRevenue = value;
+      return this;
+    }
+
+    public Builder estimatedOrSettledNetIncome(Money value) {
+      this.estimatedOrSettledNetIncome = value;
+      return this;
+    }
+
+    public Builder organizerDelayCount(int value) {
+      this.organizerDelayCount = value;
+      return this;
+    }
+
+    public OrganizerStatsDto build() {
+      return new OrganizerStatsDto(this);
+    }
   }
 }

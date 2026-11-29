@@ -9,56 +9,61 @@ skinparam packageStyle rectangle
 package "业务服务与外部接口包 (Service & External Layer)" {
     class "认证与权限服务\n(AuthService)" as AuthService {
         --
-        + register(username: String, phone: String, pwd: String, authToken: String): UserAccount
-        + login(username: String, pwd: String): UserAccount
-        + assertRole(user: UserAccount, required: UserRole): void
+        + register(username: String, phone: String, rawPwd: String, role: UserRole, authToken: String): UserAccount
+        + login(username: String, rawPwd: String): UserAccount
+        + assertRole(actor: UserAccount, required: UserRole): void
     }
 
     class "活动管理服务\n(EventService)" as EventService {
         --
-        + createDraft(organizerId: String, event: Event, detail: EventDetail): Event
-        + submitForAudit(organizerId: String, eventId: String): Boolean
-        + auditEvent(adminId: String, eventId: String, approved: Boolean): Boolean
-        + searchEvents(keyword: String, filter: String): List<Event>
-        + delayEvent(organizerId: String, eventId: String, newTime: DateTime): Boolean
-        + cancelEvent(organizerId: String, eventId: String): Boolean
-        + expandCapacity(organizerId: String, eventId: String, addCount: Integer): Boolean
-        + assignInspector(organizerId: String, eventId: String, inspectorId: String): Boolean
+        + createDraft(organizerUserId: String, command: EventDraftCommand): Event
+        + updateDraft(organizerUserId: String, eventId: String, command: EventDraftCommand): Event
+        + submitForAudit(organizerUserId: String, eventId: String): Event
+        + auditEvent(adminUserId: String, eventId: String, approved: Boolean): Event
+        + searchEventsForParticipant(criteria: EventSearchCriteria): List<ParticipantEventView>
+        + delayEvent(organizerUserId: String, eventId: String, newEventTime: LocalDateTime, now: LocalDateTime): Event
+        + cancelEvent(organizerUserId: String, eventId: String, now: LocalDateTime): Event
+        + expandCapacity(organizerUserId: String, eventId: String, additionalSeats: Integer, now: LocalDateTime): Event
+        + assignInspector(organizerUserId: String, eventId: String, inspectorUserId: String): void
     }
 
     class "票务订单服务\n(TicketOrderService)" as TicketOrderService {
         --
-        + submitOrder(userId: String, eventId: String, agreed: Boolean, authToken: String): Order
-        + onPaymentSuccess(orderId: String, transactionId: String): void
-        + closeExpiredOrFailedOrder(orderId: String): Boolean
-        + refundTicket(userId: String, ticketId: String): Boolean
+        + submitOrder(participantUserId: String, eventId: String, agreed: Boolean, authToken: String, now: LocalDateTime): Order
+        + onPaymentSuccess(orderId: String, transactionId: String, now: LocalDateTime): void
+        + closeExpiredOrFailedOrder(orderId: String, now: LocalDateTime): Boolean
+        + sweepExpiredOrders(now: LocalDateTime): Integer
+        + refundTicket(participantUserId: String, ticketId: String, now: LocalDateTime): Ticket
+        + listParticipantTickets(participantUserId: String): List<Ticket>
     }
 
     class "候补递补服务\n(WaitlistService)" as WaitlistService {
         --
-        + enqueueWaitlist(order: Order): WaitlistEntry
-        + triggerAutoFill(eventId: String, count: Integer): List<Ticket>
-        + refundUnfilledWaitlist(eventId: String): Integer
+        + enqueueWaitlist(paidOrder: Order, now: LocalDateTime): WaitlistEntry
+        + triggerAutoFill(eventId: String, availableSeats: Integer, now: LocalDateTime): List<Ticket>
+        + refundUnfilledWaitlist(eventId: String, now: LocalDateTime): Integer
     }
 
     class "现场核验服务\n(CheckInService)" as CheckInService {
         --
-        + scanAndVerify(inspectorId: String, eventId: String, qrCode: String): Boolean
-        + expireUncheckedTickets(eventId: String): Integer
+        + scanAndVerify(inspectorUserId: String, eventId: String, qrCode: String, now: LocalDateTime): CheckInResultDto
+        + expireUncheckedTickets(eventId: String, now: LocalDateTime): Integer
     }
 
     class "评论服务\n(CommentService)" as CommentService {
         --
-        + postComment(userId: String, eventId: String, content: String): Comment
+        + postComment(userId: String, eventId: String, content: String, now: LocalDateTime): Comment
         + listComments(eventId: String): List<Comment>
     }
 
     class "规则与结算服务\n(SettlementService)" as SettlementService {
         --
-        + configureRules(adminId: String, rule: PlatformRule): Boolean
-        + settleEventFunds(adminId: String, eventId: String): EventSettlement
-        + viewDesensitizedStats(organizerId: String, eventId: String): StatisticsDTO
-        + queryAuditLogs(adminId: String, filter: String): List<AuditLog>
+        + configureRules(adminUserId: String, newRule: PlatformRule): PlatformRule
+        + getCurrentRule(): PlatformRule
+        + settleEventFunds(adminUserId: String, eventId: String, now: LocalDateTime): EventSettlement
+        + viewDesensitizedStats(callerUserId: String, eventId: String, now: LocalDateTime): OrganizerStatsDto
+        + adminQueryEventTickets(adminUserId: String, eventId: String, now: LocalDateTime): List<Ticket>
+        + queryAuditLogs(adminUserId: String, filter: AuditLogFilter): List<AuditLog>
     }
 
     interface "第三方实名认证接口\n(ThirdPartyAuthGateway)" as ThirdPartyAuthGateway {
@@ -66,7 +71,7 @@ package "业务服务与外部接口包 (Service & External Layer)" {
     }
 
     interface "第三方支付网关接口\n(PaymentGateway)" as PaymentGateway {
-        + createEscrowPayment(orderId: String, amount: Money, expiresAt: DateTime): String
+        + createEscrowPayment(orderId: String, amount: Money, expiresAt: LocalDateTime): String
         + refund(orderId: String, refundAmount: Money): Boolean
         + closePayment(orderId: String): Boolean
     }
@@ -85,13 +90,16 @@ package "用户与角色实体包 (User & Role Entities)" {
     }
 
     class "活动参与者\n(Participant)" as Participant {
-        + registeredAt: DateTime
+        + registeredAt: LocalDateTime
     }
 
     class "活动组织方\n(Organizer)" as Organizer {
         + organizerId: String
         + delayCount: Integer
         + totalSettledIncome: Money
+        --
+        + recordDelay(): void
+        + addSettledIncome(netIncome: Money): void
     }
 
     class "检票人员\n(Inspector)" as Inspector {
@@ -99,6 +107,7 @@ package "用户与角色实体包 (User & Role Entities)" {
         + deviceId: String
         + authorizedEventIds: List<String>
         --
+        + grantEventAuthorization(eventId: String): void
         + isAuthorizedFor(eventId: String): Boolean
     }
 
@@ -112,23 +121,27 @@ package "核心票务与活动实体包 (Event & Ticket Entities)" {
         + eventId: String
         + organizerId: String
         + title: String
-        + eventTime: DateTime
-        + saleStartTime: DateTime
+        + eventTime: LocalDateTime
+        + saleStartTime: LocalDateTime
         + price: Money
         + maxCapacity: Integer
         + soldCount: Integer
         + reservedCount: Integer
         + status: EventStatus
-        + isDelayed: Boolean
+        + eventDelayCount: Integer
+        + canceledSoldCount: Integer
         + requireRealName: Boolean
         + thirdPartyAuthApi: String
-        + commissionRateSnapshot: Float
-        + delayPenaltySnapshot: Money
-        + cancelPenaltySnapshot: Money
+        + commissionRateSnapshot: BigDecimal
+        + delayPenaltyRateSnapshot: BigDecimal
+        + cancelPenaltyRateSnapshot: BigDecimal
         --
+        + applyDraft(command: EventDraftCommand): void
+        + submitForReview(activeRule: PlatformRule): void
         + availableStock(): Integer
         + getRemainingStatus(): RemainingStatus
-        + checkSaleAvailable(now: DateTime): Boolean
+        + checkSaleAvailable(now: LocalDateTime): Boolean
+        + calculateTriggeredPenalty(): Money
     }
 
     class "活动详情与须知\n(EventDetail)" as EventDetail {
@@ -148,12 +161,15 @@ package "核心票务与活动实体包 (Event & Ticket Entities)" {
         + mode: OrderMode
         + amount: Money
         + status: OrderStatus
-        + expiresAt: DateTime
+        + expiresAt: LocalDateTime
         + transactionId: String
-        + createdAt: DateTime
+        + createdAt: LocalDateTime
         --
-        + isExpired(now: DateTime): Boolean
-        + canConfirmPayment(now: DateTime): Boolean
+        + isExpired(now: LocalDateTime): Boolean
+        + canConfirmPayment(now: LocalDateTime): Boolean
+        + markPaid(paymentTransactionId: String, now: LocalDateTime): void
+        + markClosed(): void
+        + markRefunded(lateTransactionId: String): void
     }
 
     class "候补排队记录\n(WaitlistEntry)" as WaitlistEntry {
@@ -163,7 +179,9 @@ package "核心票务与活动实体包 (Event & Ticket Entities)" {
         + eventId: String
         + queueNumber: Integer
         + status: WaitlistStatus
-        + createdAt: DateTime
+        + createdAt: LocalDateTime
+        --
+        + transitTo(target: WaitlistStatus): void
     }
 
     class "门票(报名记录)\n(Ticket)" as Ticket {
@@ -173,20 +191,23 @@ package "核心票务与活动实体包 (Event & Ticket Entities)" {
         + userId: String
         + seatNumber: String
         + qrCode: String
-        + purchaseTime: DateTime
+        + purchaseTime: LocalDateTime
         + paidAmount: Money
         + status: TicketStatus
         --
+        + assignSeatAndQrCode(seatNumber: String, qrCode: String): void
         + canTransitTo(target: TicketStatus): Boolean
-        + transitState(target: TicketStatus): Boolean
+        + transitState(target: TicketStatus): void
+        + isValidPurchaseForComment(): Boolean
     }
 
     class "活动评论\n(Comment)" as Comment {
         + commentId: String
         + eventId: String
         + userId: String
+        + authorUsername: String
         + content: String
-        + createdAt: DateTime
+        + createdAt: LocalDateTime
         --
         + validateNotEmpty(): Boolean
     }
@@ -195,14 +216,14 @@ package "核心票务与活动实体包 (Event & Ticket Entities)" {
 package "平台治理与结算实体包 (Governance & Settlement Entities)" {
     class "平台规则配置\n(PlatformRule)" as PlatformRule {
         + ruleId: String
-        + commissionRate: Float
-        + delayPenaltyFee: Money
-        + cancelPenaltyFee: Money
-        + tieredRefundRates: String
-        + updatedAt: DateTime
+        + commissionRate: BigDecimal
+        + delayPenaltyRate: BigDecimal
+        + cancelPenaltyRate: BigDecimal
+        + tieredRefundRatesSpec: String
+        + updatedAt: LocalDateTime
         --
         + validateRule(): Boolean
-        + calcRefundFee(paid: Money, hoursLeft: Long, freeRefund: Boolean): Money
+        + calculateRefundFee(paidAmount: Money, hoursBeforeEvent: Long, freeRefund: Boolean): Money
     }
 
     class "活动资金结算单\n(EventSettlement)" as EventSettlement {
@@ -213,7 +234,7 @@ package "平台治理与结算实体包 (Governance & Settlement Entities)" {
         + commissionAmount: Money
         + penaltyAmount: Money
         + netIncome: Money
-        + settledAt: DateTime
+        + settledAt: LocalDateTime
         --
         + calculateNetIncome(): Money
     }
@@ -224,7 +245,7 @@ package "平台治理与结算实体包 (Governance & Settlement Entities)" {
         + operatorRole: UserRole
         + actionType: AuditAction
         + targetObjectId: String
-        + timestamp: DateTime
+        + timestamp: LocalDateTime
         + result: String
     }
 }
@@ -284,15 +305,16 @@ note bottom of Ticket
   TicketStatus 枚举生命周期（REQ-006）：
   {WAITLISTING(候补中), UNUSED(待使用), CHECKED_IN(已验票),
    REFUNDED(已退票), WAITLIST_REFUNDED(候补失败已退款), EXPIRED(已过期)}
-  具有全局唯一 ticketId，由 Ticket.canTransitTo() 严防逆向非法流转
+  具有全局唯一 ticketId，由 Ticket.canTransitTo() 与凭证守卫严防逆向非法流转
 end note
 
 note bottom of Event
-  关键枚举约定：
-  - UserRole: {PARTICIPANT, ORGANIZER, INSPECTOR, ADMIN}
-  - EventStatus: {DRAFT, PENDING_AUDIT, PUBLISHED, CANCELED, FINISHED}
+  关键枚举约定（与代码严格同步）：
+  - UserRole: {PARTICIPANT, ORGANIZER, INSPECTOR, ADMIN}（角色ID与userId统一）
+  - EventStatus: {DRAFT, PENDING_REVIEW, PUBLISHED, REJECTED, CANCELED, FINISHED}
   - RemainingStatus: {AMPLE(>30%), TIGHT(<=30%), SOLD_OUT(0)}
   - OrderMode: {BUY, WAITLIST} | OrderStatus: {PENDING, PAID, CLOSED, REFUNDED}
+  - WaitlistStatus: {WAITING, FULFILLED, REFUNDED_UNFILLED, CANCELED_REFUNDED}
 end note
 
 @enduml

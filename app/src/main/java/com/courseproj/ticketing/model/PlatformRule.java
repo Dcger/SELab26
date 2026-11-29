@@ -2,6 +2,7 @@ package com.courseproj.ticketing.model;
 
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+import static com.courseproj.ticketing.model.DomainPreconditions.validateFeeRates;
 
 import com.courseproj.ticketing.exception.RuleViolationException;
 import com.courseproj.ticketing.exception.ValidationException;
@@ -10,6 +11,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Global platform governance rule configuring commission, delay/cancel penalty, and refund tiers.
@@ -24,13 +26,13 @@ public class PlatformRule {
   private final List<RefundTier> parsedTiers;
 
   /**
-   * Constructs and validates a platform rule configuration snapshot.
+   * Constructs and validates an immutable platform rule configuration snapshot.
    *
    * @param ruleId unique rule configuration identifier
    * @param commissionRate platform commission ratio in [0, 1) (e.g., 0.085 for 8.5%)
-   * @param delayPenaltyRate organizer postponement penalty ratio (>= 0)
-   * @param cancelPenaltyRate organizer cancellation penalty ratio (strictly > delayPenaltyRate)
-   * @param tieredRefundRatesSpec tiered refund schedule spec (e.g., "168:0.05,48:0.20")
+   * @param delayPenaltyRate organizer postponement penalty ratio in [0, 1)
+   * @param cancelPenaltyRate organizer cancellation penalty ratio in (delayPenaltyRate, 1]
+   * @param tieredRefundRatesSpec tiered refund schedule spec (e.g., "168:0.05,72:0.10,48:0.20")
    * @param updatedAt timestamp of configuration update
    */
   public PlatformRule(
@@ -42,11 +44,12 @@ public class PlatformRule {
       LocalDateTime updatedAt) {
     this.ruleId = requireNonBlank(ruleId, "ruleId");
     this.updatedAt = requireNonNull(updatedAt, "updatedAt");
+    validateFeeRates(commissionRate, delayPenaltyRate, cancelPenaltyRate);
     this.commissionRate = commissionRate;
     this.delayPenaltyRate = delayPenaltyRate;
     this.cancelPenaltyRate = cancelPenaltyRate;
-    this.tieredRefundRatesSpec = tieredRefundRatesSpec;
-    this.parsedTiers = validateAndParseTiers();
+    this.tieredRefundRatesSpec = requireNonBlank(tieredRefundRatesSpec, "tieredRefundRatesSpec");
+    this.parsedTiers = parseTierSpec(this.tieredRefundRatesSpec);
   }
 
   /**
@@ -66,52 +69,28 @@ public class PlatformRule {
   }
 
   /**
-   * Validates non-negative rates, {@code cancelPenaltyRate > delayPenaltyRate}, and valid tiers.
+   * Confirms rule invariants (validated eagerly upon immutable construction).
    *
-   * @return true if rule satisfies REQ-010 and REQ-014 invariants
-   * @throws ValidationException if any rate is negative or cancelPenaltyRate <= delayPenaltyRate
+   * @return true
    */
   public final boolean validateRule() {
-    validateAndParseTiers();
     return true;
   }
 
-  private List<RefundTier> validateAndParseTiers() {
-    if (commissionRate == null || delayPenaltyRate == null || cancelPenaltyRate == null) {
-      throw new ValidationException("Commission and penalty rates must not be null");
-    }
-    if (commissionRate.compareTo(BigDecimal.ZERO) < 0
-        || commissionRate.compareTo(DomainConstants.MAX_RATE_BOUND) >= 0) {
-      throw new ValidationException("commissionRate must be in [0, 1)");
-    }
-    if (delayPenaltyRate.compareTo(BigDecimal.ZERO) < 0
-        || delayPenaltyRate.compareTo(DomainConstants.MAX_RATE_BOUND) > 0) {
-      throw new ValidationException("delayPenaltyRate must be in [0, 1]");
-    }
-    if (cancelPenaltyRate.compareTo(DomainConstants.MAX_RATE_BOUND) > 0) {
-      throw new ValidationException("cancelPenaltyRate must not exceed 1.00");
-    }
-    if (cancelPenaltyRate.compareTo(delayPenaltyRate) <= 0) {
-      throw new ValidationException(
-          "Cancellation penalty rate must be strictly greater than delay penalty rate");
-    }
-    return parseTierSpec(tieredRefundRatesSpec);
-  }
-
   private static List<RefundTier> parseTierSpec(String spec) {
-    if (spec == null || spec.trim().isEmpty()) {
-      throw new ValidationException("tieredRefundRatesSpec must not be blank");
-    }
-    String[] segments = spec.trim().split(",");
+    String[] segments = spec.split(",", -1);
     List<RefundTier> tiers = new ArrayList<>();
     for (String segment : segments) {
-      String[] parts = segment.trim().split(":");
+      String cleanSegment = requireNonBlank(segment, "refundTierSegment");
+      String[] parts = cleanSegment.split(":", -1);
       if (parts.length != 2) {
-        throw new ValidationException("Malformed refund tier entry: " + segment);
+        throw new ValidationException("Malformed refund tier entry: " + cleanSegment);
       }
+      String hoursText = requireNonBlank(parts[0], "tierMinHours");
+      String rateText = requireNonBlank(parts[1], "tierFeeRate");
       try {
-        long minHours = Long.parseLong(parts[0].trim());
-        BigDecimal rate = new BigDecimal(parts[1].trim());
+        long minHours = Long.parseLong(hoursText);
+        BigDecimal rate = new BigDecimal(rateText);
         if (minHours < DomainConstants.VOLUNTARY_REFUND_MIN_HOURS) {
           throw new ValidationException(
               "Refund tier minHours cannot be less than "
@@ -123,8 +102,11 @@ public class PlatformRule {
         }
         tiers.add(new RefundTier(minHours, rate));
       } catch (NumberFormatException ex) {
-        throw new ValidationException("Invalid numeric value in refund tier: " + segment);
+        throw new ValidationException("Invalid numeric value in refund tier: " + cleanSegment);
       }
+    }
+    if (tiers.isEmpty()) {
+      throw new ValidationException("tieredRefundRatesSpec must contain at least one tier");
     }
     tiers.sort(Comparator.comparingLong(RefundTier::minHours).reversed());
     verifyTierMonotonicityAndFloor(tiers);
@@ -145,9 +127,9 @@ public class PlatformRule {
       if (farther.minHours() == closer.minHours()) {
         throw new ValidationException("Duplicate minHours in tieredRefundRatesSpec");
       }
-      if (closer.feeRate().compareTo(farther.feeRate()) < 0) {
+      if (closer.feeRate().compareTo(farther.feeRate()) <= 0) {
         throw new ValidationException(
-            "Closer-to-event refund tier cannot have a lower fee rate than a farther tier");
+            "Closer-to-event refund tier must have a strictly higher fee rate than a farther tier");
       }
     }
   }
@@ -161,8 +143,9 @@ public class PlatformRule {
    * @return handling fee to deduct from refund (0.00 when freeRefund is true)
    */
   public Money calculateRefundFee(Money paidAmount, long hoursBeforeEvent, boolean freeRefund) {
-    if (paidAmount == null || paidAmount.isNegative()) {
-      throw new ValidationException("paidAmount must be non-null and non-negative");
+    requireNonNull(paidAmount, "paidAmount");
+    if (paidAmount.isNegative()) {
+      throw new ValidationException("paidAmount must not be negative");
     }
     if (freeRefund) {
       return Money.ZERO;
@@ -203,6 +186,33 @@ public class PlatformRule {
 
   public LocalDateTime getUpdatedAt() {
     return updatedAt;
+  }
+
+  @Override
+  public boolean equals(Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    if (!(obj instanceof PlatformRule other)) {
+      return false;
+    }
+    return Objects.equals(this.ruleId, other.ruleId)
+        && this.commissionRate.compareTo(other.commissionRate) == 0
+        && this.delayPenaltyRate.compareTo(other.delayPenaltyRate) == 0
+        && this.cancelPenaltyRate.compareTo(other.cancelPenaltyRate) == 0
+        && Objects.equals(this.tieredRefundRatesSpec, other.tieredRefundRatesSpec)
+        && Objects.equals(this.updatedAt, other.updatedAt);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(
+        ruleId,
+        commissionRate.stripTrailingZeros(),
+        delayPenaltyRate.stripTrailingZeros(),
+        cancelPenaltyRate.stripTrailingZeros(),
+        tieredRefundRatesSpec,
+        updatedAt);
   }
 
   private record RefundTier(long minHours, BigDecimal feeRate) {}

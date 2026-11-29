@@ -3,9 +3,11 @@ package com.courseproj.ticketing.dto;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 
-import com.courseproj.ticketing.model.DomainConstants;
+import com.courseproj.ticketing.exception.InvalidStateTransitionException;
+import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.model.Event;
 import com.courseproj.ticketing.model.EventDetail;
+import com.courseproj.ticketing.model.EventStatus;
 import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.RemainingStatus;
 import java.math.BigDecimal;
@@ -13,8 +15,10 @@ import java.time.LocalDateTime;
 
 /**
  * Desensitized event storefront view strictly omitting exact remaining ticket counts (REQ-004).
+ * Instantiated exclusively via {@link #fromEvent(Event)} to guarantee rate snapshot and status
+ * fidelity.
  */
-public class ParticipantEventView {
+public final class ParticipantEventView {
   private final String eventId;
   private final String title;
   private final LocalDateTime eventTime;
@@ -27,84 +31,36 @@ public class ParticipantEventView {
   private final BigDecimal displayedCancelPenaltyRate;
   private final EventDetail detail;
 
-  /**
-   * Constructs a participant-safe event view containing only desensitized availability status.
-   *
-   * @param eventId event identifier
-   * @param title event title
-   * @param eventTime scheduled event start time
-   * @param saleStartTime scheduled sale opening time
-   * @param price fixed ticket price
-   * @param remainingStatus desensitized AMPLE / TIGHT / SOLD_OUT label
-   * @param requireRealName whether real-name verification is required upon purchase/waitlist
-   * @param detail presentation content and informed consent text
-   */
-  public ParticipantEventView(
-      String eventId,
-      String title,
-      LocalDateTime eventTime,
-      LocalDateTime saleStartTime,
-      Money price,
-      RemainingStatus remainingStatus,
-      boolean requireRealName,
-      EventDetail detail) {
-    validateCoreFields(eventId, title, eventTime, saleStartTime, price, remainingStatus, detail);
-    this.eventId = eventId.trim();
-    this.title = title.trim();
-    this.eventTime = eventTime;
-    this.saleStartTime = saleStartTime;
-    this.price = price;
-    this.remainingStatus = remainingStatus;
-    this.delayed = false;
-    this.requireRealName = requireRealName;
-    this.displayedCommissionRate = DomainConstants.DEFAULT_COMMISSION_RATE;
-    this.displayedCancelPenaltyRate = DomainConstants.DEFAULT_CANCEL_PENALTY_RATE;
-    this.detail = detail;
-  }
-
   private ParticipantEventView(Event event) {
-    RemainingStatus computedStatus = event.getRemainingStatus();
-    validateCoreFields(
-        event.getEventId(),
-        event.getTitle(),
-        event.getEventTime(),
-        event.getSaleStartTime(),
-        event.getPrice(),
-        computedStatus,
-        event.getDetail());
-    this.eventId = event.getEventId();
-    this.title = event.getTitle();
-    this.eventTime = event.getEventTime();
-    this.saleStartTime = event.getSaleStartTime();
-    this.price = event.getPrice();
-    this.remainingStatus = computedStatus;
+    EventStatus status = event.getStatus();
+    if (status != EventStatus.PUBLISHED && status != EventStatus.FINISHED) {
+      throw new InvalidStateTransitionException(
+          "Cannot project unpublished or canceled event into participant view; status: " + status);
+    }
+    this.eventId = requireNonBlank(event.getEventId(), "eventId");
+    this.title = requireNonBlank(event.getTitle(), "title");
+    this.eventTime = requireNonNull(event.getEventTime(), "eventTime");
+    this.saleStartTime = requireNonNull(event.getSaleStartTime(), "saleStartTime");
+    Money candidatePrice = requireNonNull(event.getPrice(), "price");
+    if (!candidatePrice.isPositive()) {
+      throw new ValidationException("Participant view event price must be strictly positive");
+    }
+    this.price = candidatePrice;
+    this.remainingStatus = requireNonNull(event.getRemainingStatus(), "remainingStatus");
     this.delayed = event.isDelayed();
     this.requireRealName = event.isRequireRealName();
-    this.displayedCommissionRate = event.getCommissionRateSnapshot();
-    this.displayedCancelPenaltyRate = event.getCancelPenaltyRateSnapshot();
-    this.detail = event.getDetail();
-  }
-
-  private static void validateCoreFields(
-      String eventId,
-      String title,
-      LocalDateTime eventTime,
-      LocalDateTime saleStartTime,
-      Money price,
-      RemainingStatus remainingStatus,
-      EventDetail detail) {
-    requireNonBlank(eventId, "eventId");
-    requireNonBlank(title, "title");
-    requireNonNull(eventTime, "eventTime");
-    requireNonNull(saleStartTime, "saleStartTime");
-    requireNonNull(price, "price");
-    requireNonNull(remainingStatus, "remainingStatus");
-    requireNonNull(detail, "detail");
+    this.displayedCommissionRate =
+        requireNonNull(event.getCommissionRateSnapshot(), "commissionRateSnapshot");
+    this.displayedCancelPenaltyRate =
+        requireNonNull(event.getCancelPenaltyRateSnapshot(), "cancelPenaltyRateSnapshot");
+    this.detail = requireNonNull(event.getDetail(), "detail");
+    this.detail.validateContent();
   }
 
   /**
-   * Projects an {@link Event} aggregate into a desensitized participant storefront view.
-   * Exact stock numbers (maxCapacity, soldCount, reservedCount) are strictly stripped.
+   * Projects a {@code PUBLISHED} or {@code FINISHED} {@link Event} aggregate into a desensitized
+   * participant storefront view. Exact stock numbers (maxCapacity, soldCount, reservedCount) are
+   * strictly stripped, and unpublished/canceled events are rejected.
    *
    * @param event source event aggregate
    * @return desensitized ParticipantEventView

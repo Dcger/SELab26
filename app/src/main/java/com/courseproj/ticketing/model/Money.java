@@ -1,5 +1,8 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+
 import com.courseproj.ticketing.exception.ValidationException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -21,10 +24,8 @@ public final class Money implements Comparable<Money> {
    * @throws ValidationException if amount is null
    */
   public Money(BigDecimal amount) {
-    if (amount == null) {
-      throw new ValidationException("Monetary amount must not be null");
-    }
-    this.amount = amount.setScale(DomainConstants.MONEY_SCALE, RoundingMode.HALF_UP);
+    BigDecimal raw = requireNonNull(amount, "amount");
+    this.amount = raw.setScale(DomainConstants.MONEY_SCALE, RoundingMode.HALF_UP);
   }
 
   /**
@@ -35,13 +36,11 @@ public final class Money implements Comparable<Money> {
    * @throws ValidationException if text is null, blank, or not a valid decimal
    */
   public static Money of(String text) {
-    if (text == null || text.trim().isEmpty()) {
-      throw new ValidationException("Monetary text must not be blank");
-    }
+    String cleaned = requireNonBlank(text, "moneyText");
     try {
-      return new Money(new BigDecimal(text.trim()));
+      return new Money(new BigDecimal(cleaned));
     } catch (NumberFormatException ex) {
-      throw new ValidationException("Invalid monetary format: " + text);
+      throw new ValidationException("Invalid monetary format: " + cleaned);
     }
   }
 
@@ -61,8 +60,7 @@ public final class Money implements Comparable<Money> {
    * @return sum as a new Money instance
    */
   public Money add(Money other) {
-    requireNonNullMoney(other);
-    return new Money(this.amount.add(other.amount));
+    return new Money(this.amount.add(requireNonNull(other, "other").amount));
   }
 
   /**
@@ -72,8 +70,7 @@ public final class Money implements Comparable<Money> {
    * @return difference as a new Money instance
    */
   public Money subtract(Money other) {
-    requireNonNullMoney(other);
-    return new Money(this.amount.subtract(other.amount));
+    return new Money(this.amount.subtract(requireNonNull(other, "other").amount));
   }
 
   /**
@@ -84,10 +81,7 @@ public final class Money implements Comparable<Money> {
    * @throws ValidationException if rate is null
    */
   public Money multiplyRate(BigDecimal rate) {
-    if (rate == null) {
-      throw new ValidationException("Multiplier rate must not be null");
-    }
-    return new Money(this.amount.multiply(rate));
+    return new Money(this.amount.multiply(requireNonNull(rate, "rate")));
   }
 
   /**
@@ -127,16 +121,9 @@ public final class Money implements Comparable<Money> {
     return this.amount.compareTo(BigDecimal.ZERO) < 0;
   }
 
-  private static void requireNonNullMoney(Money other) {
-    if (other == null) {
-      throw new ValidationException("Operand Money must not be null");
-    }
-  }
-
   @Override
   public int compareTo(Money other) {
-    requireNonNullMoney(other);
-    return this.amount.compareTo(other.amount);
+    return this.amount.compareTo(requireNonNull(other, "other").amount);
   }
 
   @Override

@@ -1,5 +1,7 @@
 package com.courseproj.ticketing.dto;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
+
 import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.model.RemainingStatus;
 import java.time.LocalDateTime;
@@ -7,7 +9,7 @@ import java.time.LocalDateTime;
 /**
  * Multi-condition search and filter criteria for participant event browsing (REQ-004).
  */
-public class EventSearchCriteria {
+public final class EventSearchCriteria {
   private final String keyword;
   private final LocalDateTime startTimeFrom;
   private final LocalDateTime startTimeTo;
@@ -32,7 +34,7 @@ public class EventSearchCriteria {
     if (startTimeFrom != null && startTimeTo != null && startTimeFrom.isAfter(startTimeTo)) {
       throw new ValidationException("startTimeFrom must not be after startTimeTo");
     }
-    this.keyword = keyword == null ? "" : keyword.trim();
+    this.keyword = optionalTrimmed(keyword);
     this.startTimeFrom = startTimeFrom;
     this.startTimeTo = startTimeTo;
     this.remainingStatusFilter = remainingStatusFilter;

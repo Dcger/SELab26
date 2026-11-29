@@ -1,5 +1,6 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 
 import java.util.ArrayList;
@@ -10,6 +11,7 @@ import java.util.Set;
 
 /**
  * On-site ticket inspector / turnstile account scoped to explicitly authorized events (REQ-012).
+ * Canonically aligns {@code inspectorId} with {@code userId}.
  */
 public class Inspector extends UserAccount {
   private final String inspectorId;
@@ -17,10 +19,9 @@ public class Inspector extends UserAccount {
   private final Set<String> authorizedEventIds;
 
   /**
-   * Constructs an inspector account.
+   * Constructs an inspector account whose {@code inspectorId} equals {@code userId}.
    *
-   * @param userId unique user identifier
-   * @param inspectorId inspector credential identifier
+   * @param userId canonical account and inspector identifier
    * @param username login username
    * @param passwordHash hashed password
    * @param phone contact phone
@@ -29,14 +30,13 @@ public class Inspector extends UserAccount {
    */
   public Inspector(
       String userId,
-      String inspectorId,
       String username,
       String passwordHash,
       String phone,
       String deviceId,
       List<String> authorizedEventIds) {
     super(userId, username, passwordHash, phone, UserRole.INSPECTOR, true);
-    this.inspectorId = requireNonBlank(inspectorId, "inspectorId");
+    this.inspectorId = getUserId();
     this.deviceId = requireNonBlank(deviceId, "deviceId");
     this.authorizedEventIds = new LinkedHashSet<>();
     if (authorizedEventIds != null) {
@@ -62,10 +62,8 @@ public class Inspector extends UserAccount {
    * @return true if authorized for the event
    */
   public boolean isAuthorizedFor(String eventId) {
-    if (eventId == null || eventId.trim().isEmpty()) {
-      return false;
-    }
-    return this.authorizedEventIds.contains(eventId.trim());
+    String cleaned = optionalTrimmed(eventId);
+    return !cleaned.isEmpty() && this.authorizedEventIds.contains(cleaned);
   }
 
   public String getInspectorId() {

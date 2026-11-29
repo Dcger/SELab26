@@ -1,10 +1,13 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 
 import com.courseproj.ticketing.exception.InvalidStateTransitionException;
 import com.courseproj.ticketing.exception.ValidationException;
 import java.time.LocalDateTime;
+import java.util.Objects;
 
 /**
  * Purchase or waitlist payment order managing stock reservation expiry and payment idempotency.
@@ -21,16 +24,15 @@ public class Order {
   private final LocalDateTime createdAt;
 
   /**
-   * Constructs a payment order record.
+   * Constructs a new PENDING payment order record requiring {@code expiresAt > createdAt}.
    *
    * @param orderId globally unique order identifier
    * @param userId buyer participant identifier
    * @param eventId target event identifier
    * @param mode BUY (with 1 seat reserved) or WAITLIST (prepaid without seat reservation)
-   * @param amount total payable amount into platform escrow
-   * @param status initial or persisted order status
-   * @param expiresAt payment deadline timestamp
-   * @param createdAt creation timestamp
+   * @param amount total payable amount into platform escrow (> 0.00)
+   * @param createdAt order creation timestamp
+   * @param expiresAt payment deadline timestamp (strictly after createdAt)
    */
   public Order(
       String orderId,
@@ -38,62 +40,100 @@ public class Order {
       String eventId,
       OrderMode mode,
       Money amount,
-      OrderStatus status,
-      LocalDateTime expiresAt,
-      LocalDateTime createdAt) {
+      LocalDateTime createdAt,
+      LocalDateTime expiresAt) {
     this.orderId = requireNonBlank(orderId, "orderId");
     this.userId = requireNonBlank(userId, "userId");
     this.eventId = requireNonBlank(eventId, "eventId");
-    if (mode == null || status == null || expiresAt == null || createdAt == null) {
-      throw new ValidationException("Order mode, status, expiresAt, and createdAt are required");
-    }
-    if (amount == null || !amount.isPositive()) {
+    this.mode = requireNonNull(mode, "mode");
+    Money candidateAmount = requireNonNull(amount, "amount");
+    if (!candidateAmount.isPositive()) {
       throw new ValidationException("Order amount must be strictly positive");
     }
-    if (expiresAt.isBefore(createdAt)) {
-      throw new ValidationException("Order expiresAt must not precede createdAt");
+    this.amount = candidateAmount;
+    this.createdAt = requireNonNull(createdAt, "createdAt");
+    this.expiresAt = requireNonNull(expiresAt, "expiresAt");
+    if (!this.expiresAt.isAfter(this.createdAt)) {
+      throw new ValidationException("Order expiresAt must be strictly after createdAt");
     }
-    this.mode = mode;
-    this.amount = amount;
-    this.status = status;
-    this.expiresAt = expiresAt;
-    this.createdAt = createdAt;
+    this.status = OrderStatus.PENDING;
+  }
+
+  private Order(PersistedState state) {
+    this(
+        state.orderId,
+        state.userId,
+        state.eventId,
+        state.mode,
+        state.amount,
+        state.createdAt,
+        state.expiresAt);
+    OrderStatus persistedStatus = requireNonNull(state.status, "status");
+    String cleanTxn = optionalTrimmed(state.transactionId);
+    if (persistedStatus == OrderStatus.PAID || persistedStatus == OrderStatus.REFUNDED) {
+      this.transactionId = requireNonBlank(cleanTxn, "transactionId");
+    } else if (!cleanTxn.isEmpty()) {
+      throw new ValidationException(
+          "Order in status " + persistedStatus + " must not carry a payment transactionId");
+    }
+    this.status = persistedStatus;
   }
 
   /**
-   * Checks whether this pending order has reached or passed its payment expiration timestamp.
+   * Atomically rehydrates a persisted {@link Order} record while enforcing status/transactionId
+   * invariants.
+   *
+   * @param state persisted order fields
+   * @return rehydrated Order
+   */
+  public static Order rehydrate(PersistedState state) {
+    return new Order(requireNonNull(state, "persistedState"));
+  }
+
+  /**
+   * Checks whether this order has reached or passed its payment expiration timestamp.
    *
    * @param now current reference timestamp
    * @return true if {@code now >= expiresAt}
    */
   public boolean isExpired(LocalDateTime now) {
-    if (now == null) {
-      throw new ValidationException("Reference timestamp now must not be null");
-    }
-    return !now.isBefore(this.expiresAt);
+    return !requireNonNull(now, "now").isBefore(this.expiresAt);
   }
 
   /**
-   * Checks whether payment can still be confirmed ({@code status == PENDING && !isExpired(now)}).
+   * Checks whether payment can be confirmed ({@code status == PENDING && createdAt <= now <
+   * expiresAt}).
    *
    * @param now current reference timestamp
    * @return true if eligible to transition to PAID
    */
   public boolean canConfirmPayment(LocalDateTime now) {
-    return this.status == OrderStatus.PENDING && !isExpired(now);
+    requireNonNull(now, "now");
+    return this.status == OrderStatus.PENDING
+        && !now.isBefore(this.createdAt)
+        && now.isBefore(this.expiresAt);
   }
 
   /**
-   * Confirms escrow payment within the validity window and records the gateway transaction ID.
+   * Confirms escrow payment within {@code [createdAt, expiresAt)} and records the transaction ID.
+   * Leaves order untouched if any precondition fails.
    *
    * @param paymentTransactionId external gateway transaction reference
    * @param now payment confirmation timestamp
    */
   public void markPaid(String paymentTransactionId, LocalDateTime now) {
     String cleanTxnId = requireNonBlank(paymentTransactionId, "transactionId");
-    if (!canConfirmPayment(now)) {
+    requireNonNull(now, "now");
+    if (this.status != OrderStatus.PENDING) {
       throw new InvalidStateTransitionException(
           "Order " + this.orderId + " cannot confirm payment in status " + this.status);
+    }
+    if (now.isBefore(this.createdAt)) {
+      throw new ValidationException("Payment confirmation time cannot precede order creation time");
+    }
+    if (isExpired(now)) {
+      throw new InvalidStateTransitionException(
+          "Order " + this.orderId + " cannot confirm payment because it expired at " + expiresAt);
     }
     this.transactionId = cleanTxnId;
     this.status = OrderStatus.PAID;
@@ -111,31 +151,42 @@ public class Order {
   }
 
   /**
-   * Transitions a PAID order (or a CLOSED order receiving a late payment callback) to REFUNDED.
-   *
-   * @param lateTransactionId optional transaction ID if triggered by late payment race
+   * Marks an already-PAID order as REFUNDED while preserving its original payment transaction ID.
    */
-  public void markRefunded(String lateTransactionId) {
-    if (this.status != OrderStatus.PAID && this.status != OrderStatus.CLOSED) {
-      throw new InvalidStateTransitionException(
-          "Cannot mark order REFUNDED from status " + this.status);
-    }
-    if (lateTransactionId != null && !lateTransactionId.trim().isEmpty()) {
-      this.transactionId = lateTransactionId.trim();
-    }
-    this.status = OrderStatus.REFUNDED;
+  public void markPaidOrderRefunded() {
+    markRefunded(null);
   }
 
   /**
-   * Restores persisted transactionId when hydrating from database storage.
+   * Transitions a PAID order (preserving original transactionId) or a CLOSED order receiving a
+   * late payment callback (requiring a non-blank {@code lateTransactionId}, Corner Case #11) to
+   * REFUNDED.
    *
-   * @param persistedTransactionId nullable persisted transaction ID
+   * @param lateTransactionId required non-blank transaction ID when transitioning from CLOSED;
+   *     must be null/blank or match existing transactionId when transitioning from PAID
    */
-  public void restoreTransactionId(String persistedTransactionId) {
-    this.transactionId =
-        persistedTransactionId == null || persistedTransactionId.trim().isEmpty()
-            ? null
-            : persistedTransactionId.trim();
+  public void markRefunded(String lateTransactionId) {
+    String cleanLateTxn = optionalTrimmed(lateTransactionId);
+    if (this.status == OrderStatus.PAID) {
+      requireNonBlank(this.transactionId, "existingTransactionId");
+      if (!cleanLateTxn.isEmpty() && !cleanLateTxn.equals(this.transactionId)) {
+        throw new ValidationException(
+            "Cannot overwrite existing transactionId on PAID order " + this.orderId);
+      }
+      this.status = OrderStatus.REFUNDED;
+      return;
+    }
+    if (this.status == OrderStatus.CLOSED) {
+      if (cleanLateTxn.isEmpty()) {
+        throw new InvalidStateTransitionException(
+            "Unpaid CLOSED order cannot transition to REFUNDED without lateTransactionId");
+      }
+      this.transactionId = cleanLateTxn;
+      this.status = OrderStatus.REFUNDED;
+      return;
+    }
+    throw new InvalidStateTransitionException(
+        "Cannot mark order REFUNDED from status " + this.status);
   }
 
   public String getOrderId() {
@@ -172,5 +223,114 @@ public class Order {
 
   public LocalDateTime getCreatedAt() {
     return createdAt;
+  }
+
+  @Override
+  public boolean equals(Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    if (!(obj instanceof Order other)) {
+      return false;
+    }
+    return Objects.equals(this.orderId, other.orderId);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(this.orderId);
+  }
+
+  /** Persistence hydration carrier for {@link Order}. */
+  public static final class PersistedState {
+    private final String orderId;
+    private final String userId;
+    private final String eventId;
+    private final OrderMode mode;
+    private final Money amount;
+    private final OrderStatus status;
+    private final LocalDateTime createdAt;
+    private final LocalDateTime expiresAt;
+    private final String transactionId;
+
+    private PersistedState(Builder builder) {
+      this.orderId = builder.orderId;
+      this.userId = builder.userId;
+      this.eventId = builder.eventId;
+      this.mode = builder.mode;
+      this.amount = builder.amount;
+      this.status = builder.status;
+      this.createdAt = builder.createdAt;
+      this.expiresAt = builder.expiresAt;
+      this.transactionId = builder.transactionId;
+    }
+
+    public static Builder builder() {
+      return new Builder();
+    }
+
+    /** Fluent builder for {@link PersistedState}. */
+    public static final class Builder {
+      private String orderId;
+      private String userId;
+      private String eventId;
+      private OrderMode mode;
+      private Money amount;
+      private OrderStatus status;
+      private LocalDateTime createdAt;
+      private LocalDateTime expiresAt;
+      private String transactionId;
+
+      private Builder() {}
+
+      public Builder orderId(String value) {
+        this.orderId = value;
+        return this;
+      }
+
+      public Builder userId(String value) {
+        this.userId = value;
+        return this;
+      }
+
+      public Builder eventId(String value) {
+        this.eventId = value;
+        return this;
+      }
+
+      public Builder mode(OrderMode value) {
+        this.mode = value;
+        return this;
+      }
+
+      public Builder amount(Money value) {
+        this.amount = value;
+        return this;
+      }
+
+      public Builder status(OrderStatus value) {
+        this.status = value;
+        return this;
+      }
+
+      public Builder createdAt(LocalDateTime value) {
+        this.createdAt = value;
+        return this;
+      }
+
+      public Builder expiresAt(LocalDateTime value) {
+        this.expiresAt = value;
+        return this;
+      }
+
+      public Builder transactionId(String value) {
+        this.transactionId = value;
+        return this;
+      }
+
+      public PersistedState build() {
+        return new PersistedState(this);
+      }
+    }
   }
 }

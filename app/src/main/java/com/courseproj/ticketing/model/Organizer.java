@@ -1,11 +1,11 @@
 package com.courseproj.ticketing.model;
 
-import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNegative;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 
 /**
  * Event organizer (ticket seller) domain entity tracking cumulative delay count and settled income.
+ * Canonically aligns {@code organizerId} with {@code userId} to eliminate foreign-key ambiguity.
  */
 public class Organizer extends UserAccount {
   private final String organizerId;
@@ -13,10 +13,9 @@ public class Organizer extends UserAccount {
   private Money totalSettledIncome;
 
   /**
-   * Constructs an organizer account.
+   * Constructs an organizer account whose {@code organizerId} equals {@code userId}.
    *
-   * @param userId unique user identifier
-   * @param organizerId unique organizer profile identifier
+   * @param userId canonical account and organizer identifier
    * @param username login username
    * @param passwordHash hashed password
    * @param phone contact phone
@@ -26,7 +25,6 @@ public class Organizer extends UserAccount {
    */
   public Organizer(
       String userId,
-      String organizerId,
       String username,
       String passwordHash,
       String phone,
@@ -34,7 +32,7 @@ public class Organizer extends UserAccount {
       int delayCount,
       Money totalSettledIncome) {
     super(userId, username, passwordHash, phone, UserRole.ORGANIZER, realNameVerified);
-    this.organizerId = requireNonBlank(organizerId, "organizerId");
+    this.organizerId = getUserId();
     this.delayCount = requireNonNegative(delayCount, "delayCount");
     this.totalSettledIncome = requireNonNull(totalSettledIncome, "totalSettledIncome");
   }
@@ -43,7 +41,7 @@ public class Organizer extends UserAccount {
    * Increments the organizer delay counter by one upon postponing a published event.
    */
   public void recordDelay() {
-    this.delayCount = this.delayCount + 1;
+    this.delayCount = Math.addExact(this.delayCount, 1);
   }
 
   /**

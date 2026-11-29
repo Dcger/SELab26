@@ -1,11 +1,15 @@
 package com.courseproj.ticketing.dto;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 
 /**
  * Desensitized QR check-in verification response strictly omitting buyer identity and phone.
  */
-public class CheckInResultDto {
+public final class CheckInResultDto {
+  /** Standard message constant for successful single-use check-in verification. */
+  public static final String VALID_MESSAGE = "VALID";
+
   private final boolean valid;
   private final String ticketId;
   private final String seatNumber;
@@ -13,28 +17,36 @@ public class CheckInResultDto {
 
   /**
    * Constructs a single-scan verification outcome (REQ-012 / REQ-020).
+   * When {@code valid == true}, both {@code ticketId} and {@code seatNumber} are mandatory.
    *
    * @param valid true only on first valid scan of an UNUSED ticket for the authorized event
-   * @param ticketId matched ticket ID if recognized, or null
-   * @param seatNumber allocated seat label if valid, or null
+   * @param ticketId matched ticket ID (mandatory when valid is true)
+   * @param seatNumber allocated seat label (mandatory when valid is true)
    * @param message desensitized turnstile status reason
    */
   public CheckInResultDto(boolean valid, String ticketId, String seatNumber, String message) {
     this.valid = valid;
-    this.ticketId = ticketId == null || ticketId.trim().isEmpty() ? null : ticketId.trim();
-    this.seatNumber = seatNumber == null || seatNumber.trim().isEmpty() ? null : seatNumber.trim();
+    if (valid) {
+      this.ticketId = requireNonBlank(ticketId, "ticketId");
+      this.seatNumber = requireNonBlank(seatNumber, "seatNumber");
+    } else {
+      String cleanTicket = optionalTrimmed(ticketId);
+      String cleanSeat = optionalTrimmed(seatNumber);
+      this.ticketId = cleanTicket.isEmpty() ? null : cleanTicket;
+      this.seatNumber = cleanSeat.isEmpty() ? null : cleanSeat;
+    }
     this.message = requireNonBlank(message, "message");
   }
 
   /**
-   * Factory helper creating a VALID check-in response.
+   * Factory helper creating a VALID check-in response requiring non-blank ticketId and seatNumber.
    *
    * @param ticketId verified ticket ID
    * @param seatNumber allocated seat label
    * @return valid CheckInResultDto
    */
   public static CheckInResultDto valid(String ticketId, String seatNumber) {
-    return new CheckInResultDto(true, ticketId, seatNumber, "VALID");
+    return new CheckInResultDto(true, ticketId, seatNumber, VALID_MESSAGE);
   }
 
   /**
