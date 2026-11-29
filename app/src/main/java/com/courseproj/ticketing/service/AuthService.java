@@ -111,7 +111,7 @@ public class AuthService {
               if (database.userRepository().findByUsername(cleanUsername).isPresent()) {
                 throw new ValidationException("Username already exists: " + cleanUsername);
               }
-              String userId = "USR-" + UUID.randomUUID();
+              String userId = DomainConstants.USER_ID_PREFIX + UUID.randomUUID();
               UserAccount account =
                   instantiateAccountByRole(
                       userId, cleanUsername, saltedHash, cleanPhone, checkedRole, registeredAt);
@@ -120,7 +120,7 @@ public class AuthService {
                   .auditLogRepository()
                   .append(
                       new AuditLog(
-                          "LOG-" + UUID.randomUUID(),
+                          DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
                           userId,
                           checkedRole,
                           AuditAction.USER_REGISTER,
@@ -137,7 +137,8 @@ public class AuthService {
    * @param username login handle
    * @param rawPassword login password
    * @return authenticated UserAccount
-   * @throws AuthenticationException if username does not exist or password does not match
+   * @throws AuthenticationException if username does not exist, password does not match, or the
+   *     account has not passed real-name verification
    */
   public UserAccount login(String username, String rawPassword) {
     String cleanUsername = optionalTrimmed(username);
@@ -154,6 +155,7 @@ public class AuthService {
     if (!verifyPassword(rawPassword, account.getPasswordHash())) {
       throw new AuthenticationException("Invalid username or password");
     }
+    requireRealNameVerified(account);
     return account;
   }
 
@@ -162,13 +164,14 @@ public class AuthService {
    *
    * @param actor acting user account
    * @param required expected UserRole
-   * @throws AuthenticationException if actor is null (unauthenticated)
+   * @throws AuthenticationException if actor is null or has not passed real-name verification
    * @throws PermissionDeniedException if actor's role differs from required
    */
   public void assertRole(UserAccount actor, UserRole required) {
     if (actor == null) {
       throw new AuthenticationException("Authentication required: actor is null");
     }
+    requireRealNameVerified(actor);
     UserRole checkedRequired = requireNonNull(required, "required");
     if (!actor.hasRole(checkedRequired)) {
       throw new PermissionDeniedException(
@@ -178,7 +181,7 @@ public class AuthService {
 
   /**
    * Resolves an authenticated user account by ID, throwing {@link AuthenticationException} if
-   * missing/blank/unknown.
+   * missing/blank/unknown or not real-name verified (REQ-002).
    *
    * @param userId acting user account ID
    * @return persisted UserAccount
@@ -188,10 +191,14 @@ public class AuthService {
     if (cleanId.isEmpty()) {
       throw new AuthenticationException("Authentication required: userId is missing");
     }
-    return database
-        .userRepository()
-        .findById(cleanId)
-        .orElseThrow(() -> new AuthenticationException("Authenticated user not found: " + cleanId));
+    UserAccount account =
+        database
+            .userRepository()
+            .findById(cleanId)
+            .orElseThrow(
+                () -> new AuthenticationException("Authenticated user not found: " + cleanId));
+    requireRealNameVerified(account);
+    return account;
   }
 
   /**
@@ -252,6 +259,14 @@ public class AuthService {
       return md.digest(rawPassword.getBytes(StandardCharsets.UTF_8));
     } catch (NoSuchAlgorithmException ex) {
       throw new IllegalStateException("Mandatory JDK SHA-256 algorithm unavailable", ex);
+    }
+  }
+
+  private static void requireRealNameVerified(UserAccount account) {
+    if (!account.isRealNameVerified()) {
+      throw new AuthenticationException(
+          "Account has not passed public security real-name verification: "
+              + account.getUserId());
     }
   }
 

@@ -12,10 +12,13 @@ import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.infra.db.TicketDatabase;
 import com.courseproj.ticketing.model.AuditAction;
 import com.courseproj.ticketing.model.AuditLog;
+import com.courseproj.ticketing.model.DomainConstants;
 import com.courseproj.ticketing.model.Event;
 import com.courseproj.ticketing.model.EventSettlement;
 import com.courseproj.ticketing.model.EventStatus;
 import com.courseproj.ticketing.model.Money;
+import com.courseproj.ticketing.model.Order;
+import com.courseproj.ticketing.model.OrderStatus;
 import com.courseproj.ticketing.model.Organizer;
 import com.courseproj.ticketing.model.PlatformRule;
 import com.courseproj.ticketing.model.RemainingStatus;
@@ -26,6 +29,7 @@ import com.courseproj.ticketing.model.UserRole;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -88,7 +92,7 @@ public class SettlementService {
                   .auditLogRepository()
                   .append(
                       new AuditLog(
-                          "LOG-" + UUID.randomUUID(),
+                          DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
                           admin.getUserId(),
                           UserRole.ADMIN,
                           AuditAction.RULE_CONFIG,
@@ -158,7 +162,7 @@ public class SettlementService {
 
               EventSettlement settlement =
                   new EventSettlement(
-                      "SET-" + UUID.randomUUID(),
+                      DomainConstants.SETTLEMENT_ID_PREFIX + UUID.randomUUID(),
                       cleanEventId,
                       organizer.getOrganizerId(),
                       grossSales,
@@ -173,7 +177,7 @@ public class SettlementService {
                   .auditLogRepository()
                   .append(
                       new AuditLog(
-                          "LOG-" + UUID.randomUUID(),
+                          DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
                           admin.getUserId(),
                           UserRole.ADMIN,
                           AuditAction.SETTLEMENT_EXECUTE,
@@ -216,7 +220,8 @@ public class SettlementService {
               }
               if (event.getMaxCapacity() <= 0) {
                 throw new ValidationException(
-                    "Cannot compute statistics for unconfigured draft event " + cleanEventId);
+                    "Cannot compute statistics for event without configured capacity: "
+                        + cleanEventId);
               }
 
               OrganizerStatsDto stats = buildDesensitizedStats(event);
@@ -225,7 +230,7 @@ public class SettlementService {
                     .auditLogRepository()
                     .append(
                         new AuditLog(
-                            "LOG-" + UUID.randomUUID(),
+                            DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
                             caller.getUserId(),
                             UserRole.ADMIN,
                             AuditAction.ADMIN_QUERY_SENSITIVE,
@@ -262,7 +267,7 @@ public class SettlementService {
                   .auditLogRepository()
                   .append(
                       new AuditLog(
-                          "LOG-" + UUID.randomUUID(),
+                          DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
                           admin.getUserId(),
                           UserRole.ADMIN,
                           AuditAction.ADMIN_QUERY_SENSITIVE,
@@ -282,8 +287,13 @@ public class SettlementService {
    * @throws PermissionDeniedException if caller is not an ADMIN
    */
   public List<AuditLog> queryAuditLogs(String adminUserId, AuditLogFilter filter) {
-    authService.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
-    return database.auditLogRepository().query(filter);
+    return database
+        .transactionManager()
+        .executeInTransaction(
+            () -> {
+              authService.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
+              return database.auditLogRepository().query(filter);
+            });
   }
 
   private Event requireExistingEvent(String cleanEventId) {
@@ -308,6 +318,50 @@ public class SettlementService {
       throw new RuleViolationException(
           "Cannot settle event while WAITING waitlist entries remain unrefunded");
     }
+    assertNoPendingOrders(event);
+    Money gross = sumActiveTicketsMatchingSoldCount(event, tickets);
+    reconcilePaidOrders(event, tickets, gross);
+    return gross;
+  }
+
+  private void assertNoPendingOrders(Event event) {
+    if (event.getReservedCount() > 0) {
+      throw new RuleViolationException(
+          "Cannot settle event while reserved seats remain: " + event.getReservedCount());
+    }
+    if (!database
+        .orderRepository()
+        .findByEventAndStatus(event.getEventId(), OrderStatus.PENDING)
+        .isEmpty()) {
+      throw new RuleViolationException("Cannot settle event while PENDING orders remain open");
+    }
+  }
+
+  private void reconcilePaidOrders(Event event, List<Ticket> tickets, Money gross) {
+    Map<String, Money> activeAmountByOrder = new HashMap<>();
+    for (Ticket ticket : tickets) {
+      if (isActiveNonRefundedTicket(ticket.getStatus())) {
+        activeAmountByOrder.put(ticket.getOrderId(), ticket.getPaidAmount());
+      }
+    }
+    List<Order> paidOrders =
+        database.orderRepository().findByEventAndStatus(event.getEventId(), OrderStatus.PAID);
+    Money paidTotal = Money.ZERO;
+    for (Order order : paidOrders) {
+      Money ticketAmount = activeAmountByOrder.get(order.getOrderId());
+      if (ticketAmount == null || !ticketAmount.equals(order.getAmount())) {
+        throw new RuleViolationException(
+            "PAID order is not backed by an active non-refunded ticket: " + order.getOrderId());
+      }
+      paidTotal = paidTotal.add(order.getAmount());
+    }
+    if (paidOrders.size() != activeAmountByOrder.size() || !paidTotal.equals(gross)) {
+      throw new RuleViolationException(
+          "Escrow PAID orders disagree with active tickets for event " + event.getEventId());
+    }
+  }
+
+  private static Money sumActiveTicketsMatchingSoldCount(Event event, List<Ticket> tickets) {
     if (event.getStatus() == EventStatus.CANCELED) {
       if (event.getSoldCount() > 0) {
         throw new RuleViolationException(

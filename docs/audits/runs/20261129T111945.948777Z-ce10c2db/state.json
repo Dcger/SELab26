@@ -1,6 +1,6 @@
 {
   "scope": "M3 认证、规则治理与资金结算模块（AuthService、SettlementService 及单测）",
   "base": "4ad3a614be67c0b3cd048a4d203ac0188fec033b",
-  "round": 1,
-  "phase": "fix"
+  "round": 2,
+  "phase": "review"
 }

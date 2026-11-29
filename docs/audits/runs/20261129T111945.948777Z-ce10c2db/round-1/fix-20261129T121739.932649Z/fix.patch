@@ -1,0 +1,537 @@
+--- a/app/src/main/java/com/courseproj/ticketing/model/DomainConstants.java
++++ b/app/src/main/java/com/courseproj/ticketing/model/DomainConstants.java
+@@ -56,6 +56,15 @@
+   /** Byte length of cryptographic random salt used for password hashing. */
+   public static final int PASSWORD_SALT_BYTES = 16;
+ 
++  /** Identifier prefix of registered user accounts. */
++  public static final String USER_ID_PREFIX = "USR-";
++
++  /** Identifier prefix of immutable audit log entries. */
++  public static final String AUDIT_LOG_ID_PREFIX = "LOG-";
++
++  /** Identifier prefix of event settlement statements. */
++  public static final String SETTLEMENT_ID_PREFIX = "SET-";
++
+   private DomainConstants() {
+     throw new AssertionError("Utility constants class cannot be instantiated");
+   }
+--- a/app/src/main/java/com/courseproj/ticketing/service/AuthService.java
++++ b/app/src/main/java/com/courseproj/ticketing/service/AuthService.java
+@@ -111,7 +111,7 @@
+               if (database.userRepository().findByUsername(cleanUsername).isPresent()) {
+                 throw new ValidationException("Username already exists: " + cleanUsername);
+               }
+-              String userId = "USR-" + UUID.randomUUID();
++              String userId = DomainConstants.USER_ID_PREFIX + UUID.randomUUID();
+               UserAccount account =
+                   instantiateAccountByRole(
+                       userId, cleanUsername, saltedHash, cleanPhone, checkedRole, registeredAt);
+@@ -120,7 +120,7 @@
+                   .auditLogRepository()
+                   .append(
+                       new AuditLog(
+-                          "LOG-" + UUID.randomUUID(),
++                          DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
+                           userId,
+                           checkedRole,
+                           AuditAction.USER_REGISTER,
+@@ -137,7 +137,8 @@
+    * @param username login handle
+    * @param rawPassword login password
+    * @return authenticated UserAccount
+-   * @throws AuthenticationException if username does not exist or password does not match
++   * @throws AuthenticationException if username does not exist, password does not match, or the
++   *     account has not passed real-name verification
+    */
+   public UserAccount login(String username, String rawPassword) {
+     String cleanUsername = optionalTrimmed(username);
+@@ -154,6 +155,7 @@
+     if (!verifyPassword(rawPassword, account.getPasswordHash())) {
+       throw new AuthenticationException("Invalid username or password");
+     }
++    requireRealNameVerified(account);
+     return account;
+   }
+ 
+@@ -162,13 +164,14 @@
+    *
+    * @param actor acting user account
+    * @param required expected UserRole
+-   * @throws AuthenticationException if actor is null (unauthenticated)
++   * @throws AuthenticationException if actor is null or has not passed real-name verification
+    * @throws PermissionDeniedException if actor's role differs from required
+    */
+   public void assertRole(UserAccount actor, UserRole required) {
+     if (actor == null) {
+       throw new AuthenticationException("Authentication required: actor is null");
+     }
++    requireRealNameVerified(actor);
+     UserRole checkedRequired = requireNonNull(required, "required");
+     if (!actor.hasRole(checkedRequired)) {
+       throw new PermissionDeniedException(
+@@ -178,7 +181,7 @@
+ 
+   /**
+    * Resolves an authenticated user account by ID, throwing {@link AuthenticationException} if
+-   * missing/blank/unknown.
++   * missing/blank/unknown or not real-name verified (REQ-002).
+    *
+    * @param userId acting user account ID
+    * @return persisted UserAccount
+@@ -188,10 +191,14 @@
+     if (cleanId.isEmpty()) {
+       throw new AuthenticationException("Authentication required: userId is missing");
+     }
+-    return database
+-        .userRepository()
+-        .findById(cleanId)
+-        .orElseThrow(() -> new AuthenticationException("Authenticated user not found: " + cleanId));
++    UserAccount account =
++        database
++            .userRepository()
++            .findById(cleanId)
++            .orElseThrow(
++                () -> new AuthenticationException("Authenticated user not found: " + cleanId));
++    requireRealNameVerified(account);
++    return account;
+   }
+ 
+   /**
+@@ -252,6 +259,14 @@
+       return md.digest(rawPassword.getBytes(StandardCharsets.UTF_8));
+     } catch (NoSuchAlgorithmException ex) {
+       throw new IllegalStateException("Mandatory JDK SHA-256 algorithm unavailable", ex);
++    }
++  }
++
++  private static void requireRealNameVerified(UserAccount account) {
++    if (!account.isRealNameVerified()) {
++      throw new AuthenticationException(
++          "Account has not passed public security real-name verification: "
++              + account.getUserId());
+     }
+   }
+ 
+--- a/app/src/main/java/com/courseproj/ticketing/service/SettlementService.java
++++ b/app/src/main/java/com/courseproj/ticketing/service/SettlementService.java
+@@ -12,10 +12,13 @@
+ import com.courseproj.ticketing.infra.db.TicketDatabase;
+ import com.courseproj.ticketing.model.AuditAction;
+ import com.courseproj.ticketing.model.AuditLog;
++import com.courseproj.ticketing.model.DomainConstants;
+ import com.courseproj.ticketing.model.Event;
+ import com.courseproj.ticketing.model.EventSettlement;
+ import com.courseproj.ticketing.model.EventStatus;
+ import com.courseproj.ticketing.model.Money;
++import com.courseproj.ticketing.model.Order;
++import com.courseproj.ticketing.model.OrderStatus;
+ import com.courseproj.ticketing.model.Organizer;
+ import com.courseproj.ticketing.model.PlatformRule;
+ import com.courseproj.ticketing.model.RemainingStatus;
+@@ -26,6 +29,7 @@
+ import java.time.Clock;
+ import java.time.LocalDate;
+ import java.time.LocalDateTime;
++import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Optional;
+@@ -88,7 +92,7 @@
+                   .auditLogRepository()
+                   .append(
+                       new AuditLog(
+-                          "LOG-" + UUID.randomUUID(),
++                          DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
+                           admin.getUserId(),
+                           UserRole.ADMIN,
+                           AuditAction.RULE_CONFIG,
+@@ -158,7 +162,7 @@
+ 
+               EventSettlement settlement =
+                   new EventSettlement(
+-                      "SET-" + UUID.randomUUID(),
++                      DomainConstants.SETTLEMENT_ID_PREFIX + UUID.randomUUID(),
+                       cleanEventId,
+                       organizer.getOrganizerId(),
+                       grossSales,
+@@ -173,7 +177,7 @@
+                   .auditLogRepository()
+                   .append(
+                       new AuditLog(
+-                          "LOG-" + UUID.randomUUID(),
++                          DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
+                           admin.getUserId(),
+                           UserRole.ADMIN,
+                           AuditAction.SETTLEMENT_EXECUTE,
+@@ -216,7 +220,8 @@
+               }
+               if (event.getMaxCapacity() <= 0) {
+                 throw new ValidationException(
+-                    "Cannot compute statistics for unconfigured draft event " + cleanEventId);
++                    "Cannot compute statistics for event without configured capacity: "
++                        + cleanEventId);
+               }
+ 
+               OrganizerStatsDto stats = buildDesensitizedStats(event);
+@@ -225,7 +230,7 @@
+                     .auditLogRepository()
+                     .append(
+                         new AuditLog(
+-                            "LOG-" + UUID.randomUUID(),
++                            DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
+                             caller.getUserId(),
+                             UserRole.ADMIN,
+                             AuditAction.ADMIN_QUERY_SENSITIVE,
+@@ -262,7 +267,7 @@
+                   .auditLogRepository()
+                   .append(
+                       new AuditLog(
+-                          "LOG-" + UUID.randomUUID(),
++                          DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
+                           admin.getUserId(),
+                           UserRole.ADMIN,
+                           AuditAction.ADMIN_QUERY_SENSITIVE,
+@@ -282,8 +287,13 @@
+    * @throws PermissionDeniedException if caller is not an ADMIN
+    */
+   public List<AuditLog> queryAuditLogs(String adminUserId, AuditLogFilter filter) {
+-    authService.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
+-    return database.auditLogRepository().query(filter);
++    return database
++        .transactionManager()
++        .executeInTransaction(
++            () -> {
++              authService.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
++              return database.auditLogRepository().query(filter);
++            });
+   }
+ 
+   private Event requireExistingEvent(String cleanEventId) {
+@@ -308,6 +318,50 @@
+       throw new RuleViolationException(
+           "Cannot settle event while WAITING waitlist entries remain unrefunded");
+     }
++    assertNoPendingOrders(event);
++    Money gross = sumActiveTicketsMatchingSoldCount(event, tickets);
++    reconcilePaidOrders(event, tickets, gross);
++    return gross;
++  }
++
++  private void assertNoPendingOrders(Event event) {
++    if (event.getReservedCount() > 0) {
++      throw new RuleViolationException(
++          "Cannot settle event while reserved seats remain: " + event.getReservedCount());
++    }
++    if (!database
++        .orderRepository()
++        .findByEventAndStatus(event.getEventId(), OrderStatus.PENDING)
++        .isEmpty()) {
++      throw new RuleViolationException("Cannot settle event while PENDING orders remain open");
++    }
++  }
++
++  private void reconcilePaidOrders(Event event, List<Ticket> tickets, Money gross) {
++    Map<String, Money> activeAmountByOrder = new HashMap<>();
++    for (Ticket ticket : tickets) {
++      if (isActiveNonRefundedTicket(ticket.getStatus())) {
++        activeAmountByOrder.put(ticket.getOrderId(), ticket.getPaidAmount());
++      }
++    }
++    List<Order> paidOrders =
++        database.orderRepository().findByEventAndStatus(event.getEventId(), OrderStatus.PAID);
++    Money paidTotal = Money.ZERO;
++    for (Order order : paidOrders) {
++      Money ticketAmount = activeAmountByOrder.get(order.getOrderId());
++      if (ticketAmount == null || !ticketAmount.equals(order.getAmount())) {
++        throw new RuleViolationException(
++            "PAID order is not backed by an active non-refunded ticket: " + order.getOrderId());
++      }
++      paidTotal = paidTotal.add(order.getAmount());
++    }
++    if (paidOrders.size() != activeAmountByOrder.size() || !paidTotal.equals(gross)) {
++      throw new RuleViolationException(
++          "Escrow PAID orders disagree with active tickets for event " + event.getEventId());
++    }
++  }
++
++  private static Money sumActiveTicketsMatchingSoldCount(Event event, List<Ticket> tickets) {
+     if (event.getStatus() == EventStatus.CANCELED) {
+       if (event.getSoldCount() > 0) {
+         throw new RuleViolationException(
+--- /dev/null
++++ b/app/src/test/java/com/courseproj/ticketing/service/AuthAndSettlementAuditRegressionTest.java
+@@ -0,0 +1,273 @@
++package com.courseproj.ticketing.service;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertThrows;
++import static org.junit.Assert.assertTrue;
++
++import com.courseproj.ticketing.dto.AuditLogFilter;
++import com.courseproj.ticketing.dto.EventDraftCommand;
++import com.courseproj.ticketing.exception.AuthenticationException;
++import com.courseproj.ticketing.exception.PermissionDeniedException;
++import com.courseproj.ticketing.exception.RuleViolationException;
++import com.courseproj.ticketing.exception.ValidationException;
++import com.courseproj.ticketing.gateway.MockThirdPartyAuthGateway;
++import com.courseproj.ticketing.infra.db.InMemoryTicketDatabase;
++import com.courseproj.ticketing.infra.db.TicketDatabase;
++import com.courseproj.ticketing.model.DomainConstants;
++import com.courseproj.ticketing.model.Event;
++import com.courseproj.ticketing.model.EventDetail;
++import com.courseproj.ticketing.model.EventSettlement;
++import com.courseproj.ticketing.model.EventStatus;
++import com.courseproj.ticketing.model.Money;
++import com.courseproj.ticketing.model.Order;
++import com.courseproj.ticketing.model.OrderMode;
++import com.courseproj.ticketing.model.Organizer;
++import com.courseproj.ticketing.model.Participant;
++import com.courseproj.ticketing.model.PlatformRule;
++import com.courseproj.ticketing.model.Ticket;
++import com.courseproj.ticketing.model.TicketStatus;
++import com.courseproj.ticketing.model.UserRole;
++import java.math.BigDecimal;
++import java.time.Clock;
++import java.time.Instant;
++import java.time.LocalDateTime;
++import java.time.ZoneOffset;
++import java.util.List;
++import org.junit.Before;
++import org.junit.Test;
++
++/**
++ * Regression tests for M3 audit round 1 findings: settlement escrow reconciliation guards,
++ * real-name verification on every authentication entry point, and failure atomicity.
++ */
++public class AuthAndSettlementAuditRegressionTest {
++  private static final LocalDateTime NOW = LocalDateTime.of(2026, 12, 1, 10, 0);
++  private static final Clock FIXED_CLOCK =
++      Clock.fixed(Instant.parse("2026-12-01T10:00:00Z"), ZoneOffset.UTC);
++
++  private TicketDatabase db;
++  private AuthService auth;
++  private SettlementService settlement;
++  private String orgId;
++  private String buyerId;
++  private String adminId;
++
++  @Before
++  public void setUp() {
++    db = new InMemoryTicketDatabase(FIXED_CLOCK);
++    auth = new AuthService(db, new MockThirdPartyAuthGateway(), FIXED_CLOCK);
++    settlement = new SettlementService(db, auth, FIXED_CLOCK);
++    orgId = auth.register("org", "13900000001", "Secret1!", UserRole.ORGANIZER, "P").getUserId();
++    buyerId =
++        auth.register("buyer", "13800000001", "Secret1!", UserRole.PARTICIPANT, "P").getUserId();
++    adminId = auth.register("adm", "13600000001", "Secret1!", UserRole.ADMIN, "P").getUserId();
++  }
++
++  @Test
++  public void unverifiedAccountsAreRejectedByEveryAuthenticationEntry() {
++    Participant unverified =
++        new Participant(
++            "U-UNVER", "unver", auth.hashPassword("Pass#1"), "13800000099", false, NOW);
++    db.userRepository().save(unverified);
++
++    assertThrows(AuthenticationException.class, () -> auth.login("unver", "Pass#1"));
++    assertThrows(AuthenticationException.class, () -> auth.requireAuthenticatedUser("U-UNVER"));
++    assertThrows(
++        AuthenticationException.class,
++        () -> auth.requireAuthenticatedRole("U-UNVER", UserRole.PARTICIPANT));
++    assertThrows(
++        AuthenticationException.class, () -> auth.assertRole(unverified, UserRole.PARTICIPANT));
++
++    Organizer unverifiedOrg =
++        new Organizer(
++            "U-UNORG", "unorg", auth.hashPassword("Pass#1"), "13900000099", false, 0, Money.ZERO);
++    db.userRepository().save(unverifiedOrg);
++    assertThrows(AuthenticationException.class, () -> auth.login("unorg", "Pass#1"));
++    assertThrows(
++        AuthenticationException.class,
++        () -> settlement.viewDesensitizedStats("U-UNORG", "E-ANY", NOW));
++
++    assertEquals(buyerId, auth.login("buyer", "Secret1!").getUserId());
++    assertEquals(adminId, auth.requireAuthenticatedRole(adminId, UserRole.ADMIN).getUserId());
++  }
++
++  @Test
++  public void invalidRuleCannotReachConfigureRulesAndActiveRuleStaysUnchanged_ac18() {
++    PlatformRule before = settlement.getCurrentRule();
++    int logsBefore = auditCount();
++    assertThrows(
++        ValidationException.class,
++        () ->
++            new PlatformRule(
++                "R-BAD",
++                new BigDecimal("0.08"),
++                new BigDecimal("0.15"),
++                new BigDecimal("0.15"),
++                DomainConstants.DEFAULT_TIERED_REFUND_SPEC,
++                NOW));
++    assertEquals(before, settlement.getCurrentRule());
++    assertEquals(logsBefore, auditCount());
++  }
++
++  @Test
++  public void nonAdminCannotSettleAndStateStaysUnchanged() {
++    seedFinishedEventWithCheckedInTicket("E-NA");
++    assertSettlementRejected(PermissionDeniedException.class, orgId, "E-NA");
++    assertEquals(Money.of("100.00"), settle("E-NA").getGrossSales());
++  }
++
++  @Test
++  public void reservedSeatAloneBlocksSettlement() {
++    Event reopened = createPublishedEvent("E-RES2", 2);
++    reopened.reserveOneSeat();
++    reopened.transitStatus(EventStatus.FINISHED);
++    db.eventRepository().save(reopened);
++    assertSettlementRejected(RuleViolationException.class, adminId, "E-RES2");
++
++    reopened.releaseOneReservedSeat();
++    db.eventRepository().save(reopened);
++    assertEquals(Money.ZERO, settle("E-RES2").getGrossSales());
++  }
++
++  @Test
++  public void pendingWaitlistOrderAloneBlocksSettlementUntilClosed() {
++    seedFinishedEventWithCheckedInTicket("E-PEND");
++    Order pending =
++        new Order(
++            "O-PEND", buyerId, "E-PEND", OrderMode.WAITLIST, Money.of("100.00"), NOW,
++            NOW.plusMinutes(15));
++    db.orderRepository().save(pending);
++    assertSettlementRejected(RuleViolationException.class, adminId, "E-PEND");
++
++    pending.markClosed();
++    db.orderRepository().save(pending);
++    assertEquals(Money.of("100.00"), settle("E-PEND").getGrossSales());
++  }
++
++  @Test
++  public void canceledEventWithUnrefundedPaidOrderBlocksSettlementUntilRefunded() {
++    Event event = createPublishedEvent("E-CPAID", 2);
++    event.reserveOneSeat();
++    event.confirmReservedSeatSold();
++    db.eventRepository().save(event);
++    Order order = seedPaidOrderAndTicket("O-CP", "T-CP", "E-CPAID", TicketStatus.UNUSED);
++    event.transitStatus(EventStatus.CANCELED);
++    db.eventRepository().save(event);
++    Ticket ticket = db.ticketRepository().findById("T-CP").orElseThrow();
++    ticket.transitState(TicketStatus.REFUNDED);
++    db.ticketRepository().save(ticket);
++    event.releaseOneSoldSeat();
++    db.eventRepository().save(event);
++    assertSettlementRejected(RuleViolationException.class, adminId, "E-CPAID");
++
++    order.markPaidOrderRefunded();
++    db.orderRepository().save(order);
++    assertEquals(Money.ZERO, settle("E-CPAID").getGrossSales());
++  }
++
++  @Test
++  public void finishedEventWithOrphanPaidOrderBlocksSettlement() {
++    seedFinishedEventWithCheckedInTicket("E-ORPH");
++    Order orphan =
++        new Order(
++            "O-ORPH", buyerId, "E-ORPH", OrderMode.BUY, Money.of("100.00"), NOW,
++            NOW.plusMinutes(15));
++    orphan.markPaid("TXN-ORPH", NOW);
++    db.orderRepository().save(orphan);
++    assertSettlementRejected(RuleViolationException.class, adminId, "E-ORPH");
++
++    orphan.markPaidOrderRefunded();
++    db.orderRepository().save(orphan);
++    assertEquals(Money.of("100.00"), settle("E-ORPH").getGrossSales());
++  }
++
++  @Test
++  public void soldCountMismatchAloneBlocksFinishedSettlement() {
++    Event event = createPublishedEvent("E-MIS", 2);
++    event.reserveOneSeat();
++    event.confirmReservedSeatSold();
++    event.transitStatus(EventStatus.FINISHED);
++    db.eventRepository().save(event);
++    assertSettlementRejected(RuleViolationException.class, adminId, "E-MIS");
++  }
++
++  @Test
++  public void postponedThenCanceledEventStacksPenaltiesAndPersistsNegativeIncome_corner8() {
++    Event event = createPublishedEvent("E-PC", 10);
++    event.postponeTo(NOW.plusDays(20), NOW);
++    event.transitStatus(EventStatus.CANCELED);
++    db.eventRepository().save(event);
++
++    EventSettlement result = settle("E-PC");
++    assertEquals(Money.of("50.00").add(Money.of("150.00")), result.getPenaltyAmount());
++    assertEquals(Money.of("-200.00"), result.getNetIncome());
++    assertEquals(
++        Money.of("-200.00"),
++        db.userRepository().findOrganizerById(orgId).orElseThrow().getTotalSettledIncome());
++  }
++
++  private EventSettlement settle(String eventId) {
++    return settlement.settleEventFunds(adminId, eventId, NOW.plusDays(30));
++  }
++
++  private void assertSettlementRejected(
++      Class<? extends RuntimeException> expected, String callerId, String eventId) {
++    Money incomeBefore =
++        db.userRepository().findOrganizerById(orgId).orElseThrow().getTotalSettledIncome();
++    int logsBefore = auditCount();
++    assertThrows(
++        expected, () -> settlement.settleEventFunds(callerId, eventId, NOW.plusDays(30)));
++    assertTrue(db.settlementRepository().findSettlementByEventId(eventId).isEmpty());
++    assertEquals(
++        incomeBefore,
++        db.userRepository().findOrganizerById(orgId).orElseThrow().getTotalSettledIncome());
++    assertEquals(logsBefore, auditCount());
++  }
++
++  private int auditCount() {
++    return db.auditLogRepository().query(AuditLogFilter.all()).size();
++  }
++
++  private Event seedFinishedEventWithCheckedInTicket(String eventId) {
++    Event event = createPublishedEvent(eventId, 2);
++    event.reserveOneSeat();
++    event.confirmReservedSeatSold();
++    db.eventRepository().save(event);
++    seedPaidOrderAndTicket("O-" + eventId, "T-" + eventId, eventId, TicketStatus.CHECKED_IN);
++    event.transitStatus(EventStatus.FINISHED);
++    db.eventRepository().save(event);
++    return event;
++  }
++
++  private Event createPublishedEvent(String eventId, int capacity) {
++    Event event = new Event(eventId, orgId, "Show " + eventId);
++    event.applyDraft(
++        EventDraftCommand.standard(
++            "Show " + eventId,
++            NOW.plusDays(10),
++            NOW.minusHours(2),
++            Money.of("100.00"),
++            capacity,
++            new EventDetail("Live", List.of("a.png"), "", "Consent", "Zone A")));
++    event.submitForReview(PlatformRule.defaultRule(NOW));
++    event.transitStatus(EventStatus.PUBLISHED);
++    return event;
++  }
++
++  private Order seedPaidOrderAndTicket(
++      String orderId, String ticketId, String eventId, TicketStatus targetStatus) {
++    Order order =
++        new Order(
++            orderId, buyerId, eventId, OrderMode.BUY, Money.of("100.00"), NOW,
++            NOW.plusMinutes(15));
++    order.markPaid("TXN-" + orderId, NOW);
++    db.orderRepository().save(order);
++    Ticket ticket =
++        Ticket.issueForPaidOrder(ticketId, order, "SEAT-" + ticketId, "QR-" + ticketId, NOW);
++    if (targetStatus != TicketStatus.UNUSED) {
++      ticket.transitState(targetStatus);
++    }
++    db.ticketRepository().save(ticket);
++    return order;
++  }
++}

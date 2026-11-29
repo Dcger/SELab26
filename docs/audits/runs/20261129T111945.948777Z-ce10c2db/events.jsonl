@@ -8,3 +8,6 @@
 {"time": "20261129T121243.716174Z", "action": "transition", "scope": "M3 认证、规则治理与资金结算模块（AuthService、SettlementService 及单测）", "base": "4ad3a614be67c0b3cd048a4d203ac0188fec033b", "round": 1, "phase": "fix"}
 {"time": "20261129T121301.588042Z", "action": "self_review_received", "attempt": "round-1/self-review-20261129T121301.586533Z"}
 {"time": "20261129T121301.588330Z", "action": "transition", "scope": "M3 认证、规则治理与资金结算模块（AuthService、SettlementService 及单测）", "base": "4ad3a614be67c0b3cd048a4d203ac0188fec033b", "round": 1, "phase": "fix"}
+{"time": "20261129T121740.037987Z", "action": "gate_started", "attempt": "round-1/fix-20261129T121739.932649Z", "command": ["./gradlew", "checkstyle", "testDebugUnitTest", "--rerun-tasks"]}
+{"time": "20261129T121814.011650Z", "action": "gate_finished", "attempt": "round-1/fix-20261129T121739.932649Z", "exit_code": 0}
+{"time": "20261129T121814.053197Z", "action": "transition", "scope": "M3 认证、规则治理与资金结算模块（AuthService、SettlementService 及单测）", "base": "4ad3a614be67c0b3cd048a4d203ac0188fec033b", "round": 2, "phase": "review"}

@@ -56,6 +56,15 @@ public final class DomainConstants {
   /** Byte length of cryptographic random salt used for password hashing. */
   public static final int PASSWORD_SALT_BYTES = 16;
 
+  /** Identifier prefix of registered user accounts. */
+  public static final String USER_ID_PREFIX = "USR-";
+
+  /** Identifier prefix of immutable audit log entries. */
+  public static final String AUDIT_LOG_ID_PREFIX = "LOG-";
+
+  /** Identifier prefix of event settlement statements. */
+  public static final String SETTLEMENT_ID_PREFIX = "SET-";
+
   private DomainConstants() {
     throw new AssertionError("Utility constants class cannot be instantiated");
   }
