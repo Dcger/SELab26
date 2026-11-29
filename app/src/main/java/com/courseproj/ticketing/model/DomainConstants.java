@@ -1,6 +1,7 @@
 package com.courseproj.ticketing.model;
 
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 
 /**
  * Centralized domain constants eliminating magic numbers across business rules.
@@ -44,6 +45,10 @@ public final class DomainConstants {
 
   /** Platform public escrow account identifier (REQ-014). */
   public static final String PLATFORM_ESCROW_ACCOUNT_ID = "PLATFORM_PUBLIC_ESCROW";
+
+  /** Deterministic bootstrap timestamp for initial default platform governance rule. */
+  public static final LocalDateTime DEFAULT_RULE_BOOTSTRAP_TIME =
+      LocalDateTime.of(2026, 1, 1, 0, 0);
 
   private DomainConstants() {
     throw new AssertionError("Utility constants class cannot be instantiated");

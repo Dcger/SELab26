@@ -12,4 +12,14 @@ public class ValidationException extends TicketingException {
   public ValidationException(String message) {
     super(message);
   }
+
+  /**
+   * Creates an input validation exception preserving the underlying parsing or format cause.
+   *
+   * @param message specific field and constraint violation message
+   * @param cause underlying exception
+   */
+  public ValidationException(String message, Throwable cause) {
+    super(message, cause);
+  }
 }
