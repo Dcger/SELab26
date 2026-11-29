@@ -186,6 +186,19 @@ adb shell am start -n com.courseproj.ticketing/.ui.auth.MainActivity
 - **严格开发顺序**：`契约存根（已完成）` $\rightarrow$ **`M1` $\rightarrow$ `M2` $\rightarrow$ `M3` $\rightarrow$ `M4` $\rightarrow$ `M5` $\rightarrow$ `M6`** $\rightarrow$ `corner_case.md (1~16) 多轮模拟用户压测` $\rightarrow$ **`M7`** $\rightarrow$ `docs/acceptance-plan.md 人工打勾验收`。
 - **过站门禁**：每完成一个模块（`M1`~`M7`），必须同步补全上表对应单测并执行 `./gradlew checkstyle testDebugUnitTest` 全部通过后，方可进入下一模块。
 
+### 5.3 每批实现后的两轮审计
+
+当前 coding agent 每完成一批可测试的功能或修复，在继续下一批授权开发前运行仓库脚本。一次完整的审计修复循环算同一批。两轮各按 **agy（Gemini 4 Neon High）审计 → GPT-6.2 Astra High 阅读该报告并独立复核 → 当前 coding agent 修改和验证** 的顺序执行。只读审计者交回报告即可。
+
+1. 记录本批开发前的提交。实现完成后运行 `python3 scripts/audit_cycle.py start "模块及本批目标" --base <开发前提交>`，保存标准输出的运行编号。已有未完运行直接沿用该编号。
+2. 运行 `python3 scripts/audit_cycle.py review <运行编号>`。脚本按顺序调用两位审计者。阅读输出目录里的 `agy.md` 和 `astra.md`，逐项复核。对确认的问题修改源码并补有区分度的回归断言；对误报记录反证，对需求歧义记录待确认口径。
+3. 将本轮每项发现、处置理由、改动位置、测试及剩余问题写入临时 Markdown 文件，运行 `python3 scripts/audit_cycle.py fix <运行编号> --files <本轮修复的文件路径...> < 处置文件`。脚本记录修复差异并重新运行 Checkstyle 与 JVM 单测。门禁失败时修复并重试本步骤；有实际阻塞时保留正在处理的阶段。
+4. 第一次 fix 成功后立即重复步骤 2、3。第二轮两位审计者都能读取上一轮报告、处置、门禁日志及修复后的代码。第二次 fix 成功后继续下一项已授权任务。例行审计、修复和继续开发由当前 agent 在同一任务内推进。
+5. 每批证据保存在 `docs/audits/runs/<运行编号>/`。用 `status <运行编号>` 查询阶段。`events.jsonl` 记录时间、模型、尝试与结果；每轮保留输入快照、差异、提示词、原始回复、失败日志、修复说明及门禁输出。中断后重新执行当前阶段；已成功的审计报告沿用原快照。审计报告按实际验证情况区分“已复现”“源码核对”“规则待确认”。
+
+6. 每次审计、额度跳过和修复都由脚本在当前分支单独提交到本地 Git。fix 只选择本轮负责的完整文件；同一文件混有其他人的改动时先分离批次。无须修改代码时使用 `--no-change` 取代 `--files`，仍提交处置依据。使用 `git log --all --fixed-strings --grep=<运行编号>` 查询该批历史。
+7. agy 和 Codex 均以非交互全权限运行，起始目录为审计快照的临时副本。默认每次调用最多等待 1800 秒（可设 `AUDIT_TIMEOUT_SECONDS`）。仅在 Astra 的 CLI 明确返回额度耗尽时记录跳过并继续；认证、网络、普通限流及其他错误留下失败提交，排除故障后重试。
+
 ---
 
 ## 6. 编码防坑铁律（M1 审计经验沉淀）
