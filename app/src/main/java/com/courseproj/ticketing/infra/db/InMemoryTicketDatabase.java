@@ -30,41 +30,67 @@ import com.courseproj.ticketing.repository.TransactionManager;
 import com.courseproj.ticketing.repository.UserRepository;
 import com.courseproj.ticketing.repository.WaitlistRepository;
 import java.time.Clock;
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 /**
- * Pure-Java transactional {@link TicketDatabase} backed by immutable {@code *Entity} snapshot maps
+ * Pure-Java transactional {@link TicketDatabase} backed by private {@code *Entity} snapshot maps
  * with automatic ACID rollback on uncaught exceptions, delegating all repository logic to
  * {@link RoomTicketDatabase} via in-memory DAO implementations.
  */
 public final class InMemoryTicketDatabase implements TicketDatabase {
-  private record TableSnapshot(
-      Map<String, UserEntity> users,
-      Map<String, EventEntity> events,
-      Map<String, OrderEntity> orders,
-      Map<String, TicketEntity> tickets,
-      Map<String, WaitlistEntryEntity> waitlists,
-      Map<String, CommentEntity> comments,
-      Map<String, EventSettlementEntity> settlements,
-      Map<String, AuditLogEntity> auditLogs) {}
 
-  private Map<String, UserEntity> userRows = new LinkedHashMap<>();
-  private Map<String, EventEntity> eventRows = new LinkedHashMap<>();
-  private Map<String, OrderEntity> orderRows = new LinkedHashMap<>();
-  private Map<String, TicketEntity> ticketRows = new LinkedHashMap<>();
-  private Map<String, WaitlistEntryEntity> waitlistRows = new LinkedHashMap<>();
-  private Map<String, CommentEntity> commentRows = new LinkedHashMap<>();
-  private PlatformRuleEntity activeRuleRow;
-  private Map<String, EventSettlementEntity> settlementRows = new LinkedHashMap<>();
-  private Map<String, AuditLogEntity> auditLogRows = new LinkedHashMap<>();
+  private static class MemoryTable<E> {
+    private final Function<E, String> key;
+    private Map<String, E> rows = new LinkedHashMap<>();
+
+    MemoryTable(Function<E, String> key) {
+      this.key = key;
+    }
+
+    public void insert(E row) {
+      rows.put(key.apply(row), row);
+    }
+
+    public void update(E row) {
+      insert(row);
+    }
+
+    public E findById(String id) {
+      return rows.get(id);
+    }
+
+    E first(Predicate<E> predicate) {
+      return rows.values().stream().filter(predicate).findFirst().orElse(null);
+    }
+
+    List<E> ordered(Predicate<E> predicate, Comparator<E> order) {
+      return rows.values().stream().filter(predicate).sorted(order).collect(Collectors.toList());
+    }
+
+    Runnable rollbackPoint() {
+      Map<String, E> saved = new LinkedHashMap<>(rows);
+      return () -> rows = saved;
+    }
+  }
 
   private int txDepth;
   private boolean txRollbackOnly;
-  private TableSnapshot rootSnapshot;
+  private final MemoryUserDao users = new MemoryUserDao();
+  private final MemoryEventDao events = new MemoryEventDao();
+  private final MemoryOrderDao orders = new MemoryOrderDao();
+  private final MemoryTicketDao tickets = new MemoryTicketDao();
+  private final MemoryWaitlistDao waitlists = new MemoryWaitlistDao();
+  private final MemoryCommentDao comments = new MemoryCommentDao();
+  private final MemorySettlementDao settlements = new MemorySettlementDao();
+  private final MemoryAuditLogDao auditLogs = new MemoryAuditLogDao();
+  private List<Runnable> rootSnapshot;
+  private PlatformRuleEntity activeRuleRow;
   private PlatformRuleEntity rootRuleSnapshot;
 
   private final RoomTicketDatabase delegate;
@@ -83,29 +109,29 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
     requireNonNull(clock, "clock");
     RoomTicketDatabase.DaoBundle bundle =
         new RoomTicketDatabase.DaoBundle(
-            new MemoryUserDao(),
-            new MemoryEventDao(),
-            new MemoryOrderDao(),
-            new MemoryTicketDao(),
-            new MemoryWaitlistDao(),
-            new MemoryCommentDao(),
-            new MemorySettlementDao(),
-            new MemoryAuditLogDao());
+            users,
+            events,
+            orders,
+            tickets,
+            waitlists,
+            comments,
+            settlements,
+            auditLogs);
     this.delegate = new RoomTicketDatabase(bundle, this::runWithRollback, clock);
   }
 
   private void runWithRollback(Runnable action) {
     if (txDepth == 0) {
       rootSnapshot =
-          new TableSnapshot(
-              new LinkedHashMap<>(userRows),
-              new LinkedHashMap<>(eventRows),
-              new LinkedHashMap<>(orderRows),
-              new LinkedHashMap<>(ticketRows),
-              new LinkedHashMap<>(waitlistRows),
-              new LinkedHashMap<>(commentRows),
-              new LinkedHashMap<>(settlementRows),
-              new LinkedHashMap<>(auditLogRows));
+          List.of(
+              users.rollbackPoint(),
+              events.rollbackPoint(),
+              orders.rollbackPoint(),
+              tickets.rollbackPoint(),
+              waitlists.rollbackPoint(),
+              comments.rollbackPoint(),
+              settlements.rollbackPoint(),
+              auditLogs.rollbackPoint());
       rootRuleSnapshot = activeRuleRow;
       txRollbackOnly = false;
     }
@@ -136,14 +162,7 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
   }
 
   private void restoreRootSnapshot() {
-    userRows = rootSnapshot.users();
-    eventRows = rootSnapshot.events();
-    orderRows = rootSnapshot.orders();
-    ticketRows = rootSnapshot.tickets();
-    waitlistRows = rootSnapshot.waitlists();
-    commentRows = rootSnapshot.comments();
-    settlementRows = rootSnapshot.settlements();
-    auditLogRows = rootSnapshot.auditLogs();
+    rootSnapshot.forEach(Runnable::run);
     activeRuleRow = rootRuleSnapshot;
   }
 
@@ -192,303 +211,167 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
     return delegate.auditLogRepository();
   }
 
-  private final class MemoryUserDao implements UserDao {
-    @Override
-    public void insert(UserEntity entity) {
-      userRows.put(entity.getUserId(), entity);
-    }
-
-    @Override
-    public void update(UserEntity entity) {
-      userRows.put(entity.getUserId(), entity);
-    }
-
-    @Override
-    public UserEntity findById(String userId) {
-      return userRows.get(userId);
+  private final class MemoryUserDao extends MemoryTable<UserEntity>
+      implements UserDao {
+    MemoryUserDao() {
+      super(row -> row.userId);
     }
 
     @Override
     public UserEntity findByUsername(String username) {
-      for (UserEntity row : userRows.values()) {
-        if (row.getAccount().getUsername().equals(username)) {
-          return row;
-        }
-      }
-      return null;
+      return first(row -> row.username.equals(username));
     }
   }
 
-  private final class MemoryEventDao implements EventDao {
-    @Override
-    public void insert(EventEntity entity) {
-      eventRows.put(entity.getEventId(), entity);
-    }
-
-    @Override
-    public void update(EventEntity entity) {
-      eventRows.put(entity.getEventId(), entity);
-    }
-
-    @Override
-    public EventEntity findById(String eventId) {
-      return eventRows.get(eventId);
+  private final class MemoryEventDao extends MemoryTable<EventEntity>
+      implements EventDao {
+    MemoryEventDao() {
+      super(row -> row.eventId);
     }
 
     @Override
     public List<EventEntity> findByOrganizerId(String organizerId) {
-      List<EventEntity> list = new ArrayList<>();
-      for (EventEntity row : eventRows.values()) {
-        if (row.getOrganizerId().equals(organizerId)) {
-          list.add(row);
-        }
-      }
-      list.sort(Comparator.comparing(EventEntity::getEventId));
-      return list;
+      return ordered(
+          row -> row.organizerId.equals(organizerId),
+          Comparator.comparing((EventEntity row) -> row.eventId));
     }
 
     @Override
     public List<EventEntity> findByStatus(String status) {
-      List<EventEntity> list = new ArrayList<>();
-      for (EventEntity row : eventRows.values()) {
-        if (row.getSchedule().getStatus().equals(status)) {
-          list.add(row);
-        }
-      }
-      list.sort(
+      return ordered(
+          row -> row.status.equals(status),
           Comparator.comparing(
-                  (EventEntity row) -> row.getSchedule().getEventTime(),
+                  (EventEntity row) -> row.eventTime,
                   Comparator.nullsLast(Comparator.naturalOrder()))
-              .thenComparing(EventEntity::getEventId));
-      return list;
+              .thenComparing((EventEntity row) -> row.eventId));
     }
   }
 
-  private final class MemoryOrderDao implements OrderDao {
-    @Override
-    public void insert(OrderEntity entity) {
-      orderRows.put(entity.getOrderId(), entity);
-    }
-
-    @Override
-    public void update(OrderEntity entity) {
-      orderRows.put(entity.getOrderId(), entity);
-    }
-
-    @Override
-    public OrderEntity findById(String orderId) {
-      return orderRows.get(orderId);
+  private final class MemoryOrderDao extends MemoryTable<OrderEntity>
+      implements OrderDao {
+    MemoryOrderDao() {
+      super(row -> row.orderId);
     }
 
     @Override
     public OrderEntity findByTransactionId(String transactionId) {
-      for (OrderEntity row : orderRows.values()) {
-        if (transactionId.equals(row.getPayment().getTransactionId())) {
-          return row;
-        }
-      }
-      return null;
+      return first(row -> transactionId.equals(row.transactionId));
     }
 
     @Override
     public OrderEntity findByUserEventAndStatus(
         String userId, String eventId, String pendingStatus) {
-      for (OrderEntity row : orderRows.values()) {
-        if (row.getUserId().equals(userId)
-            && row.getEventId().equals(eventId)
-            && row.getPayment().getStatus().equals(pendingStatus)) {
-          return row;
-        }
-      }
-      return null;
+      return first(row -> row.userId.equals(userId)
+            && row.eventId.equals(eventId)
+            && row.status.equals(pendingStatus));
     }
 
     @Override
     public List<OrderEntity> findByEventAndStatus(String eventId, String status) {
-      List<OrderEntity> list = new ArrayList<>();
-      for (OrderEntity row : orderRows.values()) {
-        if (row.getEventId().equals(eventId) && row.getPayment().getStatus().equals(status)) {
-          list.add(row);
-        }
-      }
-      list.sort(
-          Comparator.comparing((OrderEntity row) -> row.getPayment().getCreatedAt())
-              .thenComparing(OrderEntity::getOrderId));
-      return list;
+      return ordered(
+          row -> row.eventId.equals(eventId) && row.status.equals(status),
+          Comparator.comparing((OrderEntity row) -> row.createdAt)
+              .thenComparing((OrderEntity row) -> row.orderId));
     }
 
     @Override
     public List<OrderEntity> findAllByStatus(String pendingStatus) {
-      List<OrderEntity> list = new ArrayList<>();
-      for (OrderEntity row : orderRows.values()) {
-        if (row.getPayment().getStatus().equals(pendingStatus)) {
-          list.add(row);
-        }
-      }
-      list.sort(
-          Comparator.comparing((OrderEntity row) -> row.getPayment().getExpiresAt())
-              .thenComparing(OrderEntity::getOrderId));
-      return list;
+      return ordered(
+          row -> row.status.equals(pendingStatus),
+          Comparator.comparing((OrderEntity row) -> row.expiresAt)
+              .thenComparing((OrderEntity row) -> row.orderId));
     }
   }
 
-  private final class MemoryTicketDao implements TicketDao {
-    @Override
-    public void insert(TicketEntity entity) {
-      ticketRows.put(entity.getTicketId(), entity);
-    }
-
-    @Override
-    public void update(TicketEntity entity) {
-      ticketRows.put(entity.getTicketId(), entity);
-    }
-
-    @Override
-    public TicketEntity findById(String ticketId) {
-      return ticketRows.get(ticketId);
+  private final class MemoryTicketDao extends MemoryTable<TicketEntity>
+      implements TicketDao {
+    MemoryTicketDao() {
+      super(row -> row.ticketId);
     }
 
     @Override
     public TicketEntity findByOrderId(String orderId) {
-      for (TicketEntity row : ticketRows.values()) {
-        if (row.getOrderId().equals(orderId)) {
-          return row;
-        }
-      }
-      return null;
+      return first(row -> row.orderId.equals(orderId));
     }
 
     @Override
     public TicketEntity findByQrCode(String qrCode) {
-      for (TicketEntity row : ticketRows.values()) {
-        if (qrCode.equals(row.getCredential().getQrCode())) {
-          return row;
-        }
-      }
-      return null;
+      return first(row -> qrCode.equals(row.qrCode));
     }
 
     @Override
     public List<TicketEntity> findByUserId(String userId) {
-      List<TicketEntity> list = new ArrayList<>();
-      for (TicketEntity row : ticketRows.values()) {
-        if (row.getUserId().equals(userId)) {
-          list.add(row);
-        }
-      }
-      list.sort(
-          Comparator.comparing((TicketEntity row) -> row.getCredential().getPurchaseTime())
-              .thenComparing(TicketEntity::getTicketId));
-      return list;
+      return ordered(
+          row -> row.userId.equals(userId),
+          Comparator.comparing((TicketEntity row) -> row.purchaseTime)
+              .thenComparing((TicketEntity row) -> row.ticketId));
     }
 
     @Override
     public List<TicketEntity> findByEventId(String eventId) {
-      List<TicketEntity> list = new ArrayList<>();
-      for (TicketEntity row : ticketRows.values()) {
-        if (row.getEventId().equals(eventId)) {
-          list.add(row);
-        }
-      }
-      list.sort(
-          Comparator.comparing((TicketEntity row) -> row.getCredential().getPurchaseTime())
-              .thenComparing(TicketEntity::getTicketId));
-      return list;
+      return ordered(
+          row -> row.eventId.equals(eventId),
+          Comparator.comparing((TicketEntity row) -> row.purchaseTime)
+              .thenComparing((TicketEntity row) -> row.ticketId));
     }
   }
 
-  private final class MemoryWaitlistDao implements WaitlistDao {
-    @Override
-    public void insert(WaitlistEntryEntity entity) {
-      waitlistRows.put(entity.getWaitlistId(), entity);
-    }
-
-    @Override
-    public void update(WaitlistEntryEntity entity) {
-      waitlistRows.put(entity.getWaitlistId(), entity);
-    }
-
-    @Override
-    public WaitlistEntryEntity findById(String waitlistId) {
-      return waitlistRows.get(waitlistId);
+  private final class MemoryWaitlistDao extends MemoryTable<WaitlistEntryEntity>
+      implements WaitlistDao {
+    MemoryWaitlistDao() {
+      super(row -> row.waitlistId);
     }
 
     @Override
     public WaitlistEntryEntity findByOrderId(String orderId) {
-      for (WaitlistEntryEntity row : waitlistRows.values()) {
-        if (row.getOrderId().equals(orderId)) {
-          return row;
-        }
-      }
-      return null;
+      return first(row -> row.orderId.equals(orderId));
     }
 
     @Override
     public WaitlistEntryEntity findActiveByUserAndEvent(
         String userId, String eventId, String waitingStatus) {
-      for (WaitlistEntryEntity row : waitlistRows.values()) {
-        if (row.getUserId().equals(userId)
-            && row.getEventId().equals(eventId)
-            && row.getStatus().equals(waitingStatus)) {
-          return row;
-        }
-      }
-      return null;
+      return first(row -> row.userId.equals(userId)
+            && row.eventId.equals(eventId)
+            && row.status.equals(waitingStatus));
     }
 
     @Override
     public List<WaitlistEntryEntity> findActiveByEventOrdered(
         String eventId, String waitingStatus) {
-      List<WaitlistEntryEntity> list = new ArrayList<>();
-      for (WaitlistEntryEntity row : waitlistRows.values()) {
-        if (row.getEventId().equals(eventId) && row.getStatus().equals(waitingStatus)) {
-          list.add(row);
-        }
-      }
-      list.sort(Comparator.comparingInt(WaitlistEntryEntity::getQueueNumber));
-      return list;
+      return ordered(
+          row -> row.eventId.equals(eventId) && row.status.equals(waitingStatus),
+          Comparator.comparingInt((WaitlistEntryEntity row) -> row.queueNumber));
     }
 
     @Override
     public List<WaitlistEntryEntity> findAllByEventId(String eventId) {
-      List<WaitlistEntryEntity> list = new ArrayList<>();
-      for (WaitlistEntryEntity row : waitlistRows.values()) {
-        if (row.getEventId().equals(eventId)) {
-          list.add(row);
-        }
-      }
-      list.sort(Comparator.comparingInt(WaitlistEntryEntity::getQueueNumber));
-      return list;
+      return ordered(
+          row -> row.eventId.equals(eventId),
+          Comparator.comparingInt((WaitlistEntryEntity row) -> row.queueNumber));
     }
   }
 
-  private final class MemoryCommentDao implements CommentDao {
-    @Override
-    public void insert(CommentEntity entity) {
-      commentRows.put(entity.getCommentId(), entity);
-    }
-
-    @Override
-    public CommentEntity findById(String commentId) {
-      return commentRows.get(commentId);
+  private final class MemoryCommentDao extends MemoryTable<CommentEntity>
+      implements CommentDao {
+    MemoryCommentDao() {
+      super(row -> row.commentId);
     }
 
     @Override
     public List<CommentEntity> findByEventId(String eventId) {
-      List<CommentEntity> list = new ArrayList<>();
-      for (CommentEntity row : commentRows.values()) {
-        if (row.getEventId().equals(eventId)) {
-          list.add(row);
-        }
-      }
-      list.sort(
-          Comparator.comparing(CommentEntity::getCreatedAt)
-              .thenComparing(CommentEntity::getCommentId));
-      return list;
+      return ordered(
+          row -> row.eventId.equals(eventId),
+          Comparator.comparing((CommentEntity row) -> row.createdAt)
+              .thenComparing((CommentEntity row) -> row.commentId));
     }
   }
 
-  private final class MemorySettlementDao implements SettlementDao {
+  private final class MemorySettlementDao extends MemoryTable<EventSettlementEntity>
+      implements SettlementDao {
+    MemorySettlementDao() {
+      super(row -> row.settlementId);
+    }
+
     @Override
     public void upsertRule(PlatformRuleEntity entity) {
       activeRuleRow = entity;
@@ -496,51 +379,40 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
 
     @Override
     public PlatformRuleEntity findRuleBySlot(String slotId) {
-      return activeRuleRow != null && activeRuleRow.getSlotId().equals(slotId)
+      return activeRuleRow != null && activeRuleRow.slotId.equals(slotId)
           ? activeRuleRow
           : null;
     }
 
     @Override
     public void insertSettlement(EventSettlementEntity entity) {
-      settlementRows.put(entity.getSettlementId(), entity);
+      insert(entity);
     }
 
     @Override
     public EventSettlementEntity findSettlementById(String settlementId) {
-      return settlementRows.get(settlementId);
+      return findById(settlementId);
     }
 
     @Override
     public EventSettlementEntity findSettlementByEventId(String eventId) {
-      for (EventSettlementEntity row : settlementRows.values()) {
-        if (row.getEventId().equals(eventId)) {
-          return row;
-        }
-      }
-      return null;
+      return first(row -> row.eventId.equals(eventId));
     }
   }
 
-  private final class MemoryAuditLogDao implements AuditLogDao {
-    @Override
-    public void insert(AuditLogEntity entity) {
-      auditLogRows.put(entity.getLogId(), entity);
-    }
-
-    @Override
-    public AuditLogEntity findById(String logId) {
-      return auditLogRows.get(logId);
+  private final class MemoryAuditLogDao extends MemoryTable<AuditLogEntity>
+      implements AuditLogDao {
+    MemoryAuditLogDao() {
+      super(row -> row.logId);
     }
 
     @Override
     public List<AuditLogEntity> findAllDesc() {
-      List<AuditLogEntity> list = new ArrayList<>(auditLogRows.values());
-      list.sort(
-          Comparator.comparing(AuditLogEntity::getTimestamp)
+      return ordered(
+          row -> true,
+          Comparator.comparing((AuditLogEntity row) -> row.timestamp)
               .reversed()
-              .thenComparing(Comparator.comparing(AuditLogEntity::getLogId).reversed()));
-      return list;
+              .thenComparing(Comparator.comparing((AuditLogEntity row) -> row.logId).reversed()));
     }
   }
 }

@@ -186,6 +186,8 @@ adb shell am start -n com.courseproj.ticketing/.ui.auth.MainActivity
 - **严格开发顺序**：`契约存根（已完成）` $\rightarrow$ **`M1` $\rightarrow$ `M2` $\rightarrow$ `M3` $\rightarrow$ `M4` $\rightarrow$ `M5` $\rightarrow$ `M6`** $\rightarrow$ `corner_case.md (1~16) 多轮模拟用户压测` $\rightarrow$ **`M7`** $\rightarrow$ `docs/acceptance-plan.md 人工打勾验收`。
 - **过站门禁**：每完成一个模块（`M1`~`M7`），必须同步补全上表对应单测并执行 `./gradlew checkstyle testDebugUnitTest` 全部通过后，方可进入下一模块。
 
+M4～M6 的 Service 负责鉴权、事务、调用领域方法、保存和审计。单对象不变量由领域模型校验。新增 Command 和 DTO 使用 Java 17 record，字段较多时按业务含义分组。
+
 ### 5.3 每批实现后的两轮审计与确定性测试门禁
 
 当前 coding agent 每完成一批可测试的功能或修复，在继续下一批授权开发前必须运行 `scripts/audit_cycle.py`。一次完整的两轮审计修复循环算同一批。两轮均按 **`agy`（Gemini 4 Neon High）初审 $\rightarrow$ `GPT-6.2 Astra`（High）连同初审报告复核（若 Astra 额度耗尽则由当前 coding agent 独立自审替代）$\rightarrow$ 当前 coding agent 修改并过门禁** 的顺序推进，审计方法统一固化于 [`.agents/skills/audit-ticketing-module/SKILL.md`](.agents/skills/audit-ticketing-module/SKILL.md)。

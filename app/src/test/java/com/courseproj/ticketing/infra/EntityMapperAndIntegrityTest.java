@@ -144,86 +144,116 @@ public class EntityMapperAndIntegrityTest {
 
   @Test
   public void entityMappersRejectSingleFactorCorruptedDatabaseColumns() {
-    UserEntity unverifiedInspector =
-        new UserEntity(
-            "U-BAD-INSP",
-            new UserEntity.AccountColumns("gate", "hash", "13800000000", "INSPECTOR", false),
-            new UserEntity.ProfileColumns(null, 0, null, "DEV-1", ""));
+    UserEntity unverifiedInspector = new UserEntity();
+    unverifiedInspector.userId = "U-BAD-INSP";
+    unverifiedInspector.username = "gate";
+    unverifiedInspector.passwordHash = "hash";
+    unverifiedInspector.phone = "13800000000";
+    unverifiedInspector.role = "INSPECTOR";
+    unverifiedInspector.inspectorDeviceId = "DEV-1";
+    unverifiedInspector.inspectorAuthorizedEvents = "";
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(unverifiedInspector));
 
-    UserEntity pollutedParticipant =
-        new UserEntity(
-            "U-DIRTY-PART",
-            new UserEntity.AccountColumns("alice", "hash", "13800000000", "PARTICIPANT", true),
-            new UserEntity.ProfileColumns(BASE.toString(), 2, null, null, null));
+    UserEntity pollutedParticipant = new UserEntity();
+    pollutedParticipant.userId = "U-DIRTY-PART";
+    pollutedParticipant.username = "alice";
+    pollutedParticipant.passwordHash = "hash";
+    pollutedParticipant.phone = "13800000000";
+    pollutedParticipant.role = "PARTICIPANT";
+    pollutedParticipant.realNameVerified = true;
+    pollutedParticipant.registeredAt = BASE.toString();
+    pollutedParticipant.organizerDelayCount = 2;
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedParticipant));
 
-    UserEntity pollutedOrganizer =
-        new UserEntity(
-            "U-DIRTY-ORG",
-            new UserEntity.AccountColumns("org", "hash", "13800000000", "ORGANIZER", true),
-            new UserEntity.ProfileColumns(BASE.toString(), 0, "0.00", null, null));
+    UserEntity pollutedOrganizer = new UserEntity();
+    pollutedOrganizer.userId = "U-DIRTY-ORG";
+    pollutedOrganizer.username = "org";
+    pollutedOrganizer.passwordHash = "hash";
+    pollutedOrganizer.phone = "13800000000";
+    pollutedOrganizer.role = "ORGANIZER";
+    pollutedOrganizer.realNameVerified = true;
+    pollutedOrganizer.registeredAt = BASE.toString();
+    pollutedOrganizer.organizerSettledIncome = "0.00";
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedOrganizer));
 
-    UserEntity pollutedInspector =
-        new UserEntity(
-            "U-DIRTY-INSP",
-            new UserEntity.AccountColumns("gate", "hash", "13800000000", "INSPECTOR", true),
-            new UserEntity.ProfileColumns(null, 1, null, "DEV-1", ""));
+    UserEntity pollutedInspector = new UserEntity();
+    pollutedInspector.userId = "U-DIRTY-INSP";
+    pollutedInspector.username = "gate";
+    pollutedInspector.passwordHash = "hash";
+    pollutedInspector.phone = "13800000000";
+    pollutedInspector.role = "INSPECTOR";
+    pollutedInspector.realNameVerified = true;
+    pollutedInspector.organizerDelayCount = 1;
+    pollutedInspector.inspectorDeviceId = "DEV-1";
+    pollutedInspector.inspectorAuthorizedEvents = "";
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedInspector));
 
-    UserEntity pollutedAdmin =
-        new UserEntity(
-            "U-DIRTY-ADM",
-            new UserEntity.AccountColumns("root", "hash", "13800000000", "ADMIN", true),
-            new UserEntity.ProfileColumns(null, 0, null, "STRAY-DEV", null));
+    UserEntity pollutedAdmin = new UserEntity();
+    pollutedAdmin.userId = "U-DIRTY-ADM";
+    pollutedAdmin.username = "root";
+    pollutedAdmin.passwordHash = "hash";
+    pollutedAdmin.phone = "13800000000";
+    pollutedAdmin.role = "ADMIN";
+    pollutedAdmin.realNameVerified = true;
+    pollutedAdmin.inspectorDeviceId = "STRAY-DEV";
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(pollutedAdmin));
 
-    UserEntity unknownRole =
-        new UserEntity(
-            "U-BAD-ROLE",
-            new UserEntity.AccountColumns("u1", "hash", "13800000000", "SUPERUSER", true),
-            new UserEntity.ProfileColumns(null, 0, null, null, null));
+    UserEntity unknownRole = new UserEntity();
+    unknownRole.userId = "U-BAD-ROLE";
+    unknownRole.username = "u1";
+    unknownRole.passwordHash = "hash";
+    unknownRole.phone = "13800000000";
+    unknownRole.role = "SUPERUSER";
+    unknownRole.realNameVerified = true;
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(unknownRole));
+  }
 
-    EventEntity strayDetailOnEmptyDraft =
-        new EventEntity(
-            "E-BAD-DET",
-            "U-ORG-1",
-            new EventEntity.ScheduleColumns("Draft", null, null, "0.00", "DRAFT"),
-            new EventEntity.InventoryColumns(0, 0, 0, 0, 0, false),
-            new EventEntity.GovernanceColumns(false, "", "0.085", "0.050", "0.150", "0.00"),
-            new EventEntity.DetailColumns(false, "StrayDesc", null, null, null, null));
+  @Test
+  public void rejectsCorruptOrderOrTicketRows() {
+    EventEntity strayDetailOnEmptyDraft = new EventEntity();
+    strayDetailOnEmptyDraft.eventId = "E-BAD-DET";
+    strayDetailOnEmptyDraft.organizerId = "U-ORG-1";
+    strayDetailOnEmptyDraft.title = "Draft";
+    strayDetailOnEmptyDraft.price = "0.00";
+    strayDetailOnEmptyDraft.status = "DRAFT";
+    strayDetailOnEmptyDraft.thirdPartyAuthApi = "";
+    strayDetailOnEmptyDraft.commissionRateSnapshot = "0.085";
+    strayDetailOnEmptyDraft.delayPenaltyRateSnapshot = "0.050";
+    strayDetailOnEmptyDraft.cancelPenaltyRateSnapshot = "0.150";
+    strayDetailOnEmptyDraft.accruedPenalty = "0.00";
+    strayDetailOnEmptyDraft.description = "StrayDesc";
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(strayDetailOnEmptyDraft));
 
-    OrderEntity badTimestampOrder =
-        new OrderEntity(
-            "O-BAD-TS",
-            "U-1",
-            "E-1",
-            new OrderEntity.PaymentColumns(
-                "BUY", "100.00", "PENDING", "NOT-A-DATE", BASE.plusMinutes(15).toString(), null));
+    OrderEntity badTimestampOrder = new OrderEntity();
+    badTimestampOrder.orderId = "O-BAD-TS";
+    badTimestampOrder.userId = "U-1";
+    badTimestampOrder.eventId = "E-1";
+    badTimestampOrder.mode = "BUY";
+    badTimestampOrder.amount = "100.00";
+    badTimestampOrder.status = "PENDING";
+    badTimestampOrder.createdAt = "NOT-A-DATE";
+    badTimestampOrder.expiresAt = BASE.plusMinutes(15).toString();
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(badTimestampOrder));
 
-    TicketEntity unpaidCredentialMismatch =
-        new TicketEntity(
-            "T-BAD-CRED",
-            "O-1",
-            "E-1",
-            "U-1",
-            new TicketEntity.CredentialColumns(null, null, BASE.toString(), "100.00", "UNUSED"));
+    TicketEntity unpaidCredentialMismatch = new TicketEntity();
+    unpaidCredentialMismatch.ticketId = "T-BAD-CRED";
+    unpaidCredentialMismatch.orderId = "O-1";
+    unpaidCredentialMismatch.eventId = "E-1";
+    unpaidCredentialMismatch.userId = "U-1";
+    unpaidCredentialMismatch.purchaseTime = BASE.toString();
+    unpaidCredentialMismatch.paidAmount = "100.00";
+    unpaidCredentialMismatch.status = "UNUSED";
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(unpaidCredentialMismatch));
 
-    EventSettlementEntity tamperedNetSettlement =
-        new EventSettlementEntity(
-            "S-TAMPER",
-            "E-1",
-            "U-ORG-1",
-            "1000.00",
-            "85.00",
-            "0.00",
-            "999.99",
-            BASE.toString());
+    EventSettlementEntity tamperedNetSettlement = new EventSettlementEntity();
+    tamperedNetSettlement.settlementId = "S-TAMPER";
+    tamperedNetSettlement.eventId = "E-1";
+    tamperedNetSettlement.organizerId = "U-ORG-1";
+    tamperedNetSettlement.grossSales = "1000.00";
+    tamperedNetSettlement.commissionAmount = "85.00";
+    tamperedNetSettlement.penaltyAmount = "0.00";
+    tamperedNetSettlement.netIncome = "999.99";
+    tamperedNetSettlement.settledAt = BASE.toString();
     assertThrows(ValidationException.class, () -> EntityMappers.toDomain(tamperedNetSettlement));
   }
 
@@ -245,7 +275,7 @@ public class EntityMapperAndIntegrityTest {
                   .transactionId(txn)
                   .build());
       OrderEntity entity = EntityMappers.toEntity(original);
-      assertEquals("2026-12-01T10:00:00.123456789", entity.getPayment().getCreatedAt());
+      assertEquals("2026-12-01T10:00:00.123456789", entity.createdAt);
       Order restored = EntityMappers.toDomain(entity);
       assertEquals(original.getUserId(), restored.getUserId());
       assertEquals(original.getEventId(), restored.getEventId());
@@ -302,7 +332,7 @@ public class EntityMapperAndIntegrityTest {
                 .status(TicketStatus.REFUNDED)
                 .build());
     TicketEntity seatlessEntity = EntityMappers.toEntity(seatlessRefunded);
-    assertEquals("2026-12-01T10:00:00.000000000", seatlessEntity.getCredential().getPurchaseTime());
+    assertEquals("2026-12-01T10:00:00.000000000", seatlessEntity.purchaseTime);
     Ticket restoredSeatless = EntityMappers.toDomain(seatlessEntity);
     assertEquals(TicketStatus.REFUNDED, restoredSeatless.getStatus());
     assertEquals(null, restoredSeatless.getSeatNumber());

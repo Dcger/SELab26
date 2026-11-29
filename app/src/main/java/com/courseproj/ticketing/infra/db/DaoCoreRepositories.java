@@ -79,8 +79,8 @@ final class DaoCoreRepositories {
       UserEntity candidate = EntityMappers.toEntity(account);
       txManager.runInTransaction(
           () -> {
-            UserEntity existingId = userDao.findById(candidate.getUserId());
-            UserEntity existingName = userDao.findByUsername(candidate.getAccount().getUsername());
+            UserEntity existingId = userDao.findById(candidate.userId);
+            UserEntity existingName = userDao.findByUsername(candidate.username);
             PersistenceIntegrityValidator.validateUserUpsert(candidate, existingId, existingName);
             if (existingId == null) {
               userDao.insert(candidate);
@@ -151,8 +151,8 @@ final class DaoCoreRepositories {
       EventEntity candidate = EntityMappers.toEntity(event);
       txManager.runInTransaction(
           () -> {
-            UserEntity organizer = userDao.findById(candidate.getOrganizerId());
-            EventEntity existing = eventDao.findById(candidate.getEventId());
+            UserEntity organizer = userDao.findById(candidate.organizerId);
+            EventEntity existing = eventDao.findById(candidate.eventId);
             PersistenceIntegrityValidator.validateEventUpsert(candidate, organizer, existing);
             if (existing == null) {
               eventDao.insert(candidate);
@@ -227,13 +227,13 @@ final class DaoCoreRepositories {
       OrderEntity candidate = EntityMappers.toEntity(order);
       txManager.runInTransaction(
           () -> {
-            UserEntity buyer = userDao.findById(candidate.getUserId());
-            EventEntity event = eventDao.findById(candidate.getEventId());
-            OrderEntity existing = orderDao.findById(candidate.getOrderId());
+            UserEntity buyer = userDao.findById(candidate.userId);
+            EventEntity event = eventDao.findById(candidate.eventId);
+            OrderEntity existing = orderDao.findById(candidate.orderId);
             OrderEntity activePending =
                 orderDao.findByUserEventAndStatus(
-                    candidate.getUserId(), candidate.getEventId(), OrderStatus.PENDING.name());
-            String txnId = candidate.getPayment().getTransactionId();
+                    candidate.userId, candidate.eventId, OrderStatus.PENDING.name());
+            String txnId = candidate.transactionId;
             OrderEntity existingByTxn = txnId == null ? null : orderDao.findByTransactionId(txnId);
             PersistenceIntegrityValidator.validateOrderUpsert(
                 candidate, buyer, event, existing, activePending, existingByTxn);
@@ -334,14 +334,14 @@ final class DaoCoreRepositories {
           () -> {
             PersistenceIntegrityValidator.verifyTicketReferences(
                 candidate,
-                orderDao.findById(candidate.getOrderId()),
-                eventDao.findById(candidate.getEventId()),
-                userDao.findById(candidate.getUserId()));
-            TicketEntity existingId = ticketDao.findById(candidate.getTicketId());
-            TicketEntity existingOrder = ticketDao.findByOrderId(candidate.getOrderId());
-            String qr = candidate.getCredential().getQrCode();
+                orderDao.findById(candidate.orderId),
+                eventDao.findById(candidate.eventId),
+                userDao.findById(candidate.userId));
+            TicketEntity existingId = ticketDao.findById(candidate.ticketId);
+            TicketEntity existingOrder = ticketDao.findByOrderId(candidate.orderId);
+            String qr = candidate.qrCode;
             TicketEntity existingQr = qr == null ? null : ticketDao.findByQrCode(qr);
-            List<TicketEntity> eventTickets = ticketDao.findByEventId(candidate.getEventId());
+            List<TicketEntity> eventTickets = ticketDao.findByEventId(candidate.eventId);
             PersistenceIntegrityValidator.validateTicketUniqueness(
                 candidate, existingId, existingOrder, existingQr, eventTickets);
             if (existingId == null) {

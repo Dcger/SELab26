@@ -11,41 +11,40 @@ import com.courseproj.ticketing.model.RemainingStatus;
 import java.time.LocalDate;
 import java.util.Collections;
 import java.util.Map;
-import java.util.Objects;
 import java.util.TreeMap;
 
 /**
  * Desensitized event statistics view for organizers containing daily aggregates without PII.
  */
-public final class OrganizerStatsDto {
-  private final String eventId;
-  private final int maxCapacity;
-  private final int activeParticipantCount;
-  private final RemainingStatus remainingStatus;
-  private final Map<LocalDate, Integer> salesCountByDate;
-  private final Money grossTicketRevenue;
-  private final Money estimatedOrSettledNetIncome;
-  private final int organizerDelayCount;
+public record OrganizerStatsDto(
+    String eventId,
+    int maxCapacity,
+    int activeParticipantCount,
+    RemainingStatus remainingStatus,
+    Map<LocalDate, Integer> salesCountByDate,
+    Money grossTicketRevenue,
+    Money estimatedOrSettledNetIncome,
+    int organizerDelayCount) {
 
-  private OrganizerStatsDto(Builder builder) {
-    this.eventId = requireNonBlank(builder.eventId, "eventId");
-    this.maxCapacity = requirePositive(builder.maxCapacity, "maxCapacity");
-    this.activeParticipantCount =
-        requireNonNegative(builder.activeParticipantCount, "activeParticipantCount");
-    if (this.activeParticipantCount > this.maxCapacity) {
+  public OrganizerStatsDto {
+    eventId = requireNonBlank(eventId, "eventId");
+    maxCapacity = requirePositive(maxCapacity, "maxCapacity");
+    activeParticipantCount =
+        requireNonNegative(activeParticipantCount, "activeParticipantCount");
+    if (activeParticipantCount > maxCapacity) {
       throw new ValidationException("activeParticipantCount cannot exceed maxCapacity");
     }
-    this.remainingStatus = requireNonNull(builder.remainingStatus, "remainingStatus");
-    Money candidateGross = requireNonNull(builder.grossTicketRevenue, "grossTicketRevenue");
+    remainingStatus = requireNonNull(remainingStatus, "remainingStatus");
+    Money candidateGross = requireNonNull(grossTicketRevenue, "grossTicketRevenue");
     if (candidateGross.isNegative()) {
       throw new ValidationException("grossTicketRevenue must not be negative");
     }
-    this.grossTicketRevenue = candidateGross;
-    this.estimatedOrSettledNetIncome =
-        requireNonNull(builder.estimatedOrSettledNetIncome, "estimatedOrSettledNetIncome");
-    this.organizerDelayCount =
-        requireNonNegative(builder.organizerDelayCount, "organizerDelayCount");
-    this.salesCountByDate = sanitizeDailySales(builder.salesCountByDate);
+    grossTicketRevenue = candidateGross;
+    estimatedOrSettledNetIncome =
+        requireNonNull(estimatedOrSettledNetIncome, "estimatedOrSettledNetIncome");
+    organizerDelayCount =
+        requireNonNegative(organizerDelayCount, "organizerDelayCount");
+    salesCountByDate = sanitizeDailySales(salesCountByDate);
   }
 
   private static Map<LocalDate, Integer> sanitizeDailySales(Map<LocalDate, Integer> rawMap) {
@@ -61,11 +60,6 @@ public final class OrganizerStatsDto {
     return Collections.unmodifiableMap(sortedCopy);
   }
 
-  /**
-   * Returns a fluent builder for constructing a desensitized {@link OrganizerStatsDto}.
-   *
-   * @return new Builder instance
-   */
   public static Builder builder() {
     return new Builder();
   }
@@ -102,38 +96,6 @@ public final class OrganizerStatsDto {
     return organizerDelayCount;
   }
 
-  @Override
-  public boolean equals(Object obj) {
-    if (this == obj) {
-      return true;
-    }
-    if (!(obj instanceof OrganizerStatsDto other)) {
-      return false;
-    }
-    return this.maxCapacity == other.maxCapacity
-        && this.activeParticipantCount == other.activeParticipantCount
-        && this.organizerDelayCount == other.organizerDelayCount
-        && Objects.equals(this.eventId, other.eventId)
-        && this.remainingStatus == other.remainingStatus
-        && Objects.equals(this.salesCountByDate, other.salesCountByDate)
-        && Objects.equals(this.grossTicketRevenue, other.grossTicketRevenue)
-        && Objects.equals(this.estimatedOrSettledNetIncome, other.estimatedOrSettledNetIncome);
-  }
-
-  @Override
-  public int hashCode() {
-    return Objects.hash(
-        eventId,
-        maxCapacity,
-        activeParticipantCount,
-        remainingStatus,
-        salesCountByDate,
-        grossTicketRevenue,
-        estimatedOrSettledNetIncome,
-        organizerDelayCount);
-  }
-
-  /** Fluent builder for {@link OrganizerStatsDto}. */
   public static final class Builder {
     private String eventId;
     private int maxCapacity;
@@ -187,7 +149,15 @@ public final class OrganizerStatsDto {
     }
 
     public OrganizerStatsDto build() {
-      return new OrganizerStatsDto(this);
+      return new OrganizerStatsDto(
+          eventId,
+          maxCapacity,
+          activeParticipantCount,
+          remainingStatus,
+          salesCountByDate,
+          grossTicketRevenue,
+          estimatedOrSettledNetIncome,
+          organizerDelayCount);
     }
   }
 }

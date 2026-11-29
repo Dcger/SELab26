@@ -122,401 +122,387 @@ public final class EntityMappers {
 
   public static UserEntity toEntity(UserAccount user) {
     requireNonNull(user, "user");
-    UserEntity.AccountColumns account =
-        new UserEntity.AccountColumns(
-            user.getUsername(),
-            user.getPasswordHash(),
-            user.getPhone(),
-            user.getRole().name(),
-            user.isRealNameVerified());
-    UserEntity.ProfileColumns profile = buildUserProfileColumns(user);
-    return new UserEntity(user.getUserId(), account, profile);
+    UserEntity row = new UserEntity();
+    row.username = user.getUsername();
+    row.passwordHash = user.getPasswordHash();
+    row.phone = user.getPhone();
+    row.role = user.getRole().name();
+    row.realNameVerified = user.isRealNameVerified();
+    writeProfile(row, user);
+    row.userId = user.getUserId();
+    return row;
   }
 
-  private static UserEntity.ProfileColumns buildUserProfileColumns(UserAccount user) {
-    return switch (user.getRole()) {
+  private static void writeProfile(UserEntity row, UserAccount user) {
+    switch (user.getRole()) {
       case PARTICIPANT -> {
         if (!(user instanceof Participant participant)) {
           throw new ValidationException("PARTICIPANT role requires Participant instance");
         }
-        yield new UserEntity.ProfileColumns(
-            formatRequiredDateTime(participant.getRegisteredAt()), 0, null, null, null);
+        row.registeredAt = formatRequiredDateTime(participant.getRegisteredAt());
       }
       case ORGANIZER -> {
         if (!(user instanceof Organizer organizer)) {
           throw new ValidationException("ORGANIZER role requires Organizer instance");
         }
-        yield new UserEntity.ProfileColumns(
-            null,
-            organizer.getDelayCount(),
-            organizer.getTotalSettledIncome().toString(),
-            null,
-            null);
+        row.organizerDelayCount = organizer.getDelayCount();
+        row.organizerSettledIncome = organizer.getTotalSettledIncome().toString();
       }
       case INSPECTOR -> {
         if (!(user instanceof Inspector inspector)) {
           throw new ValidationException("INSPECTOR role requires Inspector instance");
         }
-        yield new UserEntity.ProfileColumns(
-            null,
-            0,
-            null,
-            inspector.getDeviceId(),
-            encodeStringList(inspector.getAuthorizedEventIds()));
+        row.inspectorDeviceId = inspector.getDeviceId();
+        row.inspectorAuthorizedEvents = encodeStringList(inspector.getAuthorizedEventIds());
       }
       case ADMIN -> {
         if (!(user instanceof PlatformAdmin)) {
           throw new ValidationException("ADMIN role requires PlatformAdmin instance");
         }
-        yield new UserEntity.ProfileColumns(null, 0, null, null, null);
       }
-    };
+      default -> throw new ValidationException("Unsupported user role: " + user.getRole());
+    }
   }
 
   public static UserAccount toDomain(UserEntity entity) {
     requireNonNull(entity, "userEntity");
-    UserEntity.AccountColumns acc = requireNonNull(entity.getAccount(), "account");
-    UserEntity.ProfileColumns prof = requireNonNull(entity.getProfile(), "profile");
-    UserRole role = parseEnum(UserRole.class, acc.getRole(), "user.role");
-    verifyCleanRoleProfileColumns(role, prof);
+    UserRole role = parseEnum(UserRole.class, entity.role, "user.role");
+    verifyCleanRoleProfileColumns(role, entity);
     return switch (role) {
       case PARTICIPANT ->
           new Participant(
-              entity.getUserId(),
-              acc.getUsername(),
-              acc.getPasswordHash(),
-              acc.getPhone(),
-              acc.isRealNameVerified(),
-              parseRequiredDateTime(prof.getRegisteredAt(), "participant.registeredAt"));
+              entity.userId,
+              entity.username,
+              entity.passwordHash,
+              entity.phone,
+              entity.realNameVerified,
+              parseRequiredDateTime(entity.registeredAt, "participant.registeredAt"));
       case ORGANIZER ->
           new Organizer(
-              entity.getUserId(),
-              acc.getUsername(),
-              acc.getPasswordHash(),
-              acc.getPhone(),
-              acc.isRealNameVerified(),
-              prof.getOrganizerDelayCount(),
+              entity.userId,
+              entity.username,
+              entity.passwordHash,
+              entity.phone,
+              entity.realNameVerified,
+              entity.organizerDelayCount,
               Money.of(
-                  requireNonBlank(prof.getOrganizerSettledIncome(), "organizerSettledIncome")));
+                  requireNonBlank(entity.organizerSettledIncome, "organizerSettledIncome")));
       case INSPECTOR -> {
-        if (!acc.isRealNameVerified()) {
+        if (!entity.realNameVerified) {
           throw new ValidationException("Persisted INSPECTOR must have realNameVerified=true");
         }
         yield new Inspector(
-            entity.getUserId(),
-            acc.getUsername(),
-            acc.getPasswordHash(),
-            acc.getPhone(),
-            prof.getInspectorDeviceId(),
-            decodeStringList(prof.getInspectorAuthorizedEvents(), "inspectorAuthorizedEvents"));
+            entity.userId,
+            entity.username,
+            entity.passwordHash,
+            entity.phone,
+            entity.inspectorDeviceId,
+            decodeStringList(entity.inspectorAuthorizedEvents, "inspectorAuthorizedEvents"));
       }
       case ADMIN -> {
-        if (!acc.isRealNameVerified()) {
+        if (!entity.realNameVerified) {
           throw new ValidationException("Persisted ADMIN must have realNameVerified=true");
         }
         yield new PlatformAdmin(
-            entity.getUserId(), acc.getUsername(), acc.getPasswordHash(), acc.getPhone());
+            entity.userId, entity.username, entity.passwordHash, entity.phone);
       }
     };
   }
 
   private static void verifyCleanRoleProfileColumns(
-      UserRole role, UserEntity.ProfileColumns prof) {
-    if (!isCleanForRole(role, prof)) {
+      UserRole role, UserEntity entity) {
+    if (!isCleanForRole(role, entity)) {
       throw new ValidationException("Corrupted cross-role profile columns for role " + role);
     }
   }
 
-  private static boolean isCleanForRole(UserRole role, UserEntity.ProfileColumns prof) {
+  private static boolean isCleanForRole(UserRole role, UserEntity entity) {
     return switch (role) {
-      case PARTICIPANT -> hasNoOrganizerCols(prof) && hasNoInspectorCols(prof);
-      case ORGANIZER -> prof.getRegisteredAt() == null && hasNoInspectorCols(prof);
-      case INSPECTOR -> prof.getRegisteredAt() == null && hasNoOrganizerCols(prof);
+      case PARTICIPANT -> hasNoOrganizerCols(entity) && hasNoInspectorCols(entity);
+      case ORGANIZER -> entity.registeredAt == null && hasNoInspectorCols(entity);
+      case INSPECTOR -> entity.registeredAt == null && hasNoOrganizerCols(entity);
       case ADMIN ->
-          prof.getRegisteredAt() == null && hasNoOrganizerCols(prof) && hasNoInspectorCols(prof);
+          entity.registeredAt == null && hasNoOrganizerCols(entity) && hasNoInspectorCols(entity);
     };
   }
 
-  private static boolean hasNoOrganizerCols(UserEntity.ProfileColumns prof) {
-    return prof.getOrganizerDelayCount() == 0 && prof.getOrganizerSettledIncome() == null;
+  private static boolean hasNoOrganizerCols(UserEntity entity) {
+    return entity.organizerDelayCount == 0 && entity.organizerSettledIncome == null;
   }
 
-  private static boolean hasNoInspectorCols(UserEntity.ProfileColumns prof) {
-    return prof.getInspectorDeviceId() == null && prof.getInspectorAuthorizedEvents() == null;
+  private static boolean hasNoInspectorCols(UserEntity entity) {
+    return entity.inspectorDeviceId == null && entity.inspectorAuthorizedEvents == null;
   }
 
   public static EventEntity toEntity(Event event) {
     requireNonNull(event, "event");
+    EventEntity row = new EventEntity();
     EventSnapshot snap = event.toSnapshot();
-    EventEntity.ScheduleColumns schedule =
-        new EventEntity.ScheduleColumns(
-            snap.getTitle(),
-            formatOptionalDateTime(snap.getEventTime()),
-            formatOptionalDateTime(snap.getSaleStartTime()),
-            snap.getPrice().toString(),
-            snap.getStatus().name());
-    EventEntity.InventoryColumns inventory =
-        new EventEntity.InventoryColumns(
-            snap.getMaxCapacity(),
-            snap.getSoldCount(),
-            snap.getReservedCount(),
-            snap.getEventDelayCount(),
-            snap.getCanceledSoldCount(),
-            snap.isCanceledFromPublished());
-    EventEntity.GovernanceColumns governance =
-        new EventEntity.GovernanceColumns(
-            snap.isRequireRealName(),
-            snap.getThirdPartyAuthApi(),
-            snap.getCommissionRateSnapshot().toPlainString(),
-            snap.getDelayPenaltyRateSnapshot().toPlainString(),
-            snap.getCancelPenaltyRateSnapshot().toPlainString(),
-            snap.getAccruedPenalty().toString());
-    EventDetail detailObj = snap.getDetail();
-    EventEntity.DetailColumns detail =
-        detailObj == null
-            ? new EventEntity.DetailColumns(false, null, null, null, null, null)
-            : new EventEntity.DetailColumns(
-                true,
-                detailObj.getDescription(),
-                encodeStringList(detailObj.getImageUrls()),
-                detailObj.getVideoUrl(),
-                detailObj.getInformedConsentText(),
-                detailObj.getSeatLayoutInfo());
-    return new EventEntity(
-        snap.getEventId(), snap.getOrganizerId(), schedule, inventory, governance, detail);
+    row.title = snap.schedule().title();
+    row.eventTime = formatOptionalDateTime(snap.schedule().eventTime());
+    row.saleStartTime = formatOptionalDateTime(snap.schedule().saleStartTime());
+    row.price = snap.schedule().price().toString();
+    row.status = snap.status().name();
+    row.maxCapacity = snap.inventory().maxCapacity();
+    row.soldCount = snap.inventory().soldCount();
+    row.reservedCount = snap.inventory().reservedCount();
+    row.eventDelayCount = snap.penalties().eventDelayCount();
+    row.canceledSoldCount = snap.penalties().canceledSoldCount();
+    row.canceledFromPublished = snap.penalties().canceledFromPublished();
+    row.requireRealName = snap.schedule().requireRealName();
+    row.thirdPartyAuthApi = snap.schedule().thirdPartyAuthApi();
+    row.commissionRateSnapshot = snap.rates().commission().toPlainString();
+    row.delayPenaltyRateSnapshot = snap.rates().delay().toPlainString();
+    row.cancelPenaltyRateSnapshot = snap.rates().cancel().toPlainString();
+    row.accruedPenalty = snap.penalties().accruedPenalty().toString();
+    EventDetail detailObj = snap.schedule().detail();
+    if (detailObj != null) {
+      row.hasDetail = true;
+      row.description = detailObj.getDescription();
+      row.encodedImageUrls = encodeStringList(detailObj.getImageUrls());
+      row.videoUrl = detailObj.getVideoUrl();
+      row.informedConsentText = detailObj.getInformedConsentText();
+      row.seatLayoutInfo = detailObj.getSeatLayoutInfo();
+    }
+    row.eventId = snap.eventId();
+    row.organizerId = snap.organizerId();
+    return row;
   }
 
   public static Event toDomain(EventEntity entity) {
     requireNonNull(entity, "eventEntity");
-    EventEntity.ScheduleColumns sched = requireNonNull(entity.getSchedule(), "schedule");
-    EventEntity.InventoryColumns inv = requireNonNull(entity.getInventory(), "inventory");
-    EventEntity.GovernanceColumns gov = requireNonNull(entity.getGovernance(), "governance");
-    EventEntity.DetailColumns det = requireNonNull(entity.getDetail(), "detail");
-    EventDetail detailObj = rehydrateEventDetail(det);
+    EventDetail detailObj = rehydrateEventDetail(entity);
     EventSnapshot snapshot =
         EventSnapshot.builder()
-            .eventId(entity.getEventId())
-            .organizerId(entity.getOrganizerId())
-            .title(sched.getTitle())
-            .eventTime(parseOptionalDateTime(sched.getEventTime(), "event.eventTime"))
-            .saleStartTime(parseOptionalDateTime(sched.getSaleStartTime(), "event.saleStartTime"))
-            .price(Money.of(sched.getPrice()))
-            .maxCapacity(inv.getMaxCapacity())
-            .soldCount(inv.getSoldCount())
-            .reservedCount(inv.getReservedCount())
-            .status(parseEnum(EventStatus.class, sched.getStatus(), "event.status"))
-            .eventDelayCount(inv.getEventDelayCount())
-            .canceledSoldCount(inv.getCanceledSoldCount())
-            .canceledFromPublished(inv.isCanceledFromPublished())
-            .accruedPenalty(Money.of(gov.getAccruedPenalty()))
-            .requireRealName(gov.isRequireRealName())
-            .thirdPartyAuthApi(gov.getThirdPartyAuthApi())
+            .eventId(entity.eventId)
+            .organizerId(entity.organizerId)
+            .title(entity.title)
+            .eventTime(parseOptionalDateTime(entity.eventTime, "event.eventTime"))
+            .saleStartTime(parseOptionalDateTime(entity.saleStartTime, "event.saleStartTime"))
+            .price(Money.of(entity.price))
+            .maxCapacity(entity.maxCapacity)
+            .soldCount(entity.soldCount)
+            .reservedCount(entity.reservedCount)
+            .status(parseEnum(EventStatus.class, entity.status, "event.status"))
+            .eventDelayCount(entity.eventDelayCount)
+            .canceledSoldCount(entity.canceledSoldCount)
+            .canceledFromPublished(entity.canceledFromPublished)
+            .accruedPenalty(Money.of(entity.accruedPenalty))
+            .requireRealName(entity.requireRealName)
+            .thirdPartyAuthApi(entity.thirdPartyAuthApi)
             .rateSnapshots(
-                parseBigDecimal(gov.getCommissionRateSnapshot(), "commissionRateSnapshot"),
-                parseBigDecimal(gov.getDelayPenaltyRateSnapshot(), "delayPenaltyRateSnapshot"),
-                parseBigDecimal(gov.getCancelPenaltyRateSnapshot(), "cancelPenaltyRateSnapshot"))
+                parseBigDecimal(entity.commissionRateSnapshot, "commissionRateSnapshot"),
+                parseBigDecimal(entity.delayPenaltyRateSnapshot, "delayPenaltyRateSnapshot"),
+                parseBigDecimal(entity.cancelPenaltyRateSnapshot, "cancelPenaltyRateSnapshot"))
             .detail(detailObj)
             .build();
     return Event.rehydrate(snapshot);
   }
 
-  private static EventDetail rehydrateEventDetail(EventEntity.DetailColumns det) {
-    if (!det.isHasDetail()) {
-      if (det.getDescription() != null
-          || det.getEncodedImageUrls() != null
-          || det.getVideoUrl() != null
-          || det.getInformedConsentText() != null
-          || det.getSeatLayoutInfo() != null) {
+  private static EventDetail rehydrateEventDetail(EventEntity entity) {
+    if (!entity.hasDetail) {
+      if (entity.description != null
+          || entity.encodedImageUrls != null
+          || entity.videoUrl != null
+          || entity.informedConsentText != null
+          || entity.seatLayoutInfo != null) {
         throw new ValidationException("Corrupted event detail columns when hasDetail=false");
       }
       return null;
     }
     return new EventDetail(
-        det.getDescription(),
-        decodeStringList(det.getEncodedImageUrls(), "event.imageUrls"),
-        det.getVideoUrl(),
-        det.getInformedConsentText(),
-        det.getSeatLayoutInfo());
+        entity.description,
+        decodeStringList(entity.encodedImageUrls, "event.imageUrls"),
+        entity.videoUrl,
+        entity.informedConsentText,
+        entity.seatLayoutInfo);
   }
 
   public static OrderEntity toEntity(Order order) {
     requireNonNull(order, "order");
-    OrderEntity.PaymentColumns payment =
-        new OrderEntity.PaymentColumns(
-            order.getMode().name(),
-            order.getAmount().toString(),
-            order.getStatus().name(),
-            formatRequiredDateTime(order.getCreatedAt()),
-            formatRequiredDateTime(order.getExpiresAt()),
-            order.getTransactionId());
-    return new OrderEntity(order.getOrderId(), order.getUserId(), order.getEventId(), payment);
+    OrderEntity row = new OrderEntity();
+    row.mode = order.getMode().name();
+    row.amount = order.getAmount().toString();
+    row.status = order.getStatus().name();
+    row.createdAt = formatRequiredDateTime(order.getCreatedAt());
+    row.expiresAt = formatRequiredDateTime(order.getExpiresAt());
+    row.transactionId = order.getTransactionId();
+    row.orderId = order.getOrderId();
+    row.userId = order.getUserId();
+    row.eventId = order.getEventId();
+    return row;
   }
 
   public static Order toDomain(OrderEntity entity) {
     requireNonNull(entity, "orderEntity");
-    OrderEntity.PaymentColumns pay = requireNonNull(entity.getPayment(), "payment");
     return Order.rehydrate(
         Order.PersistedState.builder()
-            .orderId(entity.getOrderId())
-            .userId(entity.getUserId())
-            .eventId(entity.getEventId())
-            .mode(parseEnum(OrderMode.class, pay.getMode(), "order.mode"))
-            .amount(Money.of(pay.getAmount()))
-            .status(parseEnum(OrderStatus.class, pay.getStatus(), "order.status"))
-            .createdAt(parseRequiredDateTime(pay.getCreatedAt(), "order.createdAt"))
-            .expiresAt(parseRequiredDateTime(pay.getExpiresAt(), "order.expiresAt"))
-            .transactionId(pay.getTransactionId())
+            .orderId(entity.orderId)
+            .userId(entity.userId)
+            .eventId(entity.eventId)
+            .mode(parseEnum(OrderMode.class, entity.mode, "order.mode"))
+            .amount(Money.of(entity.amount))
+            .status(parseEnum(OrderStatus.class, entity.status, "order.status"))
+            .createdAt(parseRequiredDateTime(entity.createdAt, "order.createdAt"))
+            .expiresAt(parseRequiredDateTime(entity.expiresAt, "order.expiresAt"))
+            .transactionId(entity.transactionId)
             .build());
   }
 
   public static TicketEntity toEntity(Ticket ticket) {
     requireNonNull(ticket, "ticket");
-    TicketEntity.CredentialColumns cred =
-        new TicketEntity.CredentialColumns(
-            ticket.getSeatNumber(),
-            ticket.getQrCode(),
-            formatRequiredDateTime(ticket.getPurchaseTime()),
-            ticket.getPaidAmount().toString(),
-            ticket.getStatus().name());
-    return new TicketEntity(
-        ticket.getTicketId(), ticket.getOrderId(), ticket.getEventId(), ticket.getUserId(), cred);
+    TicketEntity row = new TicketEntity();
+    row.seatNumber = ticket.getSeatNumber();
+    row.qrCode = ticket.getQrCode();
+    row.purchaseTime = formatRequiredDateTime(ticket.getPurchaseTime());
+    row.paidAmount = ticket.getPaidAmount().toString();
+    row.status = ticket.getStatus().name();
+    row.ticketId = ticket.getTicketId();
+    row.orderId = ticket.getOrderId();
+    row.eventId = ticket.getEventId();
+    row.userId = ticket.getUserId();
+    return row;
   }
 
   public static Ticket toDomain(TicketEntity entity) {
     requireNonNull(entity, "ticketEntity");
-    TicketEntity.CredentialColumns cred = requireNonNull(entity.getCredential(), "credential");
     return Ticket.rehydrate(
         Ticket.PersistedState.builder()
-            .ticketId(entity.getTicketId())
-            .orderId(entity.getOrderId())
-            .eventId(entity.getEventId())
-            .userId(entity.getUserId())
-            .seatNumber(cred.getSeatNumber())
-            .qrCode(cred.getQrCode())
-            .purchaseTime(parseRequiredDateTime(cred.getPurchaseTime(), "ticket.purchaseTime"))
-            .paidAmount(Money.of(cred.getPaidAmount()))
-            .status(parseEnum(TicketStatus.class, cred.getStatus(), "ticket.status"))
+            .ticketId(entity.ticketId)
+            .orderId(entity.orderId)
+            .eventId(entity.eventId)
+            .userId(entity.userId)
+            .seatNumber(entity.seatNumber)
+            .qrCode(entity.qrCode)
+            .purchaseTime(parseRequiredDateTime(entity.purchaseTime, "ticket.purchaseTime"))
+            .paidAmount(Money.of(entity.paidAmount))
+            .status(parseEnum(TicketStatus.class, entity.status, "ticket.status"))
             .build());
   }
 
   public static WaitlistEntryEntity toEntity(WaitlistEntry entry) {
     requireNonNull(entry, "waitlistEntry");
-    return new WaitlistEntryEntity(
-        entry.getWaitlistId(),
-        entry.getOrderId(),
-        entry.getUserId(),
-        entry.getEventId(),
-        entry.getQueueNumber(),
-        entry.getStatus().name(),
-        formatRequiredDateTime(entry.getCreatedAt()));
+    WaitlistEntryEntity row = new WaitlistEntryEntity();
+    row.waitlistId = entry.getWaitlistId();
+    row.orderId = entry.getOrderId();
+    row.userId = entry.getUserId();
+    row.eventId = entry.getEventId();
+    row.queueNumber = entry.getQueueNumber();
+    row.status = entry.getStatus().name();
+    row.createdAt = formatRequiredDateTime(entry.getCreatedAt());
+    return row;
   }
 
   public static WaitlistEntry toDomain(WaitlistEntryEntity entity) {
     requireNonNull(entity, "waitlistEntryEntity");
     return new WaitlistEntry(
-        entity.getWaitlistId(),
-        entity.getOrderId(),
-        entity.getUserId(),
-        entity.getEventId(),
-        entity.getQueueNumber(),
-        parseEnum(WaitlistStatus.class, entity.getStatus(), "waitlist.status"),
-        parseRequiredDateTime(entity.getCreatedAt(), "waitlist.createdAt"));
+        entity.waitlistId,
+        entity.orderId,
+        entity.userId,
+        entity.eventId,
+        entity.queueNumber,
+        parseEnum(WaitlistStatus.class, entity.status, "waitlist.status"),
+        parseRequiredDateTime(entity.createdAt, "waitlist.createdAt"));
   }
 
   public static CommentEntity toEntity(Comment comment) {
     requireNonNull(comment, "comment");
-    return new CommentEntity(
-        comment.getCommentId(),
-        comment.getEventId(),
-        comment.getUserId(),
-        comment.getAuthorUsername(),
-        comment.getContent(),
-        formatRequiredDateTime(comment.getCreatedAt()));
+    CommentEntity row = new CommentEntity();
+    row.commentId = comment.getCommentId();
+    row.eventId = comment.getEventId();
+    row.userId = comment.getUserId();
+    row.authorUsername = comment.getAuthorUsername();
+    row.content = comment.getContent();
+    row.createdAt = formatRequiredDateTime(comment.getCreatedAt());
+    return row;
   }
 
   public static Comment toDomain(CommentEntity entity) {
     requireNonNull(entity, "commentEntity");
     return new Comment(
-        entity.getCommentId(),
-        entity.getEventId(),
-        entity.getUserId(),
-        entity.getAuthorUsername(),
-        entity.getContent(),
-        parseRequiredDateTime(entity.getCreatedAt(), "comment.createdAt"));
+        entity.commentId,
+        entity.eventId,
+        entity.userId,
+        entity.authorUsername,
+        entity.content,
+        parseRequiredDateTime(entity.createdAt, "comment.createdAt"));
   }
 
   public static PlatformRuleEntity toEntity(PlatformRule rule) {
     requireNonNull(rule, "platformRule");
-    return new PlatformRuleEntity(
-        PlatformRuleEntity.ACTIVE_RULE_SLOT,
-        rule.getRuleId(),
-        rule.getCommissionRate().toPlainString(),
-        rule.getDelayPenaltyRate().toPlainString(),
-        rule.getCancelPenaltyRate().toPlainString(),
-        rule.getTieredRefundRatesSpec(),
-        formatRequiredDateTime(rule.getUpdatedAt()));
+    PlatformRuleEntity row = new PlatformRuleEntity();
+    row.slotId = PlatformRuleEntity.ACTIVE_RULE_SLOT;
+    row.ruleId = rule.getRuleId();
+    row.commissionRate = rule.getCommissionRate().toPlainString();
+    row.delayPenaltyRate = rule.getDelayPenaltyRate().toPlainString();
+    row.cancelPenaltyRate = rule.getCancelPenaltyRate().toPlainString();
+    row.tieredRefundRatesSpec = rule.getTieredRefundRatesSpec();
+    row.updatedAt = formatRequiredDateTime(rule.getUpdatedAt());
+    return row;
   }
 
   public static PlatformRule toDomain(PlatformRuleEntity entity) {
     requireNonNull(entity, "platformRuleEntity");
     return new PlatformRule(
-        entity.getRuleId(),
-        parseBigDecimal(entity.getCommissionRate(), "rule.commissionRate"),
-        parseBigDecimal(entity.getDelayPenaltyRate(), "rule.delayPenaltyRate"),
-        parseBigDecimal(entity.getCancelPenaltyRate(), "rule.cancelPenaltyRate"),
-        entity.getTieredRefundRatesSpec(),
-        parseRequiredDateTime(entity.getUpdatedAt(), "rule.updatedAt"));
+        entity.ruleId,
+        parseBigDecimal(entity.commissionRate, "rule.commissionRate"),
+        parseBigDecimal(entity.delayPenaltyRate, "rule.delayPenaltyRate"),
+        parseBigDecimal(entity.cancelPenaltyRate, "rule.cancelPenaltyRate"),
+        entity.tieredRefundRatesSpec,
+        parseRequiredDateTime(entity.updatedAt, "rule.updatedAt"));
   }
 
   public static EventSettlementEntity toEntity(EventSettlement settlement) {
     requireNonNull(settlement, "eventSettlement");
-    return new EventSettlementEntity(
-        settlement.getSettlementId(),
-        settlement.getEventId(),
-        settlement.getOrganizerId(),
-        settlement.getGrossSales().toString(),
-        settlement.getCommissionAmount().toString(),
-        settlement.getPenaltyAmount().toString(),
-        settlement.getNetIncome().toString(),
-        formatRequiredDateTime(settlement.getSettledAt()));
+    EventSettlementEntity row = new EventSettlementEntity();
+    row.settlementId = settlement.getSettlementId();
+    row.eventId = settlement.getEventId();
+    row.organizerId = settlement.getOrganizerId();
+    row.grossSales = settlement.getGrossSales().toString();
+    row.commissionAmount = settlement.getCommissionAmount().toString();
+    row.penaltyAmount = settlement.getPenaltyAmount().toString();
+    row.netIncome = settlement.getNetIncome().toString();
+    row.settledAt = formatRequiredDateTime(settlement.getSettledAt());
+    return row;
   }
 
   public static EventSettlement toDomain(EventSettlementEntity entity) {
     requireNonNull(entity, "eventSettlementEntity");
     EventSettlement base =
         new EventSettlement(
-            entity.getSettlementId(),
-            entity.getEventId(),
-            entity.getOrganizerId(),
-            Money.of(entity.getGrossSales()),
-            Money.of(entity.getCommissionAmount()),
-            Money.of(entity.getPenaltyAmount()),
-            parseRequiredDateTime(entity.getSettledAt(), "settlement.settledAt"));
-    return EventSettlement.verifyPersistedNet(base, Money.of(entity.getNetIncome()));
+            entity.settlementId,
+            entity.eventId,
+            entity.organizerId,
+            Money.of(entity.grossSales),
+            Money.of(entity.commissionAmount),
+            Money.of(entity.penaltyAmount),
+            parseRequiredDateTime(entity.settledAt, "settlement.settledAt"));
+    return EventSettlement.verifyPersistedNet(base, Money.of(entity.netIncome));
   }
 
   public static AuditLogEntity toEntity(AuditLog log) {
     requireNonNull(log, "auditLog");
-    return new AuditLogEntity(
-        log.getLogId(),
-        log.getOperatorId(),
-        log.getOperatorRole().name(),
-        log.getActionType().name(),
-        log.getTargetObjectId(),
-        formatRequiredDateTime(log.getTimestamp()),
-        log.getResult());
+    AuditLogEntity row = new AuditLogEntity();
+    row.logId = log.getLogId();
+    row.operatorId = log.getOperatorId();
+    row.operatorRole = log.getOperatorRole().name();
+    row.actionType = log.getActionType().name();
+    row.targetObjectId = log.getTargetObjectId();
+    row.timestamp = formatRequiredDateTime(log.getTimestamp());
+    row.result = log.getResult();
+    return row;
   }
 
   public static AuditLog toDomain(AuditLogEntity entity) {
     requireNonNull(entity, "auditLogEntity");
     return new AuditLog(
-        entity.getLogId(),
-        entity.getOperatorId(),
-        parseEnum(UserRole.class, entity.getOperatorRole(), "auditLog.operatorRole"),
-        parseEnum(AuditAction.class, entity.getActionType(), "auditLog.actionType"),
-        entity.getTargetObjectId(),
-        parseRequiredDateTime(entity.getTimestamp(), "auditLog.timestamp"),
-        entity.getResult());
+        entity.logId,
+        entity.operatorId,
+        parseEnum(UserRole.class, entity.operatorRole, "auditLog.operatorRole"),
+        parseEnum(AuditAction.class, entity.actionType, "auditLog.actionType"),
+        entity.targetObjectId,
+        parseRequiredDateTime(entity.timestamp, "auditLog.timestamp"),
+        entity.result);
   }
 
   private static String formatRequiredDateTime(LocalDateTime dateTime) {

@@ -199,7 +199,7 @@ public final class DomainPreconditions {
    * @param thirdPartyAuthApi third-party endpoint string
    * @param detail event detail value object
    */
-  public static void validateConfiguredEventCore(
+  public static String validateConfiguredEventCore(
       LocalDateTime eventTime,
       LocalDateTime saleStartTime,
       Money price,
@@ -217,8 +217,10 @@ public final class DomainPreconditions {
       throw new ValidationException("Ticket price must be strictly positive");
     }
     requirePositive(maxCapacity, "maxCapacity");
-    normalizeHttpsEndpoint(thirdPartyAuthApi, requireRealName, "thirdPartyAuthApi");
+    String endpoint =
+        normalizeHttpsEndpoint(thirdPartyAuthApi, requireRealName, "thirdPartyAuthApi");
     requireNonNull(detail, "detail").validateContent();
+    return endpoint;
   }
 
   /**

@@ -16,66 +16,21 @@ import com.courseproj.ticketing.repository.WaitlistRepository;
  * governance tables (REQ-015).
  */
 public interface TicketDatabase {
-  /**
-   * Returns the atomic lock and database transaction manager.
-   *
-   * @return transaction manager
-   */
   TransactionManager transactionManager();
 
-  /**
-   * Returns the user and organizer/inspector profile repository.
-   *
-   * @return user repository
-   */
   UserRepository userRepository();
 
-  /**
-   * Returns the event repository.
-   *
-   * @return event repository
-   */
   EventRepository eventRepository();
 
-  /**
-   * Returns the order repository.
-   *
-   * @return order repository
-   */
   OrderRepository orderRepository();
 
-  /**
-   * Returns the mutually exclusive ticket repository.
-   *
-   * @return ticket repository
-   */
   TicketRepository ticketRepository();
 
-  /**
-   * Returns the FIFO waitlist repository.
-   *
-   * @return waitlist repository
-   */
   WaitlistRepository waitlistRepository();
 
-  /**
-   * Returns the post-event comment repository.
-   *
-   * @return comment repository
-   */
   CommentRepository commentRepository();
 
-  /**
-   * Returns the platform rule and settlement repository.
-   *
-   * @return settlement repository
-   */
   SettlementRepository settlementRepository();
 
-  /**
-   * Returns the append-only audit log repository.
-   *
-   * @return audit log repository
-   */
   AuditLogRepository auditLogRepository();
 }

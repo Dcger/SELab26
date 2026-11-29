@@ -75,16 +75,16 @@ final class DaoGovernanceRepositories {
           () -> {
             PersistenceIntegrityValidator.verifyWaitlistReferences(
                 candidate,
-                orderDao.findById(candidate.getOrderId()),
-                userDao.findById(candidate.getUserId()),
-                eventDao.findById(candidate.getEventId()));
-            WaitlistEntryEntity existingId = waitlistDao.findById(candidate.getWaitlistId());
-            WaitlistEntryEntity existingOrder = waitlistDao.findByOrderId(candidate.getOrderId());
+                orderDao.findById(candidate.orderId),
+                userDao.findById(candidate.userId),
+                eventDao.findById(candidate.eventId));
+            WaitlistEntryEntity existingId = waitlistDao.findById(candidate.waitlistId);
+            WaitlistEntryEntity existingOrder = waitlistDao.findByOrderId(candidate.orderId);
             WaitlistEntryEntity activePair =
                 waitlistDao.findActiveByUserAndEvent(
-                    candidate.getUserId(), candidate.getEventId(), WaitlistStatus.WAITING.name());
+                    candidate.userId, candidate.eventId, WaitlistStatus.WAITING.name());
             List<WaitlistEntryEntity> eventEntries =
-                waitlistDao.findAllByEventId(candidate.getEventId());
+                waitlistDao.findAllByEventId(candidate.eventId);
             PersistenceIntegrityValidator.validateWaitlistUniqueness(
                 candidate, existingId, existingOrder, activePair, eventEntries);
             if (existingId == null) {
@@ -174,9 +174,9 @@ final class DaoGovernanceRepositories {
           () -> {
             PersistenceIntegrityValidator.validateCommentInsert(
                 candidate,
-                eventDao.findById(candidate.getEventId()),
-                userDao.findById(candidate.getUserId()),
-                commentDao.findById(candidate.getCommentId()));
+                eventDao.findById(candidate.eventId),
+                userDao.findById(candidate.userId),
+                commentDao.findById(candidate.commentId));
             commentDao.insert(candidate);
           });
     }
@@ -238,10 +238,10 @@ final class DaoGovernanceRepositories {
           () -> {
             PersistenceIntegrityValidator.validateSettlementInsert(
                 candidate,
-                eventDao.findById(candidate.getEventId()),
-                userDao.findById(candidate.getOrganizerId()),
-                settlementDao.findSettlementById(candidate.getSettlementId()),
-                settlementDao.findSettlementByEventId(candidate.getEventId()));
+                eventDao.findById(candidate.eventId),
+                userDao.findById(candidate.organizerId),
+                settlementDao.findSettlementById(candidate.settlementId),
+                settlementDao.findSettlementByEventId(candidate.eventId));
             settlementDao.insertSettlement(candidate);
           });
     }
@@ -277,9 +277,9 @@ final class DaoGovernanceRepositories {
       AuditLogEntity candidate = EntityMappers.toEntity(log);
       txManager.runInTransaction(
           () -> {
-            if (auditLogDao.findById(candidate.getLogId()) != null) {
+            if (auditLogDao.findById(candidate.logId) != null) {
               throw new RuleViolationException(
-                  "AuditLog is append-only; duplicate logId rejected: " + candidate.getLogId());
+                  "AuditLog is append-only; duplicate logId rejected: " + candidate.logId);
             }
             auditLogDao.insert(candidate);
           });

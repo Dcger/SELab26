@@ -85,17 +85,9 @@ public class RepositoryAndGatewayTest {
     List<Class<?>> persistedClasses =
         List.of(
             UserEntity.class,
-            UserEntity.AccountColumns.class,
-            UserEntity.ProfileColumns.class,
             EventEntity.class,
-            EventEntity.ScheduleColumns.class,
-            EventEntity.InventoryColumns.class,
-            EventEntity.GovernanceColumns.class,
-            EventEntity.DetailColumns.class,
             OrderEntity.class,
-            OrderEntity.PaymentColumns.class,
             TicketEntity.class,
-            TicketEntity.CredentialColumns.class,
             WaitlistEntryEntity.class,
             CommentEntity.class,
             PlatformRuleEntity.class,

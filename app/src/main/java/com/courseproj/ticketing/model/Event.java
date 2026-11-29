@@ -62,26 +62,26 @@ public class Event {
   }
 
   private Event(EventSnapshot snapshot) {
-    this.eventId = snapshot.getEventId();
-    this.organizerId = snapshot.getOrganizerId();
-    this.title = snapshot.getTitle();
-    this.eventTime = snapshot.getEventTime();
-    this.saleStartTime = snapshot.getSaleStartTime();
-    this.price = snapshot.getPrice();
-    this.maxCapacity = snapshot.getMaxCapacity();
-    this.soldCount = snapshot.getSoldCount();
-    this.reservedCount = snapshot.getReservedCount();
-    this.status = snapshot.getStatus();
-    this.eventDelayCount = snapshot.getEventDelayCount();
-    this.canceledSoldCount = snapshot.getCanceledSoldCount();
-    this.canceledFromPublished = snapshot.isCanceledFromPublished();
-    this.accruedPenalty = snapshot.getAccruedPenalty();
-    this.requireRealName = snapshot.isRequireRealName();
-    this.thirdPartyAuthApi = snapshot.getThirdPartyAuthApi();
-    this.commissionRateSnapshot = snapshot.getCommissionRateSnapshot();
-    this.delayPenaltyRateSnapshot = snapshot.getDelayPenaltyRateSnapshot();
-    this.cancelPenaltyRateSnapshot = snapshot.getCancelPenaltyRateSnapshot();
-    this.detail = snapshot.getDetail();
+    this.eventId = snapshot.eventId();
+    this.organizerId = snapshot.organizerId();
+    this.title = snapshot.schedule().title();
+    this.eventTime = snapshot.schedule().eventTime();
+    this.saleStartTime = snapshot.schedule().saleStartTime();
+    this.price = snapshot.schedule().price();
+    this.maxCapacity = snapshot.inventory().maxCapacity();
+    this.soldCount = snapshot.inventory().soldCount();
+    this.reservedCount = snapshot.inventory().reservedCount();
+    this.status = snapshot.status();
+    this.eventDelayCount = snapshot.penalties().eventDelayCount();
+    this.canceledSoldCount = snapshot.penalties().canceledSoldCount();
+    this.canceledFromPublished = snapshot.penalties().canceledFromPublished();
+    this.accruedPenalty = snapshot.penalties().accruedPenalty();
+    this.requireRealName = snapshot.schedule().requireRealName();
+    this.thirdPartyAuthApi = snapshot.schedule().thirdPartyAuthApi();
+    this.commissionRateSnapshot = snapshot.rates().commission();
+    this.delayPenaltyRateSnapshot = snapshot.rates().delay();
+    this.cancelPenaltyRateSnapshot = snapshot.rates().cancel();
+    this.detail = snapshot.schedule().detail();
   }
 
   /**
