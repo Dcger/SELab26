@@ -1,22 +1,70 @@
 package com.courseproj.ticketing.service;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+
 import com.courseproj.ticketing.dto.AuditLogFilter;
 import com.courseproj.ticketing.dto.OrganizerStatsDto;
 import com.courseproj.ticketing.exception.InvalidStateTransitionException;
 import com.courseproj.ticketing.exception.PermissionDeniedException;
+import com.courseproj.ticketing.exception.RuleViolationException;
 import com.courseproj.ticketing.exception.ValidationException;
+import com.courseproj.ticketing.infra.db.TicketDatabase;
+import com.courseproj.ticketing.model.AuditAction;
 import com.courseproj.ticketing.model.AuditLog;
+import com.courseproj.ticketing.model.Event;
 import com.courseproj.ticketing.model.EventSettlement;
+import com.courseproj.ticketing.model.EventStatus;
+import com.courseproj.ticketing.model.Money;
+import com.courseproj.ticketing.model.Organizer;
 import com.courseproj.ticketing.model.PlatformRule;
+import com.courseproj.ticketing.model.RemainingStatus;
 import com.courseproj.ticketing.model.Ticket;
+import com.courseproj.ticketing.model.TicketStatus;
+import com.courseproj.ticketing.model.UserAccount;
+import com.courseproj.ticketing.model.UserRole;
+import java.time.Clock;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.TreeMap;
+import java.util.UUID;
 
 /**
  * Platform governance rule configuration, escrow fund settlement, desensitized organizer
- * statistics, and auditable admin query service corresponding to UML {@code SettlementService}.
+ * statistics, and auditable admin query service corresponding to UML {@code SettlementService}
+ * (REQ-014 / REQ-015 / REQ-016 / REQ-020).
  */
 public class SettlementService {
+  private final TicketDatabase database;
+  private final AuthService authService;
+  private final Clock clock;
+
+  /**
+   * Constructs a {@link SettlementService} using the system default clock.
+   *
+   * @param database transactional persistence facade
+   * @param authService RBAC authentication service
+   */
+  public SettlementService(TicketDatabase database, AuthService authService) {
+    this(database, authService, Clock.systemDefaultZone());
+  }
+
+  /**
+   * Constructs a {@link SettlementService} with an explicit reference clock.
+   *
+   * @param database transactional persistence facade
+   * @param authService RBAC authentication service
+   * @param clock reference clock for rule configuration audit entries
+   */
+  public SettlementService(TicketDatabase database, AuthService authService, Clock clock) {
+    this.database = requireNonNull(database, "database");
+    this.authService = requireNonNull(authService, "authService");
+    this.clock = requireNonNull(clock, "clock");
+  }
+
   /**
    * Updates the global platform commission, postponement/cancellation penalty, and tiered refund
    * configuration after verifying {@code cancelPenaltyRate > delayPenaltyRate >= 0} (REQ-014).
@@ -28,7 +76,32 @@ public class SettlementService {
    * @throws ValidationException if rates are negative or cancelPenaltyRate <= delayPenaltyRate
    */
   public PlatformRule configureRules(String adminUserId, PlatformRule newRule) {
-    throw new UnsupportedOperationException("Contract stub");
+    return database
+        .transactionManager()
+        .executeInTransaction(
+            () -> {
+              UserAccount admin = authService.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
+              PlatformRule checkedRule = requireNonNull(newRule, "newRule");
+              checkedRule.validateRule();
+              database.settlementRepository().saveCurrentRule(checkedRule);
+              database
+                  .auditLogRepository()
+                  .append(
+                      new AuditLog(
+                          "LOG-" + UUID.randomUUID(),
+                          admin.getUserId(),
+                          UserRole.ADMIN,
+                          AuditAction.RULE_CONFIG,
+                          checkedRule.getRuleId(),
+                          LocalDateTime.now(clock),
+                          "Configured global rule: commission="
+                              + checkedRule.getCommissionRate().toPlainString()
+                              + ", delayPenalty="
+                              + checkedRule.getDelayPenaltyRate().toPlainString()
+                              + ", cancelPenalty="
+                              + checkedRule.getCancelPenaltyRate().toPlainString()));
+              return checkedRule;
+            });
   }
 
   /**
@@ -37,7 +110,7 @@ public class SettlementService {
    * @return active PlatformRule
    */
   public PlatformRule getCurrentRule() {
-    throw new UnsupportedOperationException("Contract stub");
+    return database.settlementRepository().getCurrentRule();
   }
 
   /**
@@ -53,7 +126,63 @@ public class SettlementService {
    */
   public EventSettlement settleEventFunds(
       String adminUserId, String eventId, LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    return database
+        .transactionManager()
+        .executeInTransaction(
+            () -> {
+              UserAccount admin = authService.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
+              String cleanEventId = requireNonBlank(eventId, "eventId");
+              LocalDateTime checkedNow = requireNonNull(now, "now");
+              Event event = requireExistingEvent(cleanEventId);
+              assertSettleableEventStatus(event);
+              if (database
+                  .settlementRepository()
+                  .findSettlementByEventId(cleanEventId)
+                  .isPresent()) {
+                throw new RuleViolationException("Event has already been settled: " + cleanEventId);
+              }
+
+              List<Ticket> eventTickets = database.ticketRepository().findByEventId(cleanEventId);
+              Money grossSales = computeSettleableGrossSales(event, eventTickets);
+              Money commissionAmount = grossSales.multiplyRate(event.getCommissionRateSnapshot());
+              Money penaltyAmount = event.calculateTriggeredPenalty();
+
+              Organizer organizer =
+                  database
+                      .userRepository()
+                      .findOrganizerById(event.getOrganizerId())
+                      .orElseThrow(
+                          () ->
+                              new ValidationException(
+                                  "Owning organizer not found: " + event.getOrganizerId()));
+
+              EventSettlement settlement =
+                  new EventSettlement(
+                      "SET-" + UUID.randomUUID(),
+                      cleanEventId,
+                      organizer.getOrganizerId(),
+                      grossSales,
+                      commissionAmount,
+                      penaltyAmount,
+                      checkedNow);
+              organizer.addSettledIncome(settlement.getNetIncome());
+
+              database.settlementRepository().saveSettlement(settlement);
+              database.userRepository().save(organizer);
+              database
+                  .auditLogRepository()
+                  .append(
+                      new AuditLog(
+                          "LOG-" + UUID.randomUUID(),
+                          admin.getUserId(),
+                          UserRole.ADMIN,
+                          AuditAction.SETTLEMENT_EXECUTE,
+                          cleanEventId,
+                          checkedNow,
+                          "Settled event funds to platform/organizer ledger: net="
+                              + settlement.getNetIncome()));
+              return settlement;
+            });
   }
 
   /**
@@ -68,7 +197,44 @@ public class SettlementService {
    */
   public OrganizerStatsDto viewDesensitizedStats(
       String callerUserId, String eventId, LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    return database
+        .transactionManager()
+        .executeInTransaction(
+            () -> {
+              UserAccount caller = authService.requireAuthenticatedUser(callerUserId);
+              if (!caller.hasRole(UserRole.ADMIN) && !caller.hasRole(UserRole.ORGANIZER)) {
+                throw new PermissionDeniedException(
+                    "Only owning ORGANIZER or ADMIN may view event statistics");
+              }
+              String cleanEventId = requireNonBlank(eventId, "eventId");
+              LocalDateTime checkedNow = requireNonNull(now, "now");
+              Event event = requireExistingEvent(cleanEventId);
+              if (caller.hasRole(UserRole.ORGANIZER)
+                  && !caller.getUserId().equals(event.getOrganizerId())) {
+                throw new PermissionDeniedException(
+                    "Organizer " + caller.getUserId() + " does not own event " + cleanEventId);
+              }
+              if (event.getMaxCapacity() <= 0) {
+                throw new ValidationException(
+                    "Cannot compute statistics for unconfigured draft event " + cleanEventId);
+              }
+
+              OrganizerStatsDto stats = buildDesensitizedStats(event);
+              if (caller.hasRole(UserRole.ADMIN)) {
+                database
+                    .auditLogRepository()
+                    .append(
+                        new AuditLog(
+                            "LOG-" + UUID.randomUUID(),
+                            caller.getUserId(),
+                            UserRole.ADMIN,
+                            AuditAction.ADMIN_QUERY_SENSITIVE,
+                            cleanEventId,
+                            checkedNow,
+                            "Admin queried desensitized event statistics and organizer revenue"));
+              }
+              return stats;
+            });
   }
 
   /**
@@ -83,7 +249,28 @@ public class SettlementService {
    */
   public List<Ticket> adminQueryEventTickets(
       String adminUserId, String eventId, LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    return database
+        .transactionManager()
+        .executeInTransaction(
+            () -> {
+              UserAccount admin = authService.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
+              String cleanEventId = requireNonBlank(eventId, "eventId");
+              LocalDateTime checkedNow = requireNonNull(now, "now");
+              requireExistingEvent(cleanEventId);
+              List<Ticket> tickets = database.ticketRepository().findByEventId(cleanEventId);
+              database
+                  .auditLogRepository()
+                  .append(
+                      new AuditLog(
+                          "LOG-" + UUID.randomUUID(),
+                          admin.getUserId(),
+                          UserRole.ADMIN,
+                          AuditAction.ADMIN_QUERY_SENSITIVE,
+                          cleanEventId,
+                          checkedNow,
+                          "Admin queried event ticket records (count=" + tickets.size() + ")"));
+              return tickets;
+            });
   }
 
   /**
@@ -95,6 +282,128 @@ public class SettlementService {
    * @throws PermissionDeniedException if caller is not an ADMIN
    */
   public List<AuditLog> queryAuditLogs(String adminUserId, AuditLogFilter filter) {
-    throw new UnsupportedOperationException("Contract stub");
+    authService.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
+    return database.auditLogRepository().query(filter);
+  }
+
+  private Event requireExistingEvent(String cleanEventId) {
+    return database
+        .eventRepository()
+        .findById(cleanEventId)
+        .orElseThrow(() -> new ValidationException("Event not found: " + cleanEventId));
+  }
+
+  private static void assertSettleableEventStatus(Event event) {
+    if (event.getStatus() != EventStatus.FINISHED && event.getStatus() != EventStatus.CANCELED) {
+      throw new InvalidStateTransitionException(
+          "Event must be FINISHED or CANCELED before settlement; current: " + event.getStatus());
+    }
+  }
+
+  private Money computeSettleableGrossSales(Event event, List<Ticket> tickets) {
+    if (!database
+        .waitlistRepository()
+        .findActiveQueueByEventOrdered(event.getEventId())
+        .isEmpty()) {
+      throw new RuleViolationException(
+          "Cannot settle event while WAITING waitlist entries remain unrefunded");
+    }
+    if (event.getStatus() == EventStatus.CANCELED) {
+      if (event.getSoldCount() > 0) {
+        throw new RuleViolationException(
+            "Cannot settle CANCELED event while soldCount remains unrefunded");
+      }
+      for (Ticket ticket : tickets) {
+        if (ticket.getStatus() != TicketStatus.REFUNDED
+            && ticket.getStatus() != TicketStatus.WAITLIST_REFUNDED) {
+          throw new RuleViolationException(
+              "Cannot settle CANCELED event while non-refunded ticket exists: "
+                  + ticket.getTicketId());
+        }
+      }
+      return Money.ZERO;
+    }
+
+    Money gross = Money.ZERO;
+    int activeTicketCount = 0;
+    for (Ticket ticket : tickets) {
+      if (ticket.getStatus() == TicketStatus.WAITLISTING) {
+        throw new RuleViolationException(
+            "Cannot settle FINISHED event while WAITLISTING ticket remains unrefunded: "
+                + ticket.getTicketId());
+      }
+      if (isActiveNonRefundedTicket(ticket.getStatus())) {
+        activeTicketCount++;
+        gross = gross.add(ticket.getPaidAmount());
+      }
+    }
+    if (activeTicketCount != event.getSoldCount()) {
+      throw new RuleViolationException(
+          "Event soldCount ("
+              + event.getSoldCount()
+              + ") disagrees with non-refunded ticket count ("
+              + activeTicketCount
+              + ")");
+    }
+    return gross;
+  }
+
+  private OrganizerStatsDto buildDesensitizedStats(Event event) {
+    List<Ticket> tickets = database.ticketRepository().findByEventId(event.getEventId());
+    int activeParticipants = 0;
+    Money grossRevenue = Money.ZERO;
+    Map<LocalDate, Integer> dailySales = new TreeMap<>();
+    for (Ticket ticket : tickets) {
+      if (isActiveNonRefundedTicket(ticket.getStatus())) {
+        activeParticipants++;
+        grossRevenue = grossRevenue.add(ticket.getPaidAmount());
+        LocalDate purchaseDate = ticket.getPurchaseTime().toLocalDate();
+        dailySales.merge(purchaseDate, 1, Integer::sum);
+      }
+    }
+
+    Optional<EventSettlement> settledOpt =
+        database.settlementRepository().findSettlementByEventId(event.getEventId());
+    Money effectiveGross = settledOpt.map(EventSettlement::getGrossSales).orElse(grossRevenue);
+    Money netIncome =
+        settledOpt
+            .map(EventSettlement::getNetIncome)
+            .orElseGet(
+                () -> {
+                  Money commission = effectiveGross.multiplyRate(event.getCommissionRateSnapshot());
+                  return effectiveGross
+                      .subtract(commission)
+                      .subtract(event.calculateTriggeredPenalty());
+                });
+
+    Organizer organizer =
+        database
+            .userRepository()
+            .findOrganizerById(event.getOrganizerId())
+            .orElseThrow(
+                () ->
+                    new ValidationException(
+                        "Owning organizer not found: " + event.getOrganizerId()));
+    RemainingStatus displayStatus =
+        (event.getStatus() == EventStatus.CANCELED || event.getStatus() == EventStatus.FINISHED)
+            ? RemainingStatus.SOLD_OUT
+            : event.getRemainingStatus();
+
+    return OrganizerStatsDto.builder()
+        .eventId(event.getEventId())
+        .maxCapacity(event.getMaxCapacity())
+        .activeParticipantCount(activeParticipants)
+        .remainingStatus(displayStatus)
+        .salesCountByDate(dailySales)
+        .grossTicketRevenue(effectiveGross)
+        .estimatedOrSettledNetIncome(netIncome)
+        .organizerDelayCount(organizer.getDelayCount())
+        .build();
+  }
+
+  private static boolean isActiveNonRefundedTicket(TicketStatus status) {
+    return status == TicketStatus.UNUSED
+        || status == TicketStatus.CHECKED_IN
+        || status == TicketStatus.EXPIRED;
   }
 }

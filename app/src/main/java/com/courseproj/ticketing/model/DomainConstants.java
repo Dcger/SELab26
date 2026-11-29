@@ -50,6 +50,12 @@ public final class DomainConstants {
   public static final LocalDateTime DEFAULT_RULE_BOOTSTRAP_TIME =
       LocalDateTime.of(2026, 1, 1, 0, 0);
 
+  /** Default device ID prefix assigned to newly registered inspector accounts. */
+  public static final String DEFAULT_INSPECTOR_DEVICE_PREFIX = "SCANNER-";
+
+  /** Byte length of cryptographic random salt used for password hashing. */
+  public static final int PASSWORD_SALT_BYTES = 16;
+
   private DomainConstants() {
     throw new AssertionError("Utility constants class cannot be instantiated");
   }
