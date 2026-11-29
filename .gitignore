@@ -16,7 +16,9 @@ captures/
 .externalNativeBuild/
 .cxx/
 
-# OS / Editor temp files
+# OS / Editor / Python temp files
 .DS_Store
 *.swp
 *~
+__pycache__/
+*.py[cod]

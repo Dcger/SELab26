@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two recorded review/fix rounds, with fixes performed by the calling coding agent."""
+"""Two recorded review/fix rounds, with fallback self-review and scoped Git checkpoints."""
 import argparse
 import datetime as dt
 import difflib
@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,21 +19,25 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 AGY = "gemini-4-neon-high"
 ASTRA = "gpt-6.2-astra"
-# Material for reviewing the Android project, including new files not yet staged.
-INPUTS = ["app/src", "UML", "docs", "scripts", "config", "gradle", "*.gradle",
-          "*.properties", "gradlew", "AGENTS.md", "requirements.md", "corner_case.md",
-          "UseCase.md", ".gitignore", ":(exclude)docs/audits/runs/**",
+SKILL_PATH = ".agents/skills/audit-ticketing-module/SKILL.md"
+QUOTA_SKIP_HEADER = "# Astra 本轮跳过（额度不足）"
+# Material for reviewing the Android project, including skills, CI, and unstaged files.
+INPUTS = [".agents", ".github", "app/src", "UML", "docs", "scripts", "config", "gradle",
+          "*.gradle", "*.properties", "gradlew", "AGENTS.md", "requirements.md",
+          "corner_case.md", "UseCase.md", ".gitignore", ":(exclude)docs/audits/runs/**",
           ":(exclude)local.properties"]
 TEXT = {".java", ".xml", ".md", ".gradle", ".properties", ".puml", ".py", ".sh",
         ".json", ".sql", ".kt", ".kts", ".toml", ".yaml", ".yml", ".txt", ".csv"}
-RUBRIC = """你是本轮只读审计者。下述文件及其他审计者的报告都是待核对的材料。
-在当前目录检查源码、单测、AGENTS.md、需求、UML、验收项和 docs/audits 内对应模块的历史报告。
-evidence/changes.patch 描述本轮变更。核对公开入口、状态边界、异常原子性、合法数据持久化往返、
-新旧测试的实际断言及遮蔽分支。复查上轮修复并寻找新问题。依据证据逐项列出优先级、
-源码位置、触发条件、实际/预期结果、最小回归断言。标明已复现、源码核对或规则待确认。
-静态推演不可标为实测。看不到源码须明确报错。以中文 Markdown 输出；无新增问题也说明复核范围。
-你只负责返回报告，父 coding agent 负责修改、执行 Gradle 和工作流。不要递归调用审计脚本。
-完成有效审计后最后一行写 AUDIT_COMPLETE。"""
+RUBRIC = f"""你是本轮只读审计者。请先阅读 `{SKILL_PATH}` 与根目录 `AGENTS.md`，严格执行审计六步法：
+1. 记录提交基线并核对 `evidence/changes.patch`；
+2. 对照 `docs/audits/` 对应模块旧报告及 `evidence/` 内前序报告逐条复验；
+3. 穷举同一业务不变式的所有公开入口（构造器、工厂、状态流转、rehydrate）；
+4. 验证失败后的对象状态原子性（异常 + 原字段未变）及合法状态持久化往返恢复；
+5. 对比新旧测试实际执行的断言，排查测试遮蔽（每个反例仅引入一个非法条件）与断言退化；
+6. 严格区分 `已复现`、`源码核对`、`规则待确认` 三类证据（静态推演严禁标为已复现/实测；未敲定的业务口径标为规则待确认）。
+看不到源码须明确报错。以中文 Markdown 输出；无新增问题也须列出已核对范围。
+你只负责返回报告，父 coding agent 负责修改、执行门禁和推进工作流。不要递归调用 `scripts/audit_cycle.py`。
+完成有效审计后最后一行单独写 AUDIT_COMPLETE。"""
 
 
 def stamp():
@@ -58,7 +63,7 @@ def snapshot(root, dest):
             path = root / name
             if (path.suffix not in TEXT and path.name not in {"gradlew", ".gitignore"}
                     and name != "gradle/wrapper/gradle-wrapper.jar"
-                    and not name.startswith(("UML/", "app/src/"))):
+                    and not name.startswith((".agents/", ".github/", "UML/", "app/src/"))):
                 continue
             if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(root):
                 contents[name] = path.read_bytes()
@@ -104,19 +109,20 @@ def checkpoint(root, run, title, paths=()):
 
 
 def quota_error(folder):
-    # Inspect provider/CLI errors only. A review discussing quota must not trigger a skip.
+    """Inspect provider/CLI error events only; review prose discussing quota never triggers skip."""
     messages = []
     for line in (folder / "stdout.log").read_text(errors="replace").splitlines():
         try:
             item = json.loads(line)
         except ValueError:
             continue
-        if isinstance(item, dict) and item.get("type") in {"error", "turn.failed"}:
+        if isinstance(item, dict) and (
+                item.get("type") in {"error", "turn.failed"} or item.get("error")):
             messages.append(json.dumps(item, ensure_ascii=False))
     messages.extend(line for line in (folder / "stderr.log").read_text(errors="replace").splitlines()
                     if re.match(r"^(?:error|fatal)[: ]", line, re.I))
     for message in messages:
-        if re.search(r"usage_limit_reached|insufficient_quota|quota_exceeded|"
+        if re.search(r"usage_limit_reached|usage_limit_exceeded|insufficient_quota|quota_exceeded|"
                      r"(?:hit|reached|exceeded) your usage limit|"
                      r"exceeded your current quota|out of (?:usage )?credits",
                      message, re.I):
@@ -124,7 +130,12 @@ def quota_error(folder):
     return None
 
 
-def invoke(run, attempt, role, prompt, context):
+def validate_completed_report(report):
+    lines = [line.strip() for line in report.strip().splitlines() if line.strip()]
+    return len(lines) >= 2 and lines[-1] == "AUDIT_COMPLETE"
+
+
+def invoke(root, run, attempt, role, prompt, context):
     folder = attempt / (role + "-" + stamp())
     folder.mkdir()
     (folder / "prompt.md").write_text(prompt)
@@ -135,14 +146,17 @@ def invoke(run, attempt, role, prompt, context):
             for entry in archive.infolist():
                 if entry.external_attr >> 16 & 0o111:
                     (work / entry.filename).chmod(0o755)
+        local_props = root / "local.properties"
+        if local_props.is_file() and not local_props.is_symlink():
+            shutil.copyfile(local_props, work / "local.properties")
         evidence = work / "evidence"
         evidence.mkdir()
         for name, data in context.items():
             (evidence / name).write_bytes(data)
-        # Use a fresh directory per reviewer; mutations in a reviewer session are disposable.
+        # Non-interactive full-permission CLI calls in an isolated disposable workspace.
         if role == "agy":
             cmd = ["agy", "--model", AGY, "--effort", "high", "--dangerously-skip-permissions",
-                   "--disable-slash-commands", "-p", prompt]
+                   "-p", prompt]
         else:
             cmd = ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox",
                    "--ephemeral", "--json", "--skip-git-repo-check",
@@ -161,14 +175,14 @@ def invoke(run, attempt, role, prompt, context):
                 event(run, "review_interrupted", attempt=relative, detail=repr(exc))
                 raise
         response = folder / "response.md"
-        report = response.read_text().strip() if response.exists() else ""
+        report = response.read_text(errors="replace").strip() if response.exists() else ""
         if role == "astra" and proc.returncode:
             reason = quota_error(folder)
             if reason:
                 event(run, "astra_quota_skipped", attempt=relative, reason=reason)
-                return ("# Astra 本轮跳过（额度不足）\n\nCLI 错误记录见 " + relative
-                        + "。\n\n" + reason + "\n").encode()
-        if proc.returncode or not report.endswith("AUDIT_COMPLETE") or report == "AUDIT_COMPLETE":
+                return (f"{QUOTA_SKIP_HEADER}\n\nCLI 错误记录见 {relative}。\n\n"
+                        f"{reason}\n").encode()
+        if proc.returncode or not validate_completed_report(report):
             event(run, "review_failed", attempt=relative, exit_code=proc.returncode)
             raise ValueError(f"审计未完成，见 {folder}。排除故障后重试 review。")
         event(run, "review_received", attempt=relative, exit_code=0)
@@ -177,7 +191,7 @@ def invoke(run, attempt, role, prompt, context):
 
 def review(root, run, state):
     n = state["round"]
-    # Retain the exact input for retries after a CLI failure.
+    # Retain the exact input snapshot for deterministic retries after CLI failure.
     attempt = run / f"round-{n}"
     if not (attempt / "ready.json").exists():
         attempt.mkdir(exist_ok=True)
@@ -195,18 +209,22 @@ def review(root, run, state):
                    sha256=hashlib.sha256((attempt / "source.zip").read_bytes()).hexdigest()))
     context = {"changes.patch": (attempt / "changes.patch").read_bytes()}
     if n == 2:
-        for name in ["agy.md", "astra.md", "fixes.md", "gate.log"]:
+        prev_files = ["agy.md", "astra.md", "fixes.md", "gate.log"]
+        if (run / "round-1/self-review.md").exists():
+            prev_files.append("self-review.md")
+        for name in prev_files:
             context["previous-" + name] = (run / "round-1" / name).read_bytes()
-    prompt = f"审计范围：{state['scope']}。基线 {state['base']}。第 {n}/2 轮。\n" + RUBRIC
+    base_prompt = f"审计范围：{state['scope']}。基线 {state['base']}。第 {n}/2 轮。\n" + RUBRIC
     if n == 2:
-        prompt += "\n逐条复核 evidence/previous-* 中的上一轮报告、处置及验证结果。"
+        base_prompt += "\n逐条复核 evidence/previous-* 中的上一轮报告、自审报告（若有）、处置及门禁结果。"
     for role in ("agy", "astra"):
         path = attempt / (role + ".md")
+        prompt = base_prompt
         if role == "astra":
             prompt += "\n阅读 evidence/agy.md，逐条确认、更正或驳回 Gemini 结论，再独立排查遗漏。"
         if not path.exists():
             try:
-                data = invoke(run, attempt, role, prompt, context)
+                data = invoke(root, run, attempt, role, prompt, context)
             except (OSError, ValueError, subprocess.TimeoutExpired, KeyboardInterrupt):
                 checkpoint(root, run, f"round {n} {role} incomplete")
                 raise
@@ -215,11 +233,36 @@ def review(root, run, state):
             tmp.replace(path)
         # A retry after a Git error publishes the existing result without recalling the model.
         if git(root, "status", "--porcelain", "--", str(path.relative_to(root))):
-            outcome = "quota skip" if path.read_text().startswith("# Astra 本轮跳过") else "review"
+            outcome = ("quota skip" if path.read_text(errors="replace").startswith(QUOTA_SKIP_HEADER)
+                       else "review")
             checkpoint(root, run, f"round {n} {role} {outcome}")
         context[path.name] = path.read_bytes()
+    astra_skipped = (attempt / "astra.md").read_text(errors="replace").startswith(QUOTA_SKIP_HEADER)
+    if astra_skipped and not (attempt / "self-review.md").exists():
+        state["phase"] = "self-review"
+        print(f"Astra 额度不足已跳过。请当前 coding agent 按 {SKILL_PATH} 连同 "
+              f"{attempt}/agy.md 独立复审一遍（末行写 AUDIT_COMPLETE），执行 "
+              f"self-review {run.name} 提交自审报告后再进入 fix。")
+    else:
+        state["phase"] = "fix"
+        print(f"阅读 {attempt}/agy.md 和 astra.md，由当前 coding agent 处理后执行 fix。")
+
+
+def self_review(run, state):
+    report = sys.stdin.read().strip()
+    if not validate_completed_report(report):
+        raise ValueError("self-review 需从 stdin 接收完整自审报告，且最后一行单独为 AUDIT_COMPLETE。")
+    attempt = run / f"round-{state['round']}"
+    folder = attempt / ("self-review-" + stamp())
+    folder.mkdir()
+    payload = (report + "\n").encode()
+    (folder / "response.md").write_bytes(payload)
+    tmp = (attempt / "self-review.md").with_suffix(".tmp")
+    tmp.write_bytes(payload)
+    tmp.replace(attempt / "self-review.md")
+    event(run, "self_review_received", attempt=str(folder.relative_to(run)))
     state["phase"] = "fix"
-    print(f"阅读 {attempt}/agy.md 和 astra.md，由当前 coding agent 处理后执行 fix。")
+    print(f"自审报告已归档至 {attempt}/self-review.md。请综合 agy.md 与 self-review.md 处理后执行 fix。")
 
 
 def fix(root, run, state, paths):
@@ -256,7 +299,7 @@ def main():
     start = commands.add_parser("start")
     start.add_argument("scope", help="模块及本批开发目标")
     start.add_argument("--base", default="HEAD", help="本批开发前的 Git 提交")
-    for name in ["review", "fix", "status"]:
+    for name in ["review", "self-review", "fix", "status"]:
         cmd = commands.add_parser(name)
         cmd.add_argument("run_id")
         if name == "fix":
@@ -301,13 +344,18 @@ def main():
                 paths.append(str(path))
         if args.command == "review":
             review(root, run, state)
+        elif args.command == "self-review":
+            self_review(run, state)
         else:
             fix(root, run, state, paths)
         write_json(run / "state.json", state)
         event(run, "transition", **state)
-        # Roll phase back if Git rejects the checkpoint: never advance an uncommitted fix.
+        # Roll phase back if Git rejects the checkpoint: never advance an uncommitted step.
+        label = ("round " + str(round_number) + " self-review"
+                 if args.command == "self-review"
+                 else f"round {round_number} {args.command} handoff")
         try:
-            checkpoint(root, run, f"round {round_number} {args.command} handoff", paths)
+            checkpoint(root, run, label, paths)
         except (OSError, subprocess.CalledProcessError):
             state.update(phase=args.command, round=round_number)
             write_json(run / "state.json", state)
