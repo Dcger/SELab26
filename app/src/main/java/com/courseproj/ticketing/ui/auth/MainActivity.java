@@ -130,12 +130,14 @@ public class MainActivity extends AppCompatActivity {
   }
 
   private void routeToRoleHome(UserAccount account) {
-    Class<?> target =
-        switch (account.getRole()) {
-          case PARTICIPANT, ORGANIZER -> ClientDashboardActivity.class;
-          case INSPECTOR -> ScannerTerminalActivity.class;
-          case ADMIN -> AdminConsoleActivity.class;
-        };
+    Class<?> target;
+    if (account.getRole() == UserRole.INSPECTOR) {
+      target = ScannerTerminalActivity.class;
+    } else if (account.getRole() == UserRole.ADMIN) {
+      target = AdminConsoleActivity.class;
+    } else {
+      target = ClientDashboardActivity.class;
+    }
     Intent intent = new Intent(this, target);
     intent.putExtra(UiKit.EXTRA_USER_ID, account.getUserId());
     intent.putExtra(UiKit.EXTRA_USER_ROLE, account.getRole().name());
