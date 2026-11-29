@@ -18,9 +18,6 @@ public final class DomainConstants {
   /** Standard currency scale for all monetary calculations. */
   public static final int MONEY_SCALE = 2;
 
-  /** Minimum positive currency unit (0.01 yuan) enforcing strict cent-level penalty ordering. */
-  public static final Money MINIMUM_CURRENCY_UNIT = new Money(new BigDecimal("0.01"));
-
   /** Upper bound (100%) for commission, penalty, and refund fee rates. */
   public static final BigDecimal MAX_RATE_BOUND = BigDecimal.ONE;
 

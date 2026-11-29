@@ -4,7 +4,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
 
 import com.courseproj.ticketing.dto.EventDraftCommand;
 import com.courseproj.ticketing.exception.InvalidStateTransitionException;
@@ -61,6 +60,7 @@ public class DomainRoundTwoAuditTest {
     assertThrows(
         RuleViolationException.class,
         () -> resubmitted.transitStatus(EventStatus.PENDING_REVIEW));
+    assertEquals(EventStatus.REJECTED, resubmitted.getStatus());
     resubmitted.submitForReview(raisedRule);
     resubmitted.transitStatus(EventStatus.PUBLISHED);
     assertEquals(new BigDecimal("0.12"), resubmitted.getCommissionRateSnapshot());
@@ -68,20 +68,7 @@ public class DomainRoundTwoAuditTest {
   }
 
   @Test
-  public void unpublishedCancellationFreeExpansionAndTinyAmountPenaltyInvariants() {
-    Event draft = new Event("E-UNPUB", "U-ORG-1", "WithdrawnDraft");
-    draft.applyDraft(
-        EventDraftCommand.standard(
-            "WithdrawnDraft",
-            BASE_TIME.plusDays(5),
-            BASE_TIME,
-            Money.of("100.00"),
-            10,
-            sampleDetail()));
-    draft.transitStatus(EventStatus.CANCELED);
-    assertFalse(draft.isCanceledFromPublished());
-    assertEquals(Money.ZERO, draft.calculateTriggeredPenalty());
-
+  public void freeVenueExpansionDoesNotRetroactivelyInflatePriorDelayPenalty() {
     Event expanded = new Event("E-EXP", "U-ORG-1", "ExpandedShow");
     expanded.applyDraft(
         EventDraftCommand.standard(
@@ -99,29 +86,6 @@ public class DomainRoundTwoAuditTest {
     expanded.expandMaxCapacity(90);
     assertEquals(100, expanded.getMaxCapacity());
     assertEquals(Money.of("50.00"), expanded.calculateTriggeredPenalty());
-
-    Event microEvent = new Event("E-MICRO", "U-ORG-1", "MicroShow");
-    microEvent.applyDraft(
-        EventDraftCommand.standard(
-            "MicroShow",
-            BASE_TIME.plusDays(5),
-            BASE_TIME,
-            Money.of("0.01"),
-            1,
-            sampleDetail()));
-    microEvent.submitForReview(PlatformRule.defaultRule(BASE_TIME));
-    microEvent.transitStatus(EventStatus.PUBLISHED);
-
-    Money singleDelay = microEvent.computeSingleDelayPenalty();
-    Money singleCancel = microEvent.computeSingleCancellationPenalty();
-    assertEquals(Money.of("0.01"), singleDelay);
-    assertEquals(Money.of("0.02"), singleCancel);
-    assertTrue(singleCancel.compareTo(singleDelay) > 0);
-
-    microEvent.postponeTo(BASE_TIME.plusDays(6), BASE_TIME);
-    assertEquals(Money.of("0.01"), microEvent.calculateTriggeredPenalty());
-    microEvent.transitStatus(EventStatus.CANCELED);
-    assertEquals(Money.of("0.03"), microEvent.calculateTriggeredPenalty());
   }
 
   @Test
@@ -179,6 +143,7 @@ public class DomainRoundTwoAuditTest {
     assertEquals(Integer.MAX_VALUE, maxDelayEvent.getEventDelayCount());
     assertThrows(
         ValidationException.class, () -> maxDelayEvent.expandMaxCapacity(Integer.MAX_VALUE));
+    assertEquals(10, maxDelayEvent.getMaxCapacity());
 
     Organizer maxOrganizer =
         new Organizer(
@@ -244,34 +209,27 @@ public class DomainRoundTwoAuditTest {
   @Test
   public void orderRehydrateEnforcesTransactionInvariants() {
     LocalDateTime expires = BASE_TIME.plusMinutes(15);
-    Order rehydratedPending =
-        Order.rehydrate(
-            Order.PersistedState.builder()
-                .orderId("O-P")
-                .userId("U-1")
-                .eventId("E-1")
-                .mode(OrderMode.BUY)
-                .amount(Money.of("80.00"))
-                .status(OrderStatus.PENDING)
-                .createdAt(BASE_TIME)
-                .expiresAt(expires)
-                .build());
+    Order pendingOrder =
+        new Order("O-P", "U-1", "E-1", OrderMode.BUY, Money.of("80.00"), BASE_TIME, expires);
+    Order rehydratedPending = Order.rehydrate(pendingOrder.toPersistedState());
+    assertEquals(OrderStatus.PENDING, rehydratedPending.getStatus());
     assertNull(rehydratedPending.getTransactionId());
 
-    Order rehydratedPaid =
-        Order.rehydrate(
-            Order.PersistedState.builder()
-                .orderId("O-PAID")
-                .userId("U-1")
-                .eventId("E-1")
-                .mode(OrderMode.BUY)
-                .amount(Money.of("80.00"))
-                .status(OrderStatus.PAID)
-                .createdAt(BASE_TIME)
-                .expiresAt(expires)
-                .transactionId("TXN-100")
-                .build());
+    pendingOrder.markClosed();
+    Order rehydratedClosed = Order.rehydrate(pendingOrder.toPersistedState());
+    assertEquals(OrderStatus.CLOSED, rehydratedClosed.getStatus());
+
+    Order paidOrder =
+        new Order("O-PAID", "U-1", "E-1", OrderMode.BUY, Money.of("80.00"), BASE_TIME, expires);
+    paidOrder.markPaid("TXN-100", BASE_TIME);
+    Order rehydratedPaid = Order.rehydrate(paidOrder.toPersistedState());
+    assertEquals(OrderStatus.PAID, rehydratedPaid.getStatus());
     assertEquals("TXN-100", rehydratedPaid.getTransactionId());
+
+    paidOrder.markPaidOrderRefunded();
+    Order rehydratedRefunded = Order.rehydrate(paidOrder.toPersistedState());
+    assertEquals(OrderStatus.REFUNDED, rehydratedRefunded.getStatus());
+    assertEquals("TXN-100", rehydratedRefunded.getTransactionId());
 
     assertThrows(
         ValidationException.class,

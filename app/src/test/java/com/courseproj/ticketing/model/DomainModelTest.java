@@ -182,6 +182,7 @@ public class DomainModelTest {
           assertEquals(to, ticket.getStatus());
         } else {
           assertThrows(InvalidStateTransitionException.class, () -> ticket.transitState(to));
+          assertEquals(from, ticket.getStatus());
         }
       }
     }
@@ -216,6 +217,7 @@ public class DomainModelTest {
         if (expectedLegal) {
           if (to == EventStatus.PENDING_REVIEW) {
             assertThrows(RuleViolationException.class, () -> event.transitStatus(to));
+            assertEquals(from, event.getStatus());
             event.submitForReview(activeRule);
           } else {
             event.transitStatus(to);
@@ -223,6 +225,7 @@ public class DomainModelTest {
           assertEquals(to, event.getStatus());
         } else {
           assertThrows(InvalidStateTransitionException.class, () -> event.transitStatus(to));
+          assertEquals(from, event.getStatus());
         }
       }
     }
@@ -272,6 +275,7 @@ public class DomainModelTest {
     assertThrows(
         InvalidStateTransitionException.class,
         () -> waitlist.transitTo(WaitlistStatus.REFUNDED_UNFILLED));
+    assertEquals(WaitlistStatus.FULFILLED, waitlist.getStatus());
 
     assertPiiAbsent(UserAccount.class, "realnameverified");
     assertPiiAbsent(CheckInResultDto.class, "");

@@ -91,6 +91,25 @@ public class Order {
   }
 
   /**
+   * Exports current order fields into a persistence state carrier for Room storage.
+   *
+   * @return immutable persisted state snapshot
+   */
+  public PersistedState toPersistedState() {
+    return PersistedState.builder()
+        .orderId(this.orderId)
+        .userId(this.userId)
+        .eventId(this.eventId)
+        .mode(this.mode)
+        .amount(this.amount)
+        .status(this.status)
+        .createdAt(this.createdAt)
+        .expiresAt(this.expiresAt)
+        .transactionId(this.transactionId)
+        .build();
+  }
+
+  /**
    * Checks whether this order has reached or passed its payment expiration timestamp.
    *
    * @param now current reference timestamp

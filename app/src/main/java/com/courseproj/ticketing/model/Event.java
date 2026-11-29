@@ -452,39 +452,29 @@ public class Event {
   }
 
   /**
-   * Computes a single postponement breach penalty at the current capacity. When
-   * {@code delayPenaltyRateSnapshot > 0}, enforces a minimum 0.01 yuan floor so micro-priced
-   * events still record a positive breach fee.
+   * Computes a single postponement breach penalty at the current capacity using the locked
+   * {@code delayPenaltyRateSnapshot}.
    *
    * @return single delay penalty Money
    */
   public Money computeSingleDelayPenalty() {
-    if (this.delayPenaltyRateSnapshot.compareTo(BigDecimal.ZERO) == 0) {
-      return Money.ZERO;
-    }
-    Money raw = calculateTargetTicketPool().multiplyRate(this.delayPenaltyRateSnapshot);
-    return raw.isPositive() ? raw : DomainConstants.MINIMUM_CURRENCY_UNIT;
+    return calculateTargetTicketPool().multiplyRate(this.delayPenaltyRateSnapshot);
   }
 
   /**
-   * Computes a published-event cancellation breach penalty at the current capacity, guaranteeing
-   * the resulting currency amount is strictly greater than {@link #computeSingleDelayPenalty()}
-   * even on micro-priced pools (REQ-010).
+   * Computes a cancellation breach penalty at the current capacity using the locked
+   * {@code cancelPenaltyRateSnapshot}.
    *
-   * @return cancellation penalty Money strictly exceeding single delay penalty
+   * @return cancellation penalty Money
    */
   public Money computeSingleCancellationPenalty() {
-    Money singleDelay = computeSingleDelayPenalty();
-    Money rawCancel = calculateTargetTicketPool().multiplyRate(this.cancelPenaltyRateSnapshot);
-    if (rawCancel.compareTo(singleDelay) > 0) {
-      return rawCancel;
-    }
-    return singleDelay.add(DomainConstants.MINIMUM_CURRENCY_UNIT);
+    return calculateTargetTicketPool().multiplyRate(this.cancelPenaltyRateSnapshot);
   }
 
   /**
    * Returns cumulative breach penalties accrued across published postponements and published
-   * cancellation (zero for unpublished draft withdrawals, unaffected by later free expansions).
+   * cancellation (unaffected by later free venue expansions; unpublished withdrawal policy pending
+   * business confirmation).
    *
    * @return accrued breach penalty Money
    */

@@ -115,12 +115,15 @@ public class DomainAuditRegressionTest {
     assertThrows(InvalidStateTransitionException.class, event::reserveOneSeat);
     assertThrows(InvalidStateTransitionException.class, event::confirmReservedSeatSold);
     assertThrows(InvalidStateTransitionException.class, event::allocateOneSeatForWaitlist);
+    assertEquals(0, event.getReservedCount());
+    assertEquals(0, event.getSoldCount());
 
     assertThrows(
         ValidationException.class,
         () ->
             event.lockRateSnapshots(
                 new BigDecimal("0.08"), new BigDecimal("0.15"), new BigDecimal("0.10")));
+    assertEquals(DomainConstants.DEFAULT_COMMISSION_RATE, event.getCommissionRateSnapshot());
 
     PlatformRule initialRule =
         new PlatformRule(
@@ -136,6 +139,7 @@ public class DomainAuditRegressionTest {
         () ->
             event.lockRateSnapshots(
                 new BigDecimal("0.12"), new BigDecimal("0.08"), new BigDecimal("0.20")));
+    assertEquals(new BigDecimal("0.08"), event.getCommissionRateSnapshot());
 
     event.transitStatus(EventStatus.PUBLISHED);
     assertThrows(
@@ -255,6 +259,8 @@ public class DomainAuditRegressionTest {
     order.markClosed();
     assertThrows(InvalidStateTransitionException.class, () -> order.markRefunded(null));
     assertThrows(InvalidStateTransitionException.class, () -> order.markRefunded("\u3000 "));
+    assertEquals(OrderStatus.CLOSED, order.getStatus());
+    assertNull(order.getTransactionId());
     order.markRefunded("TXN-LATE-CALLBACK");
     assertEquals(OrderStatus.REFUNDED, order.getStatus());
     assertEquals("TXN-LATE-CALLBACK", order.getTransactionId());
@@ -263,6 +269,8 @@ public class DomainAuditRegressionTest {
         new Order("O-2", "U-1", "E-1", OrderMode.BUY, Money.of("100.00"), BASE_TIME, expiresAt);
     paidOrder.markPaid("TXN-ORIG", BASE_TIME);
     assertThrows(ValidationException.class, () -> paidOrder.markRefunded("TXN-OVERWRITE"));
+    assertEquals(OrderStatus.PAID, paidOrder.getStatus());
+    assertEquals("TXN-ORIG", paidOrder.getTransactionId());
     paidOrder.markPaidOrderRefunded();
     assertEquals("TXN-ORIG", paidOrder.getTransactionId());
     assertEquals(OrderStatus.REFUNDED, paidOrder.getStatus());
@@ -289,10 +297,14 @@ public class DomainAuditRegressionTest {
     assertThrows(
         InvalidStateTransitionException.class,
         () -> waitTicket.assignSeatAndQrCode("A2", "QR-VALID-2"));
+    assertEquals("A1", waitTicket.getSeatNumber());
+    assertEquals("QR-VALID-1", waitTicket.getQrCode());
     waitTicket.transitState(TicketStatus.CHECKED_IN);
     assertThrows(
         InvalidStateTransitionException.class,
         () -> waitTicket.assignSeatAndQrCode("A3", "QR-VALID-3"));
+    assertEquals("A1", waitTicket.getSeatNumber());
+    assertEquals("QR-VALID-1", waitTicket.getQrCode());
 
     Order paidOrder =
         new Order(
@@ -346,7 +358,7 @@ public class DomainAuditRegressionTest {
                 BASE_TIME,
                 "OK"));
 
-    assertThrows(ValidationException.class, () -> CheckInResultDto.valid(null, ""));
+    assertThrows(ValidationException.class, () -> CheckInResultDto.valid(null, "A-01"));
     assertThrows(ValidationException.class, () -> CheckInResultDto.valid("T-1", "\u3000"));
   }
 
