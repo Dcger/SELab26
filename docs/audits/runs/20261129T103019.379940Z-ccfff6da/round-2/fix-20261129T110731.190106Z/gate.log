@@ -1,0 +1,42 @@
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:javaPreCompileDebug
+> Task :app:generateDebugResValues
+> Task :app:checkDebugAarMetadata
+> Task :app:mapDebugSourceSetPaths
+> Task :app:generateDebugResources
+> Task :app:packageDebugResources
+> Task :app:createDebugCompatibleScreenManifests
+> Task :app:extractDeepLinksDebug
+> Task :app:parseDebugLocalResources
+> Task :app:mergeDebugResources
+> Task :app:processDebugMainManifest
+> Task :app:processDebugManifest
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest
+> Task :app:processDebugUnitTestJavaRes NO-SOURCE
+> Task :app:processDebugManifestForPackage
+
+> Task :app:checkstyle
+[ant:checkstyle] [ERROR] /home/dcger/CourseProj/软件工程/01/app/src/main/java/com/courseproj/ticketing/infra/db/PersistenceMutationGuards.java:11:8: Unused import - com.courseproj.ticketing.model.EventStatus. [UnusedImports]
+[ant:checkstyle] [ERROR] /home/dcger/CourseProj/软件工程/01/app/src/test/java/com/courseproj/ticketing/infra/EntityMapperAndIntegrityTest.java:230:3: Method verifyOrderTicketAndWaitlistRoundTrips length is 84 lines (max allowed is 80). [MethodLength]
+
+> Task :app:processDebugResources
+> Task :app:checkstyle FAILED
+> Task :app:compileDebugJavaWithJavac
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':app:checkstyle'.
+> A failure occurred while executing org.gradle.api.plugins.quality.internal.CheckstyleAction
+   > Checkstyle rule violations were found. See the report at: file:///home/dcger/CourseProj/%E8%BD%AF%E4%BB%B6%E5%B7%A5%E7%A8%8B/01/app/build/reports/checkstyle/checkstyle.html
+     Checkstyle files with violations: 2
+     Checkstyle violations by severity: [error:2]
+
+
+* Try:
+> Run with --scan to get full insights.
+
+BUILD FAILED in 17s
+17 actionable tasks: 17 executed

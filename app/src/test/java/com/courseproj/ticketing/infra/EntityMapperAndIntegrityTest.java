@@ -244,10 +244,17 @@ public class EntityMapperAndIntegrityTest {
                   .expiresAt(BASE.plusMinutes(15))
                   .transactionId(txn)
                   .build());
-      Order restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
+      OrderEntity entity = EntityMappers.toEntity(original);
+      assertEquals("2026-12-01T10:00:00.123456789", entity.getPayment().getCreatedAt());
+      Order restored = EntityMappers.toDomain(entity);
+      assertEquals(original.getUserId(), restored.getUserId());
+      assertEquals(original.getEventId(), restored.getEventId());
+      assertEquals(original.getMode(), restored.getMode());
+      assertEquals(original.getAmount(), restored.getAmount());
       assertEquals(original.getStatus(), restored.getStatus());
       assertEquals(original.getTransactionId(), restored.getTransactionId());
       assertEquals(original.getCreatedAt(), restored.getCreatedAt());
+      assertEquals(original.getExpiresAt(), restored.getExpiresAt());
     }
 
     for (TicketStatus status : TicketStatus.values()) {
@@ -273,8 +280,30 @@ public class EntityMapperAndIntegrityTest {
       assertEquals(original.getStatus(), restored.getStatus());
       assertEquals(original.getSeatNumber(), restored.getSeatNumber());
       assertEquals(original.getQrCode(), restored.getQrCode());
+      assertEquals(original.getPaidAmount(), restored.getPaidAmount());
       assertEquals(original.getPurchaseTime(), restored.getPurchaseTime());
     }
+
+    Ticket seatlessRefunded =
+        Ticket.rehydrate(
+            Ticket.PersistedState.builder()
+                .ticketId("T-REFUNDED-WAITLIST")
+                .orderId("O-WL")
+                .eventId("E-1")
+                .userId("U-1")
+                .seatNumber(null)
+                .qrCode(null)
+                .purchaseTime(LocalDateTime.of(2026, 12, 1, 10, 0))
+                .paidAmount(Money.of("88.50"))
+                .status(TicketStatus.REFUNDED)
+                .build());
+    TicketEntity seatlessEntity = EntityMappers.toEntity(seatlessRefunded);
+    assertEquals("2026-12-01T10:00:00.000000000", seatlessEntity.getCredential().getPurchaseTime());
+    Ticket restoredSeatless = EntityMappers.toDomain(seatlessEntity);
+    assertEquals(TicketStatus.REFUNDED, restoredSeatless.getStatus());
+    assertEquals(null, restoredSeatless.getSeatNumber());
+    assertEquals(null, restoredSeatless.getQrCode());
+    assertEquals(Money.of("88.50"), restoredSeatless.getPaidAmount());
 
     for (WaitlistStatus wlStatus : WaitlistStatus.values()) {
       WaitlistEntry original =

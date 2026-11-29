@@ -248,8 +248,10 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
       }
       Money nextBalance = computeBalanceAfterRefund(existing, checkedRefund);
       String effectiveTxn =
-          existing.transactionId != null ? existing.transactionId : "SETTLED-" + cleanOrderId;
-      orderIdByTransactionId.putIfAbsent(effectiveTxn, cleanOrderId);
+          existing.transactionId != null
+              ? existing.transactionId
+              : allocateSyntheticTransactionId(cleanOrderId);
+      orderIdByTransactionId.put(effectiveTxn, cleanOrderId);
       sessions.put(
           cleanOrderId,
           new EscrowSessionSnapshot(
@@ -357,6 +359,23 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
       return Optional.ofNullable(sessions.get(cleanOrderId));
     } finally {
       lock.unlock();
+    }
+  }
+
+  private String allocateSyntheticTransactionId(String cleanOrderId) {
+    String baseCandidate = "SETTLED-" + cleanOrderId;
+    String owner = orderIdByTransactionId.get(baseCandidate);
+    if (owner == null || owner.equals(cleanOrderId)) {
+      return baseCandidate;
+    }
+    int suffix = 1;
+    while (true) {
+      String numbered = baseCandidate + "-" + suffix;
+      String numberedOwner = orderIdByTransactionId.get(numbered);
+      if (numberedOwner == null || numberedOwner.equals(cleanOrderId)) {
+        return numbered;
+      }
+      suffix++;
     }
   }
 
