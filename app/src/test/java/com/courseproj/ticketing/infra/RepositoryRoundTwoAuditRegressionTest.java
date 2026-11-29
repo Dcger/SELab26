@@ -396,7 +396,7 @@ public class RepositoryRoundTwoAuditRegressionTest {
             "L-50MS",
             "U-ORG-1",
             UserRole.ORGANIZER,
-            AuditAction.EVENT_PUBLISH,
+            AuditAction.EVENT_SUBMIT,
             "E-GUARD",
             NOW.plusNanos(50_000_000L),
             "B");
