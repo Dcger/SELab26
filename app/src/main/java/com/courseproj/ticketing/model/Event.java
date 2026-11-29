@@ -1,9 +1,10 @@
 package com.courseproj.ticketing.model;
 
-import static com.courseproj.ticketing.model.DomainPreconditions.requireHttpsEndpoint;
+import static com.courseproj.ticketing.model.DomainPreconditions.checkedAddExact;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 import static com.courseproj.ticketing.model.DomainPreconditions.requirePositive;
+import static com.courseproj.ticketing.model.DomainPreconditions.validateConfiguredEventCore;
 import static com.courseproj.ticketing.model.DomainPreconditions.validateFeeRates;
 
 import com.courseproj.ticketing.dto.EventDraftCommand;
@@ -15,8 +16,8 @@ import java.time.LocalDateTime;
 import java.util.Objects;
 
 /**
- * Core event aggregate root managing capacity, reservation counters, status, delay count, and
- * immutable rate snapshots.
+ * Core event aggregate root managing capacity, reservation counters, status, delay count,
+ * point-in-time accrued penalties, and immutable rate snapshots.
  */
 public class Event {
   private final String eventId;
@@ -31,6 +32,8 @@ public class Event {
   private EventStatus status;
   private int eventDelayCount;
   private int canceledSoldCount;
+  private boolean canceledFromPublished;
+  private Money accruedPenalty;
   private boolean requireRealName;
   private String thirdPartyAuthApi;
   private BigDecimal commissionRateSnapshot;
@@ -39,7 +42,7 @@ public class Event {
   private EventDetail detail;
 
   /**
-   * Creates an unconfigured event aggregate in DRAFT state with zero counters.
+   * Creates an unconfigured event aggregate in DRAFT state with zero counters and zero penalties.
    *
    * @param eventId globally unique event identifier
    * @param organizerId owning organizer identifier
@@ -51,6 +54,7 @@ public class Event {
     this.title = requireNonBlank(title, "title");
     this.price = Money.ZERO;
     this.status = EventStatus.DRAFT;
+    this.accruedPenalty = Money.ZERO;
     this.thirdPartyAuthApi = "";
     this.commissionRateSnapshot = DomainConstants.DEFAULT_COMMISSION_RATE;
     this.delayPenaltyRateSnapshot = DomainConstants.DEFAULT_DELAY_PENALTY_RATE;
@@ -70,6 +74,8 @@ public class Event {
     this.status = snapshot.getStatus();
     this.eventDelayCount = snapshot.getEventDelayCount();
     this.canceledSoldCount = snapshot.getCanceledSoldCount();
+    this.canceledFromPublished = snapshot.isCanceledFromPublished();
+    this.accruedPenalty = snapshot.getAccruedPenalty();
     this.requireRealName = snapshot.isRequireRealName();
     this.thirdPartyAuthApi = snapshot.getThirdPartyAuthApi();
     this.commissionRateSnapshot = snapshot.getCommissionRateSnapshot();
@@ -86,6 +92,37 @@ public class Event {
    */
   public static Event rehydrate(EventSnapshot snapshot) {
     return new Event(requireNonNull(snapshot, "snapshot"));
+  }
+
+  /**
+   * Exports this {@link Event} into an immutable, validated {@link EventSnapshot} for persistence.
+   *
+   * @return validated EventSnapshot
+   */
+  public EventSnapshot toSnapshot() {
+    return EventSnapshot.builder()
+        .eventId(this.eventId)
+        .organizerId(this.organizerId)
+        .title(this.title)
+        .eventTime(this.eventTime)
+        .saleStartTime(this.saleStartTime)
+        .price(this.price)
+        .maxCapacity(this.maxCapacity)
+        .soldCount(this.soldCount)
+        .reservedCount(this.reservedCount)
+        .status(this.status)
+        .eventDelayCount(this.eventDelayCount)
+        .canceledSoldCount(this.canceledSoldCount)
+        .canceledFromPublished(this.canceledFromPublished)
+        .accruedPenalty(this.accruedPenalty)
+        .requireRealName(this.requireRealName)
+        .thirdPartyAuthApi(this.thirdPartyAuthApi)
+        .rateSnapshots(
+            this.commissionRateSnapshot,
+            this.delayPenaltyRateSnapshot,
+            this.cancelPenaltyRateSnapshot)
+        .detail(this.detail)
+        .build();
   }
 
   /**
@@ -116,7 +153,7 @@ public class Event {
 
   /**
    * Validates and locks platform commission and penalty rate snapshots onto a DRAFT or REJECTED
-   * event prior to review submission. Published/submitted events reject snapshot overwrites.
+   * event. Submitted/published events strictly reject snapshot overwrites.
    *
    * @param commissionRate platform commission ratio in [0, 1)
    * @param delayPenaltyRate delay penalty ratio in [0, 1)
@@ -137,25 +174,43 @@ public class Event {
   }
 
   /**
-   * Atomically locks the active platform rule snapshots and transitions a DRAFT or REJECTED event
-   * into {@link EventStatus#PENDING_REVIEW} (REQ-021 / Corner Case #14).
+   * Sole mandatory entry point for both initial submission and post-rejection resubmission into
+   * {@link EventStatus#PENDING_REVIEW} (REQ-021 / Corner Case #14). Validates status, event
+   * configuration, and active rule rates completely BEFORE mutating snapshots or status.
    *
    * @param activeRule current global platform rule
    */
   public void submitForReview(PlatformRule activeRule) {
     requireNonNull(activeRule, "activeRule");
-    lockRateSnapshots(
-        activeRule.getCommissionRate(),
-        activeRule.getDelayPenaltyRate(),
-        activeRule.getCancelPenaltyRate());
-    transitStatus(EventStatus.PENDING_REVIEW);
+    if (!canTransitTo(EventStatus.PENDING_REVIEW)) {
+      throw new InvalidStateTransitionException(
+          "Cannot submit event for review from status " + this.status);
+    }
+    BigDecimal commission = activeRule.getCommissionRate();
+    BigDecimal delayRate = activeRule.getDelayPenaltyRate();
+    BigDecimal cancelRate = activeRule.getCancelPenaltyRate();
+    validateFeeRates(commission, delayRate, cancelRate);
+    validateConfiguredEventCore(
+        this.eventTime,
+        this.saleStartTime,
+        this.price,
+        this.maxCapacity,
+        this.requireRealName,
+        this.thirdPartyAuthApi,
+        this.detail);
+    this.commissionRateSnapshot = commission;
+    this.delayPenaltyRateSnapshot = delayRate;
+    this.cancelPenaltyRateSnapshot = cancelRate;
+    this.status = EventStatus.PENDING_REVIEW;
   }
 
   /**
-   * Evaluates whether transitioning from current EventStatus to target is legal (REQ-021).
+   * Evaluates whether transitioning from current EventStatus to target is legal in the lifecycle
+   * state graph (REQ-021). Note: entering {@code PENDING_REVIEW} requires calling
+   * {@link #submitForReview(PlatformRule)}.
    *
    * @param target desired target status
-   * @return true if allowed
+   * @return true if allowed in state graph
    */
   public boolean canTransitTo(EventStatus target) {
     if (target == null || target == this.status) {
@@ -176,40 +231,45 @@ public class Event {
   }
 
   /**
-   * Transitions event status after validating lifecycle rules and draft completeness.
-   * Captures {@code canceledSoldCount} when canceling a PUBLISHED event.
+   * Transitions event status after validating lifecycle rules. Direct transitions to
+   * {@link EventStatus#PENDING_REVIEW} are rejected in favor of {@link #submitForReview} so current
+   * platform rates are always locked on submission/resubmission. Canceling a PUBLISHED event
+   * captures {@code canceledSoldCount} and accrues cancellation breach penalty; withdrawing an
+   * unpublished draft/rejected event incurs zero breach penalty.
    *
    * @param target desired target status
-   * @throws InvalidStateTransitionException if illegal transition
    */
   public void transitStatus(EventStatus target) {
     if (!canTransitTo(target)) {
       throw new InvalidStateTransitionException(
           "Illegal event state transition from " + this.status + " to " + target);
     }
-    if (target == EventStatus.PENDING_REVIEW || target == EventStatus.PUBLISHED) {
+    if (target == EventStatus.PENDING_REVIEW) {
+      throw new RuleViolationException(
+          "Use submitForReview(activeRule) to enter PENDING_REVIEW and lock current rates");
+    }
+    if (target == EventStatus.PUBLISHED) {
       assertConfiguredInvariants();
     }
     if (target == EventStatus.CANCELED && this.status == EventStatus.PUBLISHED) {
+      Money cancelFee = computeSingleCancellationPenalty();
+      Money updatedPenalty = this.accruedPenalty.add(cancelFee);
       this.canceledSoldCount = this.soldCount;
+      this.canceledFromPublished = true;
+      this.accruedPenalty = updatedPenalty;
     }
     this.status = target;
   }
 
   private void assertConfiguredInvariants() {
-    requireNonNull(this.eventTime, "eventTime");
-    requireNonNull(this.saleStartTime, "saleStartTime");
-    if (!this.saleStartTime.isBefore(this.eventTime)) {
-      throw new ValidationException("saleStartTime must be strictly before eventTime");
-    }
-    if (this.price == null || !this.price.isPositive()) {
-      throw new ValidationException("Ticket price must be strictly positive");
-    }
-    requirePositive(this.maxCapacity, "maxCapacity");
-    if (this.requireRealName) {
-      requireHttpsEndpoint(this.thirdPartyAuthApi, "thirdPartyAuthApi");
-    }
-    requireNonNull(this.detail, "detail").validateContent();
+    validateConfiguredEventCore(
+        this.eventTime,
+        this.saleStartTime,
+        this.price,
+        this.maxCapacity,
+        this.requireRealName,
+        this.thirdPartyAuthApi,
+        this.detail);
     validateFeeRates(
         this.commissionRateSnapshot,
         this.delayPenaltyRateSnapshot,
@@ -217,8 +277,9 @@ public class Event {
   }
 
   /**
-   * Postpones a PUBLISHED event to a future start time without altering price, incrementing this
-   * event's delay count (REQ-009).
+   * Atomically postpones a PUBLISHED event to a future start time, incrementing delay count and
+   * accruing the point-in-time delay penalty (so subsequent free venue expansion does not
+   * retroactively inflate past penalties, REQ-009 / REQ-011).
    *
    * @param newEventTime new future start timestamp
    * @param now current reference timestamp
@@ -237,8 +298,12 @@ public class Event {
     if (!newEventTime.isAfter(this.eventTime)) {
       throw new ValidationException("Postponed eventTime must be later than original eventTime");
     }
+    int nextDelayCount = checkedAddExact(this.eventDelayCount, 1, "eventDelayCount");
+    Money delayFee = computeSingleDelayPenalty();
+    Money updatedPenalty = this.accruedPenalty.add(delayFee);
     this.eventTime = newEventTime;
-    this.eventDelayCount = Math.addExact(this.eventDelayCount, 1);
+    this.eventDelayCount = nextDelayCount;
+    this.accruedPenalty = updatedPenalty;
   }
 
   /**
@@ -249,7 +314,7 @@ public class Event {
   public void expandMaxCapacity(int additionalSeats) {
     assertPublishedForStockAllocation("expand capacity");
     requirePositive(additionalSeats, "additionalSeats");
-    this.maxCapacity = Math.addExact(this.maxCapacity, additionalSeats);
+    this.maxCapacity = checkedAddExact(this.maxCapacity, additionalSeats, "maxCapacity");
   }
 
   /**
@@ -260,15 +325,20 @@ public class Event {
     if (availableStock() <= 0) {
       throw new RuleViolationException("No available stock to reserve");
     }
-    this.reservedCount = Math.addExact(this.reservedCount, 1);
+    this.reservedCount = checkedAddExact(this.reservedCount, 1, "reservedCount");
   }
 
   /**
-   * Releases 1 reserved seat when a PENDING BUY order expires or closes on a PUBLISHED or CANCELED
-   * event.
+   * Releases 1 reserved seat when a PENDING BUY order expires or closes across PUBLISHED,
+   * CANCELED, or FINISHED states (ensuring late timeout sweeps after event completion succeed).
    */
   public void releaseOneReservedSeat() {
-    assertPublishedOrCanceledForRelease("release reserved seat");
+    if (this.status != EventStatus.PUBLISHED
+        && this.status != EventStatus.CANCELED
+        && this.status != EventStatus.FINISHED) {
+      throw new InvalidStateTransitionException(
+          "Cannot release reserved seat when event status is " + this.status);
+    }
     if (this.reservedCount <= 0) {
       throw new RuleViolationException("No reserved seats to release");
     }
@@ -284,8 +354,9 @@ public class Event {
     if (this.reservedCount <= 0) {
       throw new RuleViolationException("No reserved seat available to confirm sold");
     }
+    int nextSold = checkedAddExact(this.soldCount, 1, "soldCount");
     this.reservedCount = this.reservedCount - 1;
-    this.soldCount = Math.addExact(this.soldCount, 1);
+    this.soldCount = nextSold;
   }
 
   /**
@@ -297,14 +368,17 @@ public class Event {
     if (availableStock() <= 0) {
       throw new RuleViolationException("No available stock for waitlist fulfillment");
     }
-    this.soldCount = Math.addExact(this.soldCount, 1);
+    this.soldCount = checkedAddExact(this.soldCount, 1, "soldCount");
   }
 
   /**
    * Releases 1 sold seat upon ticket refund or event cancellation.
    */
   public void releaseOneSoldSeat() {
-    assertPublishedOrCanceledForRelease("release sold seat");
+    if (this.status != EventStatus.PUBLISHED && this.status != EventStatus.CANCELED) {
+      throw new InvalidStateTransitionException(
+          "Cannot release sold seat when event status is " + this.status);
+    }
     if (this.soldCount <= 0) {
       throw new RuleViolationException("No sold seats to release");
     }
@@ -313,13 +387,6 @@ public class Event {
 
   private void assertPublishedForStockAllocation(String operation) {
     if (this.status != EventStatus.PUBLISHED) {
-      throw new InvalidStateTransitionException(
-          "Cannot " + operation + " when event status is " + this.status);
-    }
-  }
-
-  private void assertPublishedOrCanceledForRelease(String operation) {
-    if (this.status != EventStatus.PUBLISHED && this.status != EventStatus.CANCELED) {
       throw new InvalidStateTransitionException(
           "Cannot " + operation + " when event status is " + this.status);
     }
@@ -376,8 +443,7 @@ public class Event {
   }
 
   /**
-   * Computes the contractual target ticket pool ({@code price * maxCapacity}) used as the breach
-   * penalty base so cancellation penalty remains deterministic even after 100% buyer refunds.
+   * Computes the current contractual target ticket pool ({@code price * maxCapacity}).
    *
    * @return total target ticket value
    */
@@ -386,20 +452,44 @@ public class Event {
   }
 
   /**
-   * Computes cumulative breach penalty owed by the organizer from locked snapshots across all
-   * postponements and/or final cancellation (REQ-009 / REQ-010 / REQ-014 / Corner Case #8).
+   * Computes a single postponement breach penalty at the current capacity. When
+   * {@code delayPenaltyRateSnapshot > 0}, enforces a minimum 0.01 yuan floor so micro-priced
+   * events still record a positive breach fee.
    *
-   * @return total penalty Money
+   * @return single delay penalty Money
+   */
+  public Money computeSingleDelayPenalty() {
+    if (this.delayPenaltyRateSnapshot.compareTo(BigDecimal.ZERO) == 0) {
+      return Money.ZERO;
+    }
+    Money raw = calculateTargetTicketPool().multiplyRate(this.delayPenaltyRateSnapshot);
+    return raw.isPositive() ? raw : DomainConstants.MINIMUM_CURRENCY_UNIT;
+  }
+
+  /**
+   * Computes a published-event cancellation breach penalty at the current capacity, guaranteeing
+   * the resulting currency amount is strictly greater than {@link #computeSingleDelayPenalty()}
+   * even on micro-priced pools (REQ-010).
+   *
+   * @return cancellation penalty Money strictly exceeding single delay penalty
+   */
+  public Money computeSingleCancellationPenalty() {
+    Money singleDelay = computeSingleDelayPenalty();
+    Money rawCancel = calculateTargetTicketPool().multiplyRate(this.cancelPenaltyRateSnapshot);
+    if (rawCancel.compareTo(singleDelay) > 0) {
+      return rawCancel;
+    }
+    return singleDelay.add(DomainConstants.MINIMUM_CURRENCY_UNIT);
+  }
+
+  /**
+   * Returns cumulative breach penalties accrued across published postponements and published
+   * cancellation (zero for unpublished draft withdrawals, unaffected by later free expansions).
+   *
+   * @return accrued breach penalty Money
    */
   public Money calculateTriggeredPenalty() {
-    Money pool = calculateTargetTicketPool();
-    Money delayPenalty =
-        pool.multiplyRate(this.delayPenaltyRateSnapshot).multiplyCount(this.eventDelayCount);
-    if (this.status == EventStatus.CANCELED) {
-      Money cancelPenalty = pool.multiplyRate(this.cancelPenaltyRateSnapshot);
-      return delayPenalty.add(cancelPenalty);
-    }
-    return delayPenalty;
+    return this.accruedPenalty;
   }
 
   public String getEventId() {
@@ -452,6 +542,10 @@ public class Event {
 
   public int getCanceledSoldCount() {
     return canceledSoldCount;
+  }
+
+  public boolean isCanceledFromPublished() {
+    return canceledFromPublished;
   }
 
   public boolean isRequireRealName() {

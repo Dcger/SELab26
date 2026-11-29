@@ -1,20 +1,21 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.normalizeHttpsEndpoint;
 import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
-import static com.courseproj.ticketing.model.DomainPreconditions.requireHttpsEndpoint;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNegative;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
-import static com.courseproj.ticketing.model.DomainPreconditions.requirePositive;
+import static com.courseproj.ticketing.model.DomainPreconditions.validateConfiguredEventCore;
 import static com.courseproj.ticketing.model.DomainPreconditions.validateFeeRates;
 
 import com.courseproj.ticketing.exception.ValidationException;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.Objects;
 
 /**
  * Validated immutable persistence snapshot for atomically rehydrating an {@link Event} without
- * temporal coupling or 32-bit integer addition overflow.
+ * temporal coupling, cross-status dirty counters, or 32-bit integer addition overflow.
  */
 public final class EventSnapshot {
   private final String eventId;
@@ -29,6 +30,8 @@ public final class EventSnapshot {
   private final EventStatus status;
   private final int eventDelayCount;
   private final int canceledSoldCount;
+  private final boolean canceledFromPublished;
+  private final Money accruedPenalty;
   private final boolean requireRealName;
   private final String thirdPartyAuthApi;
   private final BigDecimal commissionRateSnapshot;
@@ -41,6 +44,14 @@ public final class EventSnapshot {
     this.organizerId = requireNonBlank(builder.organizerId, "organizerId");
     this.title = requireNonBlank(builder.title, "title");
     this.status = requireNonNull(builder.status, "status");
+    this.price = builder.price == null ? Money.ZERO : builder.price;
+    if (this.price.isNegative()) {
+      throw new ValidationException("Persisted event price must not be negative");
+    }
+    this.accruedPenalty = builder.accruedPenalty == null ? Money.ZERO : builder.accruedPenalty;
+    if (this.accruedPenalty.isNegative()) {
+      throw new ValidationException("Persisted accruedPenalty must not be negative");
+    }
     this.maxCapacity = requireNonNegative(builder.maxCapacity, "maxCapacity");
     this.soldCount = requireNonNegative(builder.soldCount, "soldCount");
     this.reservedCount = requireNonNegative(builder.reservedCount, "reservedCount");
@@ -53,6 +64,7 @@ public final class EventSnapshot {
     if (this.canceledSoldCount > this.maxCapacity) {
       throw new ValidationException("Persisted canceledSoldCount exceeds maxCapacity");
     }
+    this.canceledFromPublished = builder.canceledFromPublished;
     validateFeeRates(
         builder.commissionRateSnapshot,
         builder.delayPenaltyRateSnapshot,
@@ -62,31 +74,81 @@ public final class EventSnapshot {
     this.cancelPenaltyRateSnapshot = builder.cancelPenaltyRateSnapshot;
     this.eventTime = builder.eventTime;
     this.saleStartTime = builder.saleStartTime;
-    this.price = builder.price == null ? Money.ZERO : builder.price;
     this.requireRealName = builder.requireRealName;
-    String rawAuth = optionalTrimmed(builder.thirdPartyAuthApi);
-    if (this.requireRealName) {
-      this.thirdPartyAuthApi = requireHttpsEndpoint(rawAuth, "thirdPartyAuthApi");
-    } else {
-      this.thirdPartyAuthApi = rawAuth.isEmpty() ? "" : requireHttpsEndpoint(rawAuth, "authApi");
-    }
+    this.thirdPartyAuthApi =
+        normalizeHttpsEndpoint(
+            builder.thirdPartyAuthApi, this.requireRealName, "thirdPartyAuthApi");
     this.detail = builder.detail;
-    if (this.status != EventStatus.DRAFT || this.maxCapacity > 0) {
-      verifyConfiguredState();
+    verifyCrossStatusInvariants(optionalTrimmed(builder.thirdPartyAuthApi));
+  }
+
+  private void verifyCrossStatusInvariants(String rawAuthInput) {
+    if (isNeverPublishedState()) {
+      verifyZeroPublishedActivity();
+    }
+    if (this.status == EventStatus.PUBLISHED || this.status == EventStatus.FINISHED) {
+      verifyNoCancellationMarkers();
+    }
+    if (this.eventDelayCount == 0 && !this.canceledFromPublished && !this.accruedPenalty.isZero()) {
+      throw new ValidationException(
+          "accruedPenalty must be zero when event was neither delayed nor canceled after publish");
+    }
+    if (requiresFullConfiguration(rawAuthInput)) {
+      validateConfiguredEventCore(
+          this.eventTime,
+          this.saleStartTime,
+          this.price,
+          this.maxCapacity,
+          this.requireRealName,
+          this.thirdPartyAuthApi,
+          this.detail);
     }
   }
 
-  private void verifyConfiguredState() {
-    requirePositive(this.maxCapacity, "maxCapacity");
-    requireNonNull(this.eventTime, "eventTime");
-    requireNonNull(this.saleStartTime, "saleStartTime");
-    if (!this.saleStartTime.isBefore(this.eventTime)) {
-      throw new ValidationException("Persisted saleStartTime must be strictly before eventTime");
+  private boolean isNeverPublishedState() {
+    return this.status == EventStatus.DRAFT
+        || this.status == EventStatus.PENDING_REVIEW
+        || this.status == EventStatus.REJECTED
+        || (this.status == EventStatus.CANCELED && !this.canceledFromPublished);
+  }
+
+  private void verifyZeroPublishedActivity() {
+    boolean hasCounters =
+        this.soldCount != 0
+            || this.reservedCount != 0
+            || this.eventDelayCount != 0
+            || this.canceledSoldCount != 0;
+    if (hasCounters || this.canceledFromPublished || !this.accruedPenalty.isZero()) {
+      throw new ValidationException(
+          "Unpublished event in status "
+              + this.status
+              + " cannot carry sold/reserved/delay/cancellation counters or penalties");
     }
-    if (!this.price.isPositive()) {
-      throw new ValidationException("Persisted price must be strictly positive");
+  }
+
+  private void verifyNoCancellationMarkers() {
+    if (this.canceledSoldCount != 0 || this.canceledFromPublished) {
+      throw new ValidationException(
+          "Non-canceled event in status " + this.status + " cannot carry cancellation markers");
     }
-    requireNonNull(this.detail, "detail").validateContent();
+  }
+
+  private boolean requiresFullConfiguration(String rawAuthInput) {
+    if (this.status != EventStatus.DRAFT && this.status != EventStatus.CANCELED) {
+      return true;
+    }
+    return this.canceledFromPublished || hasAnyConfiguredAttribute(rawAuthInput);
+  }
+
+  private boolean hasAnyConfiguredAttribute(String rawAuthInput) {
+    boolean hasScheduleOrDetail =
+        this.eventTime != null || this.saleStartTime != null || this.detail != null;
+    boolean hasPricingOrAuth =
+        this.maxCapacity > 0
+            || !this.price.isZero()
+            || this.requireRealName
+            || !rawAuthInput.isEmpty();
+    return hasScheduleOrDetail || hasPricingOrAuth;
   }
 
   /**
@@ -146,6 +208,14 @@ public final class EventSnapshot {
     return canceledSoldCount;
   }
 
+  public boolean isCanceledFromPublished() {
+    return canceledFromPublished;
+  }
+
+  public Money getAccruedPenalty() {
+    return accruedPenalty;
+  }
+
   public boolean isRequireRealName() {
     return requireRealName;
   }
@@ -170,6 +240,71 @@ public final class EventSnapshot {
     return detail;
   }
 
+  @Override
+  public boolean equals(Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    if (!(obj instanceof EventSnapshot other)) {
+      return false;
+    }
+    return hasSameMetadata(other) && hasSameCounters(other) && hasSameRatesAndDetail(other);
+  }
+
+  private boolean hasSameMetadata(EventSnapshot other) {
+    return Objects.equals(this.eventId, other.eventId)
+        && Objects.equals(this.organizerId, other.organizerId)
+        && Objects.equals(this.title, other.title)
+        && Objects.equals(this.eventTime, other.eventTime)
+        && Objects.equals(this.saleStartTime, other.saleStartTime)
+        && Objects.equals(this.price, other.price)
+        && this.status == other.status;
+  }
+
+  private boolean hasSameCounters(EventSnapshot other) {
+    return this.maxCapacity == other.maxCapacity
+        && this.soldCount == other.soldCount
+        && this.reservedCount == other.reservedCount
+        && this.eventDelayCount == other.eventDelayCount
+        && this.canceledSoldCount == other.canceledSoldCount
+        && this.canceledFromPublished == other.canceledFromPublished
+        && Objects.equals(this.accruedPenalty, other.accruedPenalty);
+  }
+
+  private boolean hasSameRatesAndDetail(EventSnapshot other) {
+    return this.requireRealName == other.requireRealName
+        && Objects.equals(this.thirdPartyAuthApi, other.thirdPartyAuthApi)
+        && this.commissionRateSnapshot.compareTo(other.commissionRateSnapshot) == 0
+        && this.delayPenaltyRateSnapshot.compareTo(other.delayPenaltyRateSnapshot) == 0
+        && this.cancelPenaltyRateSnapshot.compareTo(other.cancelPenaltyRateSnapshot) == 0
+        && Objects.equals(this.detail, other.detail);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(
+        eventId,
+        organizerId,
+        title,
+        eventTime,
+        saleStartTime,
+        price,
+        maxCapacity,
+        soldCount,
+        reservedCount,
+        status,
+        eventDelayCount,
+        canceledSoldCount,
+        canceledFromPublished,
+        accruedPenalty,
+        requireRealName,
+        thirdPartyAuthApi,
+        commissionRateSnapshot.stripTrailingZeros(),
+        delayPenaltyRateSnapshot.stripTrailingZeros(),
+        cancelPenaltyRateSnapshot.stripTrailingZeros(),
+        detail);
+  }
+
   /** Fluent builder for {@link EventSnapshot}. */
   public static final class Builder {
     private String eventId;
@@ -184,6 +319,8 @@ public final class EventSnapshot {
     private EventStatus status = EventStatus.DRAFT;
     private int eventDelayCount;
     private int canceledSoldCount;
+    private boolean canceledFromPublished;
+    private Money accruedPenalty = Money.ZERO;
     private boolean requireRealName;
     private String thirdPartyAuthApi = "";
     private BigDecimal commissionRateSnapshot = DomainConstants.DEFAULT_COMMISSION_RATE;
@@ -250,6 +387,16 @@ public final class EventSnapshot {
 
     public Builder canceledSoldCount(int value) {
       this.canceledSoldCount = value;
+      return this;
+    }
+
+    public Builder canceledFromPublished(boolean value) {
+      this.canceledFromPublished = value;
+      return this;
+    }
+
+    public Builder accruedPenalty(Money value) {
+      this.accruedPenalty = value;
       return this;
     }
 

@@ -1,5 +1,6 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.checkedAddExact;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNegative;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 
@@ -41,7 +42,7 @@ public class Organizer extends UserAccount {
    * Increments the organizer delay counter by one upon postponing a published event.
    */
   public void recordDelay() {
-    this.delayCount = Math.addExact(this.delayCount, 1);
+    this.delayCount = checkedAddExact(this.delayCount, 1, "organizer.delayCount");
   }
 
   /**

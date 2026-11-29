@@ -6,6 +6,7 @@ import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.model.AuditAction;
 import com.courseproj.ticketing.model.AuditLog;
 import java.time.LocalDateTime;
+import java.util.Objects;
 
 /**
  * Multi-condition query filter for platform administrator audit log inspection (REQ-016).
@@ -84,5 +85,24 @@ public final class AuditLogFilter {
 
   public AuditAction getActionType() {
     return actionType;
+  }
+
+  @Override
+  public boolean equals(Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    if (!(obj instanceof AuditLogFilter other)) {
+      return false;
+    }
+    return Objects.equals(this.fromTime, other.fromTime)
+        && Objects.equals(this.toTime, other.toTime)
+        && Objects.equals(this.operatorId, other.operatorId)
+        && this.actionType == other.actionType;
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(fromTime, toTime, operatorId, actionType);
   }
 }

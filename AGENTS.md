@@ -198,27 +198,3 @@ adb shell am start -n com.courseproj.ticketing/.ui.auth.MainActivity
 
 6. 每次审计、额度跳过和修复都由脚本在当前分支单独提交到本地 Git。fix 只选择本轮负责的完整文件；同一文件混有其他人的改动时先分离批次。无须修改代码时使用 `--no-change` 取代 `--files`，仍提交处置依据。使用 `git log --all --fixed-strings --grep=<运行编号>` 查询该批历史。
 7. agy 和 Codex 均以非交互全权限运行，起始目录为审计快照的临时副本。默认每次调用最多等待 1800 秒（可设 `AUDIT_TIMEOUT_SECONDS`）。仅在 Astra 的 CLI 明确返回额度耗尽时记录跳过并继续；认证、网络、普通限流及其他错误留下失败提交，排除故障后重试。
-
----
-
-## 6. 编码防坑铁律（M1 审计经验沉淀）
-
-后续 `M2` ~ `M7` 开发与自审必须逐条对照以下从 `M1` 审计中提炼的实战教训：
-
-1. **校验收口与反参数膨胀（杜绝重复代码异味）**：
-   - 严禁在各实体、DTO 或 Service 中重复手写私有 `requireNonBlank`、散乱判空或复制粘贴同一组业务校验；所有通用前置检查统一收口至 `DomainPreconditions`，复合输入直接复用已校验的 Command/Rule 对象。
-   - 禁止卡着 Checkstyle 8 参数上限编写构造器或方法；参数超过 6 个时，一律使用 `Builder`、受控静态工厂或 `*Snapshot` 载体。
-2. **失败原子性（Failure Atomicity）与无时序耦合反序列化**：
-   - 多字段变更方法必须遵循**“先校验状态守卫与防覆写条件 $\rightarrow$ 将全部入参校验至局部变量 $\rightarrow$ 最后一次性写入字段”**的顺序，严禁抛异常前发生半截字段写入。
-   - `M2` 持久化水合（Rehydration）严禁依赖多次 `setter` 的调用先后顺序，必须通过一次性校验完整不变式的 `*Snapshot` / `rehydrate(...)` 工厂原子还原对象。
-3. **防范整数溢出、标准库默认陷阱与全角空白绕过**：
-   - 涉及容量、库存求和与上下界校验时，必须使用 `long` 求和或 `Math.addExact`（防 `Integer.MAX_VALUE` 相加回绕为负数绕过上限检查）；严禁用 `Math.max(0, ...)` 掩盖非法负库存。
-   - 字符串分隔解析一律使用 `split(delim, -1)` 并校验非空分段与非空结果集（防 `","` 或尾分隔符触发 `IndexOutOfBoundsException` / 静默放行）；向 `TreeMap` 装入外部 `Map` 前必须逐项校验非 `null` 键与合法值（防裸 `NullPointerException`），所有输入错误统一转化为 `ValidationException`。
-   - 必填文本与去重键统一使用 `DomainPreconditions.requireNonBlank` 剥离 ASCII 与 Unicode 空白（含全角空格 `U+3000`），且仅调用兼容 `minSdk = 26` 的 API；外部实名认证接口地址必须校验为带有效主机的 `https://` URI。
-4. **严守开闭区间边界、快照不可变性与统一 ID 语义**：
-   - 时间与费率单调边界须严格区分 `<` 与 `<=`（如 `saleStartTime < eventTime`、`expiresAt > createdAt`、`createdAt <= payTime < expiresAt`、越临近开演退票费率严格递增 `>`）。
-   - 已提审固化的费率快照、已支付订单的原始 `transactionId`、已发放门票的座位与二维码严禁被二次调用覆写；超时未付款 `CLOSED` 订单无延迟支付流水号严禁转为 `REFUNDED`；取消活动清退库存前须先留存违约基数快照；脱敏视图 DTO 严禁暴露硬编码默认费率的公有构造器。
-   - 全系统外键与主键统一约定：`organizerId`、`inspectorId`、`adminId` 与 `UserAccount.userId` 保持同值对齐，消除跨层归属权比对歧义；所有核心实体与值对象须完整实现 `equals`/`hashCode`。
-5. **单测深度与文档同步要求**：
-   - 模块单测不能只测主路径，必须覆盖：**完整状态转换矩阵（合法 + 全部非法逆向）**、**开闭区间相等临界值**、**畸形输入/溢出/空键反例**，并显式断言**异常失败后原对象状态零污染**。
-   - 若实现过程中精炼了方法签名或字段类型，须同步更新 `UML/*.puml` 及渲染图，杜绝设计与代码漂移。

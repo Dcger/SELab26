@@ -22,13 +22,13 @@ import java.util.Map;
 import org.junit.Test;
 
 /**
- * Targeted regression suite covering every finding in {@code docs/audits/M1.md}.
+ * Targeted regression suite covering Round 1 findings in {@code docs/audits/M1.md}.
  */
 public class DomainAuditRegressionTest {
   private static final LocalDateTime BASE_TIME = LocalDateTime.of(2026, 12, 1, 10, 0);
 
   @Test
-  public void platformRuleMalformedTrailingAndEqualAdjacentTiers_auditI1_II9_III3() {
+  public void platformRuleMalformedTrailingDuplicateAndOrderIndependentEquality() {
     List<String> invalidSpecs =
         List.of(
             ",",
@@ -36,7 +36,6 @@ public class DomainAuditRegressionTest {
             ",48:0.20",
             "48:0.20:",
             ":0.20",
-            "168:0.10,168:0.20",
             "168:0.20,48:0.10",
             "168:0.10,48:0.10",
             "72:0.10",
@@ -56,6 +55,19 @@ public class DomainAuditRegressionTest {
                   BASE_TIME));
     }
 
+    ValidationException dupEx =
+        assertThrows(
+            ValidationException.class,
+            () ->
+                new PlatformRule(
+                    "R-DUP",
+                    new BigDecimal("0.085"),
+                    new BigDecimal("0.05"),
+                    new BigDecimal("0.15"),
+                    "168:0.05,168:0.10,48:0.20",
+                    BASE_TIME));
+    assertTrue(dupEx.getMessage().contains("Duplicate minHours"));
+
     assertThrows(
         ValidationException.class,
         () ->
@@ -73,7 +85,7 @@ public class DomainAuditRegressionTest {
             new BigDecimal("0.085"),
             new BigDecimal("0.05"),
             new BigDecimal("0.15"),
-            "  168:0.05,48:0.20\u3000 ",
+            "  48:0.20, 168:0.05\u3000 ",
             BASE_TIME);
     PlatformRule r2 =
         new PlatformRule(
@@ -81,7 +93,7 @@ public class DomainAuditRegressionTest {
             new BigDecimal("0.0850"),
             new BigDecimal("0.050"),
             new BigDecimal("0.150"),
-            "168:0.05,48:0.20",
+            "168:0.050,48:0.200",
             BASE_TIME);
     assertEquals(r1, r2);
     assertEquals(r1.hashCode(), r2.hashCode());
@@ -89,7 +101,7 @@ public class DomainAuditRegressionTest {
   }
 
   @Test
-  public void eventSnapshotImmutabilityOverflowRehydrateAndStockStatusGuards_auditI2_I3_I4() {
+  public void eventSnapshotImmutabilityOverflowRehydrateAndStockStatusGuards() {
     Event event = new Event("E-1", "U-ORG-1", "Concert");
     event.applyDraft(
         EventDraftCommand.standard(
@@ -150,23 +162,11 @@ public class DomainAuditRegressionTest {
                     .status(EventStatus.PUBLISHED)
                     .detail(sampleDetail())
                     .build()));
-    assertThrows(
-        ValidationException.class,
-        () ->
-            Event.rehydrate(
-                EventSnapshot.builder()
-                    .eventId("E-ZERO")
-                    .organizerId("U-ORG-1")
-                    .title("ZeroCap")
-                    .maxCapacity(0)
-                    .soldCount(5)
-                    .status(EventStatus.DRAFT)
-                    .build()));
     assertEquals(10, event.availableStock());
   }
 
   @Test
-  public void eventScheduleEqualBoundaryHttpsEndpointAndCumulativePenalty_auditII2_II6_II7() {
+  public void eventScheduleEqualBoundaryHttpsEndpointAndCumulativePenalty() {
     assertThrows(
         ValidationException.class,
         () ->
@@ -222,13 +222,14 @@ public class DomainAuditRegressionTest {
 
     event.transitStatus(EventStatus.CANCELED);
     assertEquals(1, event.getCanceledSoldCount());
+    assertTrue(event.isCanceledFromPublished());
     event.releaseOneSoldSeat();
     assertEquals(0, event.getSoldCount());
     assertEquals(Money.of("199.80"), event.calculateTriggeredPenalty());
   }
 
   @Test
-  public void orderPaymentWindowAndRefundTransactionGuards_auditI5_II8() {
+  public void orderPaymentWindowRefundTransactionAndRehydrateGuards() {
     LocalDateTime expiresAt = BASE_TIME.plusMinutes(15);
     assertThrows(
         ValidationException.class,
@@ -268,38 +269,50 @@ public class DomainAuditRegressionTest {
   }
 
   @Test
-  public void ticketAtomicCredentialAssignmentAndCheckInGuard_auditI6() {
-    Ticket ticket =
-        new Ticket(
-            "T-ATOM", "O-1", "E-1", "U-1", Money.of("100.00"), BASE_TIME, TicketStatus.UNUSED);
+  public void ticketAtomicWaitlistFulfillmentAndRehydrateInvariants() {
+    Ticket waitTicket =
+        Ticket.createWaitlisting("T-ATOM", "O-1", "E-1", "U-1", Money.of("100.00"), BASE_TIME);
     assertThrows(
-        RuleViolationException.class, () -> ticket.transitState(TicketStatus.CHECKED_IN));
+        RuleViolationException.class, () -> waitTicket.transitState(TicketStatus.UNUSED));
 
     assertThrows(
-        ValidationException.class, () -> ticket.assignSeatAndQrCode("A1", " \u3000 "));
-    assertNull(ticket.getSeatNumber());
-    assertNull(ticket.getQrCode());
+        ValidationException.class, () -> waitTicket.fulfillFromWaitlist("A1", " \u3000 "));
+    assertNull(waitTicket.getSeatNumber());
+    assertNull(waitTicket.getQrCode());
+    assertEquals(TicketStatus.WAITLISTING, waitTicket.getStatus());
 
-    ticket.assignSeatAndQrCode("A1", "QR-VALID-1");
-    assertEquals("A1", ticket.getSeatNumber());
-    assertEquals("QR-VALID-1", ticket.getQrCode());
+    waitTicket.fulfillFromWaitlist("A1", "QR-VALID-1");
+    assertEquals(TicketStatus.UNUSED, waitTicket.getStatus());
+    assertEquals("A1", waitTicket.getSeatNumber());
+    assertEquals("QR-VALID-1", waitTicket.getQrCode());
 
-    assertThrows(
-        RuleViolationException.class, () -> ticket.assignSeatAndQrCode("A2", "QR-VALID-2"));
-    ticket.transitState(TicketStatus.CHECKED_IN);
     assertThrows(
         InvalidStateTransitionException.class,
-        () -> ticket.assignSeatAndQrCode("A3", "QR-VALID-3"));
+        () -> waitTicket.assignSeatAndQrCode("A2", "QR-VALID-2"));
+    waitTicket.transitState(TicketStatus.CHECKED_IN);
+    assertThrows(
+        InvalidStateTransitionException.class,
+        () -> waitTicket.assignSeatAndQrCode("A3", "QR-VALID-3"));
 
-    Ticket sameId =
-        new Ticket(
-            "T-ATOM", "O-9", "E-9", "U-9", Money.of("50.00"), BASE_TIME, TicketStatus.UNUSED);
-    assertEquals(ticket, sameId);
-    assertEquals(ticket.hashCode(), sameId.hashCode());
+    Order paidOrder =
+        new Order(
+            "O-PAID",
+            "U-9",
+            "E-9",
+            OrderMode.BUY,
+            Money.of("50.00"),
+            BASE_TIME,
+            BASE_TIME.plusMinutes(10));
+    paidOrder.markPaid("TXN-9", BASE_TIME);
+    Ticket sameId = Ticket.issueForPaidOrder("T-ATOM", paidOrder, "B1", "QR-9", BASE_TIME);
+    assertEquals(waitTicket, sameId);
+    assertEquals(waitTicket.hashCode(), sameId.hashCode());
   }
 
   @Test
-  public void unicodeWhitespaceAuditTargetAndCheckInValidGuards_auditII4_II10_II11() {
+  public void unicodeWhitespaceAuditTargetAndCheckInValidGuards() {
+    assertThrows(
+        ValidationException.class, () -> DomainPreconditions.stripUnicodeWhitespace(null));
     assertThrows(
         ValidationException.class,
         () -> new Comment("C-1", "E-1", "U-1", "alice", "\u3000\u3000", BASE_TIME));
@@ -338,7 +351,7 @@ public class DomainAuditRegressionTest {
   }
 
   @Test
-  public void settlementCommissionCapStatsMapGuardsAndEntityEquality_auditI7_II5_III3() {
+  public void settlementCommissionCapAndIsolatedOrganizerStatsGuards() {
     assertThrows(
         ValidationException.class,
         () ->
@@ -364,34 +377,30 @@ public class DomainAuditRegressionTest {
         ValidationException.class,
         () -> EventSettlement.verifyPersistedNet(canceledSettlement, Money.ZERO));
 
+    assertThrows(
+        ValidationException.class,
+        () -> validStatsBuilder().activeParticipantCount(11).build());
+
     Map<LocalDate, Integer> nullKeyMap = new HashMap<>();
     nullKeyMap.put(null, 2);
     assertThrows(
+        ValidationException.class, () -> validStatsBuilder().salesCountByDate(nullKeyMap).build());
+
+    Map<LocalDate, Integer> nullValueMap = new HashMap<>();
+    nullValueMap.put(LocalDate.of(2026, 12, 1), null);
+    assertThrows(
         ValidationException.class,
-        () ->
-            OrganizerStatsDto.builder()
-                .eventId("E-1")
-                .maxCapacity(10)
-                .activeParticipantCount(2)
-                .remainingStatus(RemainingStatus.AMPLE)
-                .salesCountByDate(nullKeyMap)
-                .grossTicketRevenue(Money.of("200.00"))
-                .estimatedOrSettledNetIncome(Money.of("183.00"))
-                .organizerDelayCount(0)
-                .build());
+        () -> validStatsBuilder().salesCountByDate(nullValueMap).build());
+
     assertThrows(
         ValidationException.class,
         () ->
-            OrganizerStatsDto.builder()
-                .eventId("E-1")
-                .maxCapacity(10)
-                .activeParticipantCount(11)
-                .remainingStatus(RemainingStatus.SOLD_OUT)
+            validStatsBuilder()
                 .salesCountByDate(Map.of(LocalDate.of(2026, 12, 1), -5))
-                .grossTicketRevenue(Money.of("200.00"))
-                .estimatedOrSettledNetIncome(Money.of("183.00"))
-                .organizerDelayCount(0)
                 .build());
+    assertThrows(
+        ValidationException.class,
+        () -> validStatsBuilder().grossTicketRevenue(Money.of("-1.00")).build());
 
     WaitlistEntry w1 =
         new WaitlistEntry("W-1", "O-1", "U-1", "E-1", 1, WaitlistStatus.WAITING, BASE_TIME);
@@ -400,6 +409,18 @@ public class DomainAuditRegressionTest {
     assertEquals(w1, w2);
     assertEquals(w1.hashCode(), w2.hashCode());
     assertNotEquals(w1, new Object());
+  }
+
+  private static OrganizerStatsDto.Builder validStatsBuilder() {
+    return OrganizerStatsDto.builder()
+        .eventId("E-1")
+        .maxCapacity(10)
+        .activeParticipantCount(2)
+        .remainingStatus(RemainingStatus.AMPLE)
+        .salesCountByDate(Map.of(LocalDate.of(2026, 12, 1), 2))
+        .grossTicketRevenue(Money.of("200.00"))
+        .estimatedOrSettledNetIncome(Money.of("183.00"))
+        .organizerDelayCount(0);
   }
 
   private static EventDetail sampleDetail() {

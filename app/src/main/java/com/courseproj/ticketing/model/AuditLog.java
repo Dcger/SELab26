@@ -1,6 +1,5 @@
 package com.courseproj.ticketing.model;
 
-import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 
@@ -43,11 +42,7 @@ public class AuditLog {
     this.operatorId = requireNonBlank(operatorId, "operatorId");
     this.operatorRole = requireNonNull(operatorRole, "operatorRole");
     this.actionType = requireNonNull(actionType, "actionType");
-    if (this.actionType.requiresTargetObjectId()) {
-      this.targetObjectId = requireNonBlank(targetObjectId, "targetObjectId");
-    } else {
-      this.targetObjectId = optionalTrimmed(targetObjectId);
-    }
+    this.targetObjectId = requireNonBlank(targetObjectId, "targetObjectId");
     this.timestamp = requireNonNull(timestamp, "timestamp");
     this.result = requireNonBlank(result, "result");
   }

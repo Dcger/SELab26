@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 
 AGY = "gemini-4-neon-high"
@@ -56,11 +56,14 @@ def snapshot(root, dest):
     with ZipFile(dest, "w", ZIP_DEFLATED) as archive:
         for name in sorted(set(os.fsdecode(names).split("\0")) - {""}):
             path = root / name
-            if path.suffix not in TEXT and path.name not in {"gradlew", ".gitignore"}:
+            if (path.suffix not in TEXT and path.name not in {"gradlew", ".gitignore"}
+                    and name != "gradle/wrapper/gradle-wrapper.jar"
+                    and not name.startswith(("UML/", "app/src/"))):
                 continue
             if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(root):
                 contents[name] = path.read_bytes()
-                archive.writestr(name, contents[name])
+                info = ZipInfo.from_file(path, name)
+                archive.writestr(info, contents[name], compress_type=ZIP_DEFLATED)
     return contents
 
 
@@ -69,6 +72,9 @@ def difference(before, after):
     for name in sorted(before.keys() | after.keys()):
         old, new = before.get(name), after.get(name)
         if old == new:
+            continue
+        if any(b"\0" in data for data in (old or b"", new or b"")):
+            lines.append(f"Binary file changed: {name} (see source.zip)\n")
             continue
         lines.extend(difflib.unified_diff(
             (old or b"").decode(errors="replace").splitlines(keepends=True),
@@ -126,6 +132,9 @@ def invoke(run, attempt, role, prompt, context):
         work = Path(tmp)
         with ZipFile(attempt / "source.zip") as archive:
             archive.extractall(work)
+            for entry in archive.infolist():
+                if entry.external_attr >> 16 & 0o111:
+                    (work / entry.filename).chmod(0o755)
         evidence = work / "evidence"
         evidence.mkdir()
         for name, data in context.items():

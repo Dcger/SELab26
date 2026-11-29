@@ -96,7 +96,7 @@ public class DomainModelTest {
 
   @Test
   public void participantEventViewStripsStockAndPreservesSnapshots_corner1_corner14() {
-    Event draft = new Event("E-DRAFT", "ORG-1", "Draft");
+    Event draft = new Event("E-DRAFT", "U-ORG-1", "Draft");
     draft.applyDraft(
         EventDraftCommand.standard(
             "Draft",
@@ -174,7 +174,7 @@ public class DomainModelTest {
 
     for (TicketStatus from : TicketStatus.values()) {
       for (TicketStatus to : TicketStatus.values()) {
-        Ticket ticket = buildReadyTicket(from);
+        Ticket ticket = buildReadyTicketForTransition(from, to);
         boolean expectedLegal = legalTargets.get(from).contains(to);
         assertEquals(expectedLegal, ticket.canTransitTo(to));
         if (expectedLegal) {
@@ -186,16 +186,16 @@ public class DomainModelTest {
       }
     }
 
-    assertFalse(buildReadyTicket(TicketStatus.WAITLISTING).isValidPurchaseForComment());
-    assertFalse(buildReadyTicket(TicketStatus.REFUNDED).isValidPurchaseForComment());
-    assertFalse(buildReadyTicket(TicketStatus.WAITLIST_REFUNDED).isValidPurchaseForComment());
-    assertTrue(buildReadyTicket(TicketStatus.UNUSED).isValidPurchaseForComment());
-    assertTrue(buildReadyTicket(TicketStatus.CHECKED_IN).isValidPurchaseForComment());
-    assertTrue(buildReadyTicket(TicketStatus.EXPIRED).isValidPurchaseForComment());
+    assertFalse(buildTicketInStatus(TicketStatus.WAITLISTING).isValidPurchaseForComment());
+    assertFalse(buildTicketInStatus(TicketStatus.REFUNDED).isValidPurchaseForComment());
+    assertFalse(buildTicketInStatus(TicketStatus.WAITLIST_REFUNDED).isValidPurchaseForComment());
+    assertTrue(buildTicketInStatus(TicketStatus.UNUSED).isValidPurchaseForComment());
+    assertTrue(buildTicketInStatus(TicketStatus.CHECKED_IN).isValidPurchaseForComment());
+    assertTrue(buildTicketInStatus(TicketStatus.EXPIRED).isValidPurchaseForComment());
   }
 
   @Test
-  public void eventStatusExhaustiveTransitionMatrix_req021_corner9() {
+  public void eventStatusExhaustiveMatrixAndSaleWindow_req005_req021_corner9() {
     Map<EventStatus, Set<EventStatus>> legalTargets =
         Map.of(
             EventStatus.DRAFT, EnumSet.of(EventStatus.PENDING_REVIEW, EventStatus.CANCELED),
@@ -207,23 +207,46 @@ public class DomainModelTest {
             EventStatus.CANCELED, EnumSet.noneOf(EventStatus.class),
             EventStatus.FINISHED, EnumSet.noneOf(EventStatus.class));
 
+    PlatformRule activeRule = PlatformRule.defaultRule(BASE_TIME);
     for (EventStatus from : EventStatus.values()) {
       for (EventStatus to : EventStatus.values()) {
         Event event = buildConfiguredEventInStatus(from);
         boolean expectedLegal = legalTargets.get(from).contains(to);
         assertEquals(expectedLegal, event.canTransitTo(to));
         if (expectedLegal) {
-          event.transitStatus(to);
+          if (to == EventStatus.PENDING_REVIEW) {
+            assertThrows(RuleViolationException.class, () -> event.transitStatus(to));
+            event.submitForReview(activeRule);
+          } else {
+            event.transitStatus(to);
+          }
           assertEquals(to, event.getStatus());
         } else {
           assertThrows(InvalidStateTransitionException.class, () -> event.transitStatus(to));
         }
       }
     }
+
+    LocalDateTime saleStart = BASE_TIME.plusHours(2);
+    LocalDateTime eventStart = BASE_TIME.plusDays(5);
+    Event saleWindowEvent = new Event("E-WIN", "U-ORG-1", "WindowShow");
+    saleWindowEvent.applyDraft(
+        EventDraftCommand.standard(
+            "WindowShow", eventStart, saleStart, Money.of("80.00"), 30, sampleDetail()));
+    assertFalse(saleWindowEvent.checkSaleAvailable(saleStart));
+    saleWindowEvent.submitForReview(activeRule);
+    assertFalse(saleWindowEvent.checkSaleAvailable(saleStart));
+    saleWindowEvent.transitStatus(EventStatus.REJECTED);
+    assertFalse(saleWindowEvent.checkSaleAvailable(saleStart));
+    saleWindowEvent.submitForReview(activeRule);
+    saleWindowEvent.transitStatus(EventStatus.PUBLISHED);
+    assertFalse(saleWindowEvent.checkSaleAvailable(saleStart.minusMinutes(1)));
+    assertTrue(saleWindowEvent.checkSaleAvailable(saleStart));
+    assertFalse(saleWindowEvent.checkSaleAvailable(eventStart));
   }
 
   @Test
-  public void canonicalRoleIdsPrivacyReflectionAndFilterPredicates_req002_req020() {
+  public void canonicalRoleIdsInspectorWaitlistPrivacyAndFilterPredicates() {
     Organizer organizer =
         new Organizer("U-ORG-1", "org01", "hash", "13900000000", true, 0, Money.ZERO);
     Inspector inspector =
@@ -236,6 +259,19 @@ public class DomainModelTest {
     assertEquals("U-INSP-1", inspector.getInspectorId());
     assertEquals("U-ADM-1", admin.getAdminId());
     assertEquals(BASE_TIME, participant.getRegisteredAt());
+
+    assertTrue(inspector.isAuthorizedFor("E-1"));
+    assertFalse(inspector.isAuthorizedFor("E-2"));
+    inspector.grantEventAuthorization("E-2");
+    assertTrue(inspector.isAuthorizedFor("E-2"));
+
+    WaitlistEntry waitlist =
+        new WaitlistEntry("W-1", "O-1", "U-PART-1", "E-1", 1, WaitlistStatus.WAITING, BASE_TIME);
+    waitlist.transitTo(WaitlistStatus.FULFILLED);
+    assertEquals(WaitlistStatus.FULFILLED, waitlist.getStatus());
+    assertThrows(
+        InvalidStateTransitionException.class,
+        () -> waitlist.transitTo(WaitlistStatus.REFUNDED_UNFILLED));
 
     assertPiiAbsent(UserAccount.class, "realnameverified");
     assertPiiAbsent(CheckInResultDto.class, "");
@@ -252,10 +288,8 @@ public class DomainModelTest {
             "Queried tickets");
     assertTrue(AuditLogFilter.all().matches(log));
     assertFalse(AuditLogFilter.all().matches(null));
-    assertFalse(
-        new AuditLogFilter(BASE_TIME.plusMinutes(1), null, null, null).matches(log));
-    assertFalse(
-        new AuditLogFilter(null, BASE_TIME.minusMinutes(1), null, null).matches(log));
+    assertFalse(new AuditLogFilter(BASE_TIME.plusMinutes(1), null, null, null).matches(log));
+    assertFalse(new AuditLogFilter(null, BASE_TIME.minusMinutes(1), null, null).matches(log));
     assertFalse(new AuditLogFilter(null, null, "OTHER", null).matches(log));
     assertFalse(new AuditLogFilter(null, null, null, AuditAction.EVENT_CREATE).matches(log));
     assertThrows(
@@ -332,14 +366,29 @@ public class DomainModelTest {
             .build());
   }
 
-  private static Ticket buildReadyTicket(TicketStatus status) {
-    Ticket ticket =
-        new Ticket("T-" + status.name(), "O-1", "E-1", "U-1", Money.of("80.00"), BASE_TIME, status);
-    if (status == TicketStatus.WAITLISTING
-        || status == TicketStatus.UNUSED
-        || status == TicketStatus.CHECKED_IN
-        || status == TicketStatus.EXPIRED) {
-      ticket.restoreIssuanceCredentials("A-01", "QR-" + status.name());
+  private static Ticket buildTicketInStatus(TicketStatus status) {
+    boolean withCreds =
+        status == TicketStatus.UNUSED
+            || status == TicketStatus.CHECKED_IN
+            || status == TicketStatus.EXPIRED;
+    return Ticket.rehydrate(
+        Ticket.PersistedState.builder()
+            .ticketId("T-" + status.name())
+            .orderId("O-1")
+            .eventId("E-1")
+            .userId("U-1")
+            .seatNumber(withCreds ? "A-01" : null)
+            .qrCode(withCreds ? "QR-" + status.name() : null)
+            .purchaseTime(BASE_TIME)
+            .paidAmount(Money.of("80.00"))
+            .status(status)
+            .build());
+  }
+
+  private static Ticket buildReadyTicketForTransition(TicketStatus from, TicketStatus to) {
+    Ticket ticket = buildTicketInStatus(from);
+    if (from == TicketStatus.WAITLISTING && to == TicketStatus.UNUSED) {
+      ticket.assignSeatAndQrCode("A-01", "QR-WAIT-1");
     }
     return ticket;
   }

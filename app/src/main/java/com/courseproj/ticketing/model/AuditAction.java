@@ -33,15 +33,5 @@ public enum AuditAction {
   /** Event funds settled by platform admin. */
   SETTLEMENT_EXECUTE,
   /** Platform admin queried user ticket records, event details, or organizer income. */
-  ADMIN_QUERY_SENSITIVE;
-
-  /**
-   * Indicates whether audit entries of this action type must carry a non-blank targetObjectId
-   * for traceability (REQ-016).
-   *
-   * @return true for all object-scoped auditable actions
-   */
-  public boolean requiresTargetObjectId() {
-    return true;
-  }
+  ADMIN_QUERY_SENSITIVE
 }

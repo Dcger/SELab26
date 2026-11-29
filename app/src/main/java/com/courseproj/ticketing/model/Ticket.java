@@ -11,7 +11,8 @@ import java.time.LocalDateTime;
 import java.util.Objects;
 
 /**
- * Electronic ticket (registration record) enforcing globally unique ID and strict state machine.
+ * Electronic ticket (registration record) enforcing globally unique ID, credential integrity, and
+ * strict 6-state lifecycle transitions (REQ-006 / REQ-017).
  */
 public class Ticket {
   private final String ticketId;
@@ -24,18 +25,7 @@ public class Ticket {
   private final Money paidAmount;
   private TicketStatus status;
 
-  /**
-   * Constructs a ticket registration record with initial metadata.
-   *
-   * @param ticketId globally unique ticket identifier (REQ-017)
-   * @param orderId originating order identifier
-   * @param eventId associated event identifier
-   * @param userId ticket holder participant identifier
-   * @param paidAmount amount paid into platform escrow (> 0.00)
-   * @param purchaseTime purchase or registration timestamp
-   * @param status initial lifecycle status
-   */
-  public Ticket(
+  private Ticket(
       String ticketId,
       String orderId,
       String eventId,
@@ -56,56 +46,121 @@ public class Ticket {
     this.status = requireNonNull(status, "status");
   }
 
-  /**
-   * Rehydrates a persisted {@link Ticket} record while enforcing seat/QR presence invariants for
-   * issued ticket states.
-   *
-   * @param ticketId globally unique ticket identifier
-   * @param orderId originating order identifier
-   * @param eventId associated event identifier
-   * @param userId holder participant identifier
-   * @param paidAmount paid escrow amount
-   * @param purchaseTime purchase timestamp
-   * @param status persisted status
-   * @param persistedSeatAndQr optional {@code "seat|qr"} pair or use {@link #rehydrateIssued}
-   * @return rehydrated Ticket
-   */
-  public static Ticket rehydrateIssued(
-      String ticketId,
-      String orderId,
-      String eventId,
-      String userId,
-      Money paidAmount,
-      LocalDateTime purchaseTime,
-      TicketStatus status) {
-    return new Ticket(ticketId, orderId, eventId, userId, paidAmount, purchaseTime, status);
-  }
-
-  /**
-   * Restores seatNumber and qrCode during database hydration, validating non-blank credentials
-   * when status requires an issued ticket.
-   *
-   * @param persistedSeatNumber persisted seat number (nullable only for WAITLISTING /
-   *     WAITLIST_REFUNDED / REFUNDED-from-waitlist)
-   * @param persistedQrCode persisted QR code (paired with seatNumber)
-   */
-  public void restoreIssuanceCredentials(String persistedSeatNumber, String persistedQrCode) {
-    if (this.seatNumber != null || this.qrCode != null) {
-      throw new RuleViolationException("Ticket issuance credentials are already initialized");
-    }
-    String cleanSeat = optionalTrimmed(persistedSeatNumber);
-    String cleanQr = optionalTrimmed(persistedQrCode);
+  private Ticket(PersistedState state) {
+    this(
+        state.ticketId,
+        state.orderId,
+        state.eventId,
+        state.userId,
+        state.paidAmount,
+        state.purchaseTime,
+        state.status);
+    String cleanSeat = optionalTrimmed(state.seatNumber);
+    String cleanQr = optionalTrimmed(state.qrCode);
     if (cleanSeat.isEmpty() != cleanQr.isEmpty()) {
       throw new ValidationException("seatNumber and qrCode must either both be present or empty");
     }
     if (requiresIssuedCredentials(this.status) && cleanSeat.isEmpty()) {
       throw new ValidationException(
-          "Ticket in status " + this.status + " must have seatNumber and qrCode");
+          "Ticket in status " + this.status + " must carry non-blank seatNumber and qrCode");
     }
-    if (!cleanSeat.isEmpty()) {
-      this.seatNumber = cleanSeat;
-      this.qrCode = cleanQr;
+    if (forbidsIssuedCredentials(this.status) && !cleanSeat.isEmpty()) {
+      throw new ValidationException(
+          "Ticket in status " + this.status + " must not carry seatNumber or qrCode");
     }
+    this.seatNumber = cleanSeat.isEmpty() ? null : cleanSeat;
+    this.qrCode = cleanQr.isEmpty() ? null : cleanQr;
+  }
+
+  /**
+   * Creates a new prepaid {@link TicketStatus#WAITLISTING} registration record without seat or QR
+   * credentials yet (REQ-007).
+   *
+   * @param ticketId globally unique ticket identifier
+   * @param orderId originating paid waitlist order identifier
+   * @param eventId target sold-out event identifier
+   * @param userId participant identifier
+   * @param paidAmount prepaid escrow amount (> 0.00)
+   * @param purchaseTime registration timestamp
+   * @return WAITLISTING Ticket
+   */
+  public static Ticket createWaitlisting(
+      String ticketId,
+      String orderId,
+      String eventId,
+      String userId,
+      Money paidAmount,
+      LocalDateTime purchaseTime) {
+    return new Ticket(
+        ticketId, orderId, eventId, userId, paidAmount, purchaseTime, TicketStatus.WAITLISTING);
+  }
+
+  /**
+   * Creates a newly issued {@link TicketStatus#UNUSED} ticket bound to a confirmed PAID order with
+   * allocated seat number and unique verification QR code (REQ-005).
+   *
+   * @param ticketId globally unique ticket identifier
+   * @param paidOrder confirmed PAID order
+   * @param seatNumber allocated venue seat label
+   * @param qrCode globally unique single-use QR token
+   * @param purchaseTime issuance timestamp
+   * @return issued UNUSED Ticket
+   */
+  public static Ticket issueForPaidOrder(
+      String ticketId,
+      Order paidOrder,
+      String seatNumber,
+      String qrCode,
+      LocalDateTime purchaseTime) {
+    requireNonNull(paidOrder, "paidOrder");
+    if (paidOrder.getStatus() != OrderStatus.PAID) {
+      throw new InvalidStateTransitionException(
+          "Cannot issue UNUSED ticket for order in status " + paidOrder.getStatus());
+    }
+    String cleanSeat = requireNonBlank(seatNumber, "seatNumber");
+    String cleanQr = requireNonBlank(qrCode, "qrCode");
+    Ticket ticket =
+        new Ticket(
+            ticketId,
+            paidOrder.getOrderId(),
+            paidOrder.getEventId(),
+            paidOrder.getUserId(),
+            paidOrder.getAmount(),
+            purchaseTime,
+            TicketStatus.UNUSED);
+    ticket.seatNumber = cleanSeat;
+    ticket.qrCode = cleanQr;
+    return ticket;
+  }
+
+  /**
+   * Atomically rehydrates a persisted {@link Ticket} record while enforcing status-specific
+   * seatNumber and qrCode invariants.
+   *
+   * @param state persisted ticket fields
+   * @return validated rehydrated Ticket
+   */
+  public static Ticket rehydrate(PersistedState state) {
+    return new Ticket(requireNonNull(state, "persistedState"));
+  }
+
+  /**
+   * Exports this ticket into a {@link PersistedState} carrier for persistence.
+   *
+   * @return validated PersistedState
+   */
+  public PersistedState toPersistedState() {
+    return PersistedState.builder()
+        .ticketId(this.ticketId)
+        .orderId(this.orderId)
+        .eventId(this.eventId)
+        .userId(this.userId)
+        .seatNumber(this.seatNumber)
+        .qrCode(this.qrCode)
+        .purchaseTime(this.purchaseTime)
+        .paidAmount(this.paidAmount)
+        .status(this.status)
+        .build();
   }
 
   private static boolean requiresIssuedCredentials(TicketStatus candidateStatus) {
@@ -114,15 +169,34 @@ public class Ticket {
         || candidateStatus == TicketStatus.EXPIRED;
   }
 
+  private static boolean forbidsIssuedCredentials(TicketStatus candidateStatus) {
+    return candidateStatus == TicketStatus.WAITLISTING
+        || candidateStatus == TicketStatus.WAITLIST_REFUNDED;
+  }
+
   /**
-   * Atomically assigns seat number and unique single-use verification QR code payload upon
-   * issuance. Strictly rejects terminal states, duplicate assignment, and partial updates.
+   * Atomically fulfills a {@link TicketStatus#WAITLISTING} ticket by assigning its seat number and
+   * unique QR code and transitioning it to {@link TicketStatus#UNUSED} (REQ-007). Leaves ticket
+   * completely unchanged if any parameter is invalid.
+   *
+   * @param allocatedSeatNumber allocated venue seat label
+   * @param uniqueQrCode globally unique verification QR token
+   */
+  public void fulfillFromWaitlist(String allocatedSeatNumber, String uniqueQrCode) {
+    assignSeatAndQrCode(allocatedSeatNumber, uniqueQrCode);
+    this.status = TicketStatus.UNUSED;
+  }
+
+  /**
+   * Atomically assigns seat number and unique single-use verification QR code to a
+   * {@link TicketStatus#WAITLISTING} ticket prior to transitioning to {@link TicketStatus#UNUSED}.
+   * Rejects non-waitlisting states, duplicate assignment, and partial updates.
    *
    * @param allocatedSeatNumber allocated venue seat label
    * @param uniqueQrCode globally unique verification QR token
    */
   public void assignSeatAndQrCode(String allocatedSeatNumber, String uniqueQrCode) {
-    if (this.status != TicketStatus.WAITLISTING && this.status != TicketStatus.UNUSED) {
+    if (this.status != TicketStatus.WAITLISTING) {
       throw new InvalidStateTransitionException(
           "Cannot assign seat and QR code when ticket status is " + this.status);
     }
@@ -165,11 +239,11 @@ public class Ticket {
   /**
    * Transitions ticket to target status after verifying state machine legality and credential
    * readiness (requiring assigned seatNumber and qrCode before entering UNUSED, CHECKED_IN, or
-   * EXPIRED).
+   * EXPIRED, and forbidding credentials on WAITLIST_REFUNDED).
    *
    * @param target desired next status
    * @throws InvalidStateTransitionException if {@code !canTransitTo(target)}
-   * @throws RuleViolationException if target requires issued credentials that are missing
+   * @throws RuleViolationException if credential invariants for target are violated
    */
   public void transitState(TicketStatus target) {
     if (!canTransitTo(target)) {
@@ -179,6 +253,10 @@ public class Ticket {
     if (requiresIssuedCredentials(target) && (this.seatNumber == null || this.qrCode == null)) {
       throw new RuleViolationException(
           "Ticket " + this.ticketId + " requires assigned seatNumber and qrCode before " + target);
+    }
+    if (forbidsIssuedCredentials(target) && (this.seatNumber != null || this.qrCode != null)) {
+      throw new RuleViolationException(
+          "Ticket " + this.ticketId + " with assigned seat/QR cannot transition to " + target);
     }
     this.status = target;
   }
@@ -242,5 +320,98 @@ public class Ticket {
   @Override
   public int hashCode() {
     return Objects.hash(this.ticketId);
+  }
+
+  /** Persistence hydration carrier for {@link Ticket}. */
+  public static final class PersistedState {
+    private final String ticketId;
+    private final String orderId;
+    private final String eventId;
+    private final String userId;
+    private final String seatNumber;
+    private final String qrCode;
+    private final LocalDateTime purchaseTime;
+    private final Money paidAmount;
+    private final TicketStatus status;
+
+    private PersistedState(Builder builder) {
+      this.ticketId = builder.ticketId;
+      this.orderId = builder.orderId;
+      this.eventId = builder.eventId;
+      this.userId = builder.userId;
+      this.seatNumber = builder.seatNumber;
+      this.qrCode = builder.qrCode;
+      this.purchaseTime = builder.purchaseTime;
+      this.paidAmount = builder.paidAmount;
+      this.status = builder.status;
+    }
+
+    public static Builder builder() {
+      return new Builder();
+    }
+
+    /** Fluent builder for {@link PersistedState}. */
+    public static final class Builder {
+      private String ticketId;
+      private String orderId;
+      private String eventId;
+      private String userId;
+      private String seatNumber;
+      private String qrCode;
+      private LocalDateTime purchaseTime;
+      private Money paidAmount;
+      private TicketStatus status;
+
+      private Builder() {}
+
+      public Builder ticketId(String value) {
+        this.ticketId = value;
+        return this;
+      }
+
+      public Builder orderId(String value) {
+        this.orderId = value;
+        return this;
+      }
+
+      public Builder eventId(String value) {
+        this.eventId = value;
+        return this;
+      }
+
+      public Builder userId(String value) {
+        this.userId = value;
+        return this;
+      }
+
+      public Builder seatNumber(String value) {
+        this.seatNumber = value;
+        return this;
+      }
+
+      public Builder qrCode(String value) {
+        this.qrCode = value;
+        return this;
+      }
+
+      public Builder purchaseTime(LocalDateTime value) {
+        this.purchaseTime = value;
+        return this;
+      }
+
+      public Builder paidAmount(Money value) {
+        this.paidAmount = value;
+        return this;
+      }
+
+      public Builder status(TicketStatus value) {
+        this.status = value;
+        return this;
+      }
+
+      public PersistedState build() {
+        return new PersistedState(this);
+      }
+    }
   }
 }

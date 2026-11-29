@@ -11,6 +11,7 @@ import com.courseproj.ticketing.model.RemainingStatus;
 import java.time.LocalDate;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 
 /**
@@ -99,6 +100,37 @@ public final class OrganizerStatsDto {
 
   public int getOrganizerDelayCount() {
     return organizerDelayCount;
+  }
+
+  @Override
+  public boolean equals(Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    if (!(obj instanceof OrganizerStatsDto other)) {
+      return false;
+    }
+    return this.maxCapacity == other.maxCapacity
+        && this.activeParticipantCount == other.activeParticipantCount
+        && this.organizerDelayCount == other.organizerDelayCount
+        && Objects.equals(this.eventId, other.eventId)
+        && this.remainingStatus == other.remainingStatus
+        && Objects.equals(this.salesCountByDate, other.salesCountByDate)
+        && Objects.equals(this.grossTicketRevenue, other.grossTicketRevenue)
+        && Objects.equals(this.estimatedOrSettledNetIncome, other.estimatedOrSettledNetIncome);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(
+        eventId,
+        maxCapacity,
+        activeParticipantCount,
+        remainingStatus,
+        salesCountByDate,
+        grossTicketRevenue,
+        estimatedOrSettledNetIncome,
+        organizerDelayCount);
   }
 
   /** Fluent builder for {@link OrganizerStatsDto}. */

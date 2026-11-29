@@ -1,20 +1,18 @@
 package com.courseproj.ticketing.dto;
 
-import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
-import static com.courseproj.ticketing.model.DomainPreconditions.requireHttpsEndpoint;
+import static com.courseproj.ticketing.model.DomainPreconditions.normalizeHttpsEndpoint;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
-import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
-import static com.courseproj.ticketing.model.DomainPreconditions.requirePositive;
+import static com.courseproj.ticketing.model.DomainPreconditions.validateConfiguredEventCore;
 
-import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.model.EventDetail;
 import com.courseproj.ticketing.model.Money;
 import java.time.LocalDateTime;
+import java.util.Objects;
 
 /**
  * Validated command encapsulating parameters for creating or updating an event draft (REQ-003).
- * Uses static factories and {@link Builder} to avoid long parameter lists and serve as the single
- * source of truth for draft schedule/pricing/real-name validation.
+ * Uses static factories and {@link Builder} to avoid long parameter lists and delegate to shared
+ * {@link com.courseproj.ticketing.model.DomainPreconditions} guards.
  */
 public final class EventDraftCommand {
   private final String title;
@@ -28,28 +26,23 @@ public final class EventDraftCommand {
 
   private EventDraftCommand(Builder builder) {
     this.title = requireNonBlank(builder.title, "title");
-    this.eventTime = requireNonNull(builder.eventTime, "eventTime");
-    this.saleStartTime = requireNonNull(builder.saleStartTime, "saleStartTime");
-    if (!this.saleStartTime.isBefore(this.eventTime)) {
-      throw new ValidationException("saleStartTime must be strictly before eventTime");
-    }
-    Money candidatePrice = requireNonNull(builder.price, "price");
-    if (!candidatePrice.isPositive()) {
-      throw new ValidationException("Ticket price must be strictly positive");
-    }
-    this.price = candidatePrice;
-    this.maxCapacity = requirePositive(builder.maxCapacity, "maxCapacity");
+    validateConfiguredEventCore(
+        builder.eventTime,
+        builder.saleStartTime,
+        builder.price,
+        builder.maxCapacity,
+        builder.requireRealName,
+        builder.thirdPartyAuthApi,
+        builder.detail);
+    this.eventTime = builder.eventTime;
+    this.saleStartTime = builder.saleStartTime;
+    this.price = builder.price;
+    this.maxCapacity = builder.maxCapacity;
     this.requireRealName = builder.requireRealName;
-    String rawEndpoint = optionalTrimmed(builder.thirdPartyAuthApi);
-    if (this.requireRealName) {
-      this.thirdPartyAuthApi = requireHttpsEndpoint(rawEndpoint, "thirdPartyAuthApi");
-    } else if (!rawEndpoint.isEmpty()) {
-      this.thirdPartyAuthApi = requireHttpsEndpoint(rawEndpoint, "thirdPartyAuthApi");
-    } else {
-      this.thirdPartyAuthApi = "";
-    }
-    this.detail = requireNonNull(builder.detail, "detail");
-    this.detail.validateContent();
+    this.thirdPartyAuthApi =
+        normalizeHttpsEndpoint(
+            builder.thirdPartyAuthApi, builder.requireRealName, "thirdPartyAuthApi");
+    this.detail = builder.detail;
   }
 
   /**
@@ -152,6 +145,37 @@ public final class EventDraftCommand {
 
   public EventDetail getDetail() {
     return detail;
+  }
+
+  @Override
+  public boolean equals(Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    if (!(obj instanceof EventDraftCommand other)) {
+      return false;
+    }
+    return this.maxCapacity == other.maxCapacity
+        && this.requireRealName == other.requireRealName
+        && Objects.equals(this.title, other.title)
+        && Objects.equals(this.eventTime, other.eventTime)
+        && Objects.equals(this.saleStartTime, other.saleStartTime)
+        && Objects.equals(this.price, other.price)
+        && Objects.equals(this.thirdPartyAuthApi, other.thirdPartyAuthApi)
+        && Objects.equals(this.detail, other.detail);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(
+        title,
+        eventTime,
+        saleStartTime,
+        price,
+        maxCapacity,
+        requireRealName,
+        thirdPartyAuthApi,
+        detail);
   }
 
   /** Fluent builder for {@link EventDraftCommand}. */

@@ -3,6 +3,8 @@ package com.courseproj.ticketing.dto;
 import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 
+import java.util.Objects;
+
 /**
  * Desensitized QR check-in verification response strictly omitting buyer identity and phone.
  */
@@ -73,5 +75,24 @@ public final class CheckInResultDto {
 
   public String getMessage() {
     return message;
+  }
+
+  @Override
+  public boolean equals(Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    if (!(obj instanceof CheckInResultDto other)) {
+      return false;
+    }
+    return this.valid == other.valid
+        && Objects.equals(this.ticketId, other.ticketId)
+        && Objects.equals(this.seatNumber, other.seatNumber)
+        && Objects.equals(this.message, other.message);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(valid, ticketId, seatNumber, message);
   }
 }

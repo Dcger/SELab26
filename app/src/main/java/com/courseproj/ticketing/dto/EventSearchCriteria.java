@@ -5,6 +5,7 @@ import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed
 import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.model.RemainingStatus;
 import java.time.LocalDateTime;
+import java.util.Objects;
 
 /**
  * Multi-condition search and filter criteria for participant event browsing (REQ-004).
@@ -68,5 +69,26 @@ public final class EventSearchCriteria {
 
   public boolean isIncludeUpcomingSales() {
     return includeUpcomingSales;
+  }
+
+  @Override
+  public boolean equals(Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    if (!(obj instanceof EventSearchCriteria other)) {
+      return false;
+    }
+    return this.includeUpcomingSales == other.includeUpcomingSales
+        && Objects.equals(this.keyword, other.keyword)
+        && Objects.equals(this.startTimeFrom, other.startTimeFrom)
+        && Objects.equals(this.startTimeTo, other.startTimeTo)
+        && this.remainingStatusFilter == other.remainingStatusFilter;
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(
+        keyword, startTimeFrom, startTimeTo, remainingStatusFilter, includeUpcomingSales);
   }
 }

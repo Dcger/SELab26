@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 /**
  * Global platform governance rule configuring commission, delay/cancel penalty, and refund tiers.
@@ -48,8 +49,12 @@ public class PlatformRule {
     this.commissionRate = commissionRate;
     this.delayPenaltyRate = delayPenaltyRate;
     this.cancelPenaltyRate = cancelPenaltyRate;
-    this.tieredRefundRatesSpec = requireNonBlank(tieredRefundRatesSpec, "tieredRefundRatesSpec");
-    this.parsedTiers = parseTierSpec(this.tieredRefundRatesSpec);
+    String rawSpec = requireNonBlank(tieredRefundRatesSpec, "tieredRefundRatesSpec");
+    this.parsedTiers = parseTierSpec(rawSpec);
+    this.tieredRefundRatesSpec =
+        this.parsedTiers.stream()
+            .map(tier -> tier.minHours() + ":" + tier.feeRate().toPlainString())
+            .collect(Collectors.joining(","));
   }
 
   /**
@@ -200,7 +205,7 @@ public class PlatformRule {
         && this.commissionRate.compareTo(other.commissionRate) == 0
         && this.delayPenaltyRate.compareTo(other.delayPenaltyRate) == 0
         && this.cancelPenaltyRate.compareTo(other.cancelPenaltyRate) == 0
-        && Objects.equals(this.tieredRefundRatesSpec, other.tieredRefundRatesSpec)
+        && Objects.equals(this.parsedTiers, other.parsedTiers)
         && Objects.equals(this.updatedAt, other.updatedAt);
   }
 
@@ -211,9 +216,25 @@ public class PlatformRule {
         commissionRate.stripTrailingZeros(),
         delayPenaltyRate.stripTrailingZeros(),
         cancelPenaltyRate.stripTrailingZeros(),
-        tieredRefundRatesSpec,
+        parsedTiers,
         updatedAt);
   }
 
-  private record RefundTier(long minHours, BigDecimal feeRate) {}
+  private record RefundTier(long minHours, BigDecimal feeRate) {
+    @Override
+    public boolean equals(Object obj) {
+      if (this == obj) {
+        return true;
+      }
+      if (!(obj instanceof RefundTier other)) {
+        return false;
+      }
+      return this.minHours == other.minHours && this.feeRate.compareTo(other.feeRate) == 0;
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(this.minHours, this.feeRate.stripTrailingZeros());
+    }
+  }
 }

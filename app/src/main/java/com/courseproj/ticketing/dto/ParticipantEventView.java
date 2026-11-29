@@ -12,6 +12,7 @@ import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.RemainingStatus;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.Objects;
 
 /**
  * Desensitized event storefront view strictly omitting exact remaining ticket counts (REQ-004).
@@ -121,5 +122,42 @@ public final class ParticipantEventView {
    */
   public BigDecimal getDisplayedCancelPenaltyRate() {
     return displayedCancelPenaltyRate;
+  }
+
+  @Override
+  public boolean equals(Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    if (!(obj instanceof ParticipantEventView other)) {
+      return false;
+    }
+    return this.delayed == other.delayed
+        && this.requireRealName == other.requireRealName
+        && Objects.equals(this.eventId, other.eventId)
+        && Objects.equals(this.title, other.title)
+        && Objects.equals(this.eventTime, other.eventTime)
+        && Objects.equals(this.saleStartTime, other.saleStartTime)
+        && Objects.equals(this.price, other.price)
+        && this.remainingStatus == other.remainingStatus
+        && this.displayedCommissionRate.compareTo(other.displayedCommissionRate) == 0
+        && this.displayedCancelPenaltyRate.compareTo(other.displayedCancelPenaltyRate) == 0
+        && Objects.equals(this.detail, other.detail);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(
+        eventId,
+        title,
+        eventTime,
+        saleStartTime,
+        price,
+        remainingStatus,
+        delayed,
+        requireRealName,
+        displayedCommissionRate.stripTrailingZeros(),
+        displayedCancelPenaltyRate.stripTrailingZeros(),
+        detail);
   }
 }

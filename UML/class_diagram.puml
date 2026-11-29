@@ -130,6 +130,8 @@ package "核心票务与活动实体包 (Event & Ticket Entities)" {
         + status: EventStatus
         + eventDelayCount: Integer
         + canceledSoldCount: Integer
+        + canceledFromPublished: Boolean
+        + accruedPenalty: Money
         + requireRealName: Boolean
         + thirdPartyAuthApi: String
         + commissionRateSnapshot: BigDecimal
@@ -195,6 +197,9 @@ package "核心票务与活动实体包 (Event & Ticket Entities)" {
         + paidAmount: Money
         + status: TicketStatus
         --
+        + createWaitlisting(...): Ticket
+        + issueForPaidOrder(...): Ticket
+        + fulfillFromWaitlist(seatNumber: String, qrCode: String): void
         + assignSeatAndQrCode(seatNumber: String, qrCode: String): void
         + canTransitTo(target: TicketStatus): Boolean
         + transitState(target: TicketStatus): void
