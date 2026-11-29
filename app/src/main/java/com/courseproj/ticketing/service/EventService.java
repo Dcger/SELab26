@@ -1,150 +1,172 @@
 package com.courseproj.ticketing.service;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+
 import com.courseproj.ticketing.dto.EventDraftCommand;
 import com.courseproj.ticketing.dto.EventSearchCriteria;
 import com.courseproj.ticketing.dto.ParticipantEventView;
 import com.courseproj.ticketing.exception.InvalidStateTransitionException;
 import com.courseproj.ticketing.exception.PermissionDeniedException;
-import com.courseproj.ticketing.exception.RuleViolationException;
 import com.courseproj.ticketing.exception.ValidationException;
+import com.courseproj.ticketing.gateway.PaymentGateway;
+import com.courseproj.ticketing.infra.db.TicketDatabase;
+import com.courseproj.ticketing.model.AuditAction;
+import com.courseproj.ticketing.model.AuditLog;
+import com.courseproj.ticketing.model.DomainConstants;
 import com.courseproj.ticketing.model.Event;
+import com.courseproj.ticketing.model.EventStatus;
+import com.courseproj.ticketing.model.Organizer;
+import com.courseproj.ticketing.model.UserAccount;
+import com.courseproj.ticketing.model.UserRole;
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.UUID;
+import java.util.stream.Collectors;
 
-/**
- * Event lifecycle, review workflow, capacity expansion, delay/cancellation, and desensitized
- * storefront query service corresponding to UML {@code EventService}.
- */
+/** Organizer lifecycle commands and participant storefront. */
 public class EventService {
-  /**
-   * Creates a new editable event draft owned by the acting organizer (REQ-003 / REQ-021).
-   *
-   * @param organizerUserId acting organizer user ID
-   * @param command validated event configuration and detail payload
-   * @return persisted DRAFT Event
-   * @throws PermissionDeniedException if caller is not an ORGANIZER
-   * @throws ValidationException if mandatory fields are blank, price/capacity <= 0, or
-   *     saleStartTime > eventTime
-   */
+  private final TicketDatabase db;
+  private final AuthService auth;
+  private final WaitlistService waitlists;
+  private final Clock clock;
+
+  public EventService(TicketDatabase db, AuthService auth, PaymentGateway payments) {
+    this(db, auth, payments, Clock.systemDefaultZone());
+  }
+
+  public EventService(TicketDatabase db, AuthService auth, PaymentGateway payments, Clock clock) {
+    this.db = requireNonNull(db, "database");
+    this.auth = requireNonNull(auth, "auth");
+    this.waitlists = new WaitlistService(db, payments);
+    this.clock = requireNonNull(clock, "clock");
+  }
+
   public Event createDraft(String organizerUserId, EventDraftCommand command) {
-    throw new UnsupportedOperationException("Contract stub");
+    return db.transactionManager().executeInTransaction(() -> {
+      var actor = auth.requireAuthenticatedRole(organizerUserId, UserRole.ORGANIZER);
+      requireNonNull(command, "command");
+      Event event = new Event(UUID.randomUUID().toString(), actor.getUserId(), command.title());
+      event.applyDraft(command);
+      return save(event, actor, AuditAction.EVENT_CREATE, LocalDateTime.now(clock));
+    });
   }
 
-  /**
-   * Updates an existing DRAFT or REJECTED event; strictly forbids changing price of a PUBLISHED
-   * event or shrinking capacity below sold/reserved counts (REQ-009 / REQ-011).
-   *
-   * @param organizerUserId acting organizer user ID
-   * @param eventId target event ID
-   * @param command updated draft fields
-   * @return updated Event in DRAFT status
-   * @throws PermissionDeniedException if caller does not own the event
-   * @throws RuleViolationException if event is already PUBLISHED (price modification forbidden)
-   * @throws ValidationException if updated fields are invalid
-   */
   public Event updateDraft(String organizerUserId, String eventId, EventDraftCommand command) {
-    throw new UnsupportedOperationException("Contract stub");
+    return db.transactionManager().executeInTransaction(() -> {
+      Organizer actor = organizer(organizerUserId);
+      Event event = ownedEvent(actor, eventId);
+      event.applyDraft(command);
+      if (event.getStatus() == EventStatus.REJECTED) {
+        event.transitStatus(EventStatus.DRAFT);
+      }
+      return save(event, actor, AuditAction.EVENT_UPDATE, LocalDateTime.now(clock));
+    });
   }
 
-  /**
-   * Submits a DRAFT or REJECTED event for platform review and snapshots current platform rates.
-   *
-   * @param organizerUserId acting organizer user ID
-   * @param eventId target event ID
-   * @return updated Event in PENDING_REVIEW status
-   * @throws PermissionDeniedException if caller is not the owning organizer
-   * @throws InvalidStateTransitionException if event is not in DRAFT or REJECTED state
-   */
   public Event submitForAudit(String organizerUserId, String eventId) {
-    throw new UnsupportedOperationException("Contract stub");
+    return db.transactionManager().executeInTransaction(() -> {
+      Organizer actor = organizer(organizerUserId);
+      Event event = ownedEvent(actor, eventId);
+      event.submitForReview(db.settlementRepository().getCurrentRule());
+      return save(event, actor, AuditAction.EVENT_SUBMIT, LocalDateTime.now(clock));
+    });
   }
 
-  /**
-   * Approves (PUBLISHED) or rejects (REJECTED) a PENDING_REVIEW event (REQ-021).
-   *
-   * @param adminUserId acting platform administrator user ID
-   * @param eventId target event ID
-   * @param approved true to publish, false to reject
-   * @return updated Event
-   * @throws PermissionDeniedException if caller is not an ADMIN
-   * @throws InvalidStateTransitionException if event is not in PENDING_REVIEW state
-   */
   public Event auditEvent(String adminUserId, String eventId, boolean approved) {
-    throw new UnsupportedOperationException("Contract stub");
+    return db.transactionManager().executeInTransaction(() -> {
+      var admin = auth.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
+      Event event = waitlists.event(eventId);
+      event.transitStatus(approved ? EventStatus.PUBLISHED : EventStatus.REJECTED);
+      return save(event, admin, AuditAction.EVENT_AUDIT, LocalDateTime.now(clock));
+    });
   }
 
-  /**
-   * Searches PUBLISHED events and converts them into desensitized participant views (REQ-004).
-   * Non-published events (DRAFT / PENDING_REVIEW / REJECTED) are strictly excluded.
-   *
-   * @param criteria keyword, time window, and availability filter
-   * @return desensitized event views omitting exact remaining ticket counts
-   */
   public List<ParticipantEventView> searchEventsForParticipant(EventSearchCriteria criteria) {
-    throw new UnsupportedOperationException("Contract stub");
+    return db.eventRepository().searchPublished(criteria).stream()
+        .map(ParticipantEventView::fromEvent).collect(Collectors.toList());
   }
 
-  /**
-   * Postpones a PUBLISHED event's start time, increments organizer delayCount, records delay
-   * penalty liability, and unlocks unconditional 100% fee-free refunds (REQ-009).
-   *
-   * @param organizerUserId acting organizer user ID
-   * @param eventId target event ID
-   * @param newEventTime postponed event start timestamp (must be in the future)
-   * @param now current reference timestamp
-   * @return updated Event marked as delayed
-   * @throws PermissionDeniedException if caller is not the owning organizer
-   * @throws InvalidStateTransitionException if event is CANCELED, FINISHED, or unpublished
-   * @throws ValidationException if newEventTime is not after now
-   */
   public Event delayEvent(
       String organizerUserId, String eventId, LocalDateTime newEventTime, LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    return db.transactionManager().executeInTransaction(() -> {
+      Organizer actor = organizer(organizerUserId);
+      Event event = ownedEvent(actor, eventId);
+      assertCheckInDateOpen(event, now);
+      event.postponeTo(newEventTime, now);
+      actor.recordDelay();
+      db.userRepository().save(actor);
+      return save(event, actor, AuditAction.EVENT_DELAY, now);
+    });
   }
 
-  /**
-   * Cancels an unheld event, transitions status to CANCELED, triggers 100% full refunds for all
-   * UNUSED tickets and WAITING waitlist entries, and records cancellation penalty (REQ-010).
-   *
-   * @param organizerUserId acting organizer user ID
-   * @param eventId target event ID
-   * @param now current reference timestamp
-   * @return canceled Event
-   * @throws PermissionDeniedException if caller is not the owning organizer
-   * @throws InvalidStateTransitionException if event is already CANCELED or FINISHED
-   */
   public Event cancelEvent(String organizerUserId, String eventId, LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    requireNonNull(now, "now");
+    return waitlists.withEscrow(() -> {
+      Organizer actor = organizer(organizerUserId);
+      Event event = ownedEvent(actor, eventId);
+      assertCheckInDateOpen(event, now);
+      event.transitStatus(EventStatus.CANCELED);
+      save(event, actor, AuditAction.EVENT_CANCEL, now);
+      waitlists.refundCanceledEvent(event);
+      return event;
+    });
   }
 
-  /**
-   * Expands venue capacity free of charge and immediately auto-fills queued waitlist entries
-   * before exposing remaining stock on storefront (REQ-011).
-   *
-   * @param organizerUserId acting organizer user ID
-   * @param eventId target event ID
-   * @param additionalSeats positive number of seats to add (> 0)
-   * @param now current reference timestamp
-   * @return updated Event with expanded capacity
-   * @throws PermissionDeniedException if caller is not the owning organizer
-   * @throws ValidationException if additionalSeats <= 0
-   * @throws InvalidStateTransitionException if event is not PUBLISHED
-   */
   public Event expandCapacity(
       String organizerUserId, String eventId, int additionalSeats, LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    return db.transactionManager().executeInTransaction(() -> {
+      Organizer actor = organizer(organizerUserId);
+      Event event = ownedEvent(actor, eventId);
+      assertCheckInDateOpen(event, now);
+      event.expandMaxCapacity(additionalSeats);
+      save(event, actor, AuditAction.EVENT_EXPAND, now);
+      waitlists.triggerAutoFill(eventId, additionalSeats, now);
+      return waitlists.event(eventId);
+    });
   }
 
-  /**
-   * Grants on-site QR check-in permission for the specified event to an inspector account.
-   *
-   * @param organizerUserId acting organizer user ID
-   * @param eventId target event ID
-   * @param inspectorUserId target inspector user ID
-   * @throws PermissionDeniedException if caller is not the owning organizer
-   * @throws ValidationException if target user is not an INSPECTOR
-   */
   public void assignInspector(String organizerUserId, String eventId, String inspectorUserId) {
-    throw new UnsupportedOperationException("Contract stub");
+    db.transactionManager().runInTransaction(() -> {
+      Organizer actor = organizer(organizerUserId);
+      Event event = ownedEvent(actor, eventId);
+      var inspector = db.userRepository().findInspectorById(inspectorUserId)
+          .orElseThrow(() -> new ValidationException("Expected inspector account"));
+      inspector.grantEventAuthorization(event.getEventId());
+      db.userRepository().save(inspector);
+      audit(event, actor, AuditAction.INSPECTOR_ASSIGN, LocalDateTime.now(clock),
+          inspector.getUserId());
+    });
+  }
+
+  private static void assertCheckInDateOpen(Event event, LocalDateTime now) {
+    if (event.getStatus() == EventStatus.PUBLISHED && event.isCheckInClosed(now)) {
+      throw new InvalidStateTransitionException("The check-in date has passed");
+    }
+  }
+
+  private Organizer organizer(String id) {
+    return (Organizer) auth.requireAuthenticatedRole(id, UserRole.ORGANIZER);
+  }
+
+  private Event ownedEvent(Organizer organizer, String id) {
+    Event event = waitlists.event(id);
+    if (!event.getOrganizerId().equals(organizer.getUserId())) {
+      throw new PermissionDeniedException("Only the owning organizer may change this event");
+    }
+    return event;
+  }
+
+  private Event save(Event event, UserAccount actor, AuditAction action, LocalDateTime now) {
+    db.eventRepository().save(event);
+    audit(event, actor, action, now, event.getStatus().name());
+    return event;
+  }
+
+  private void audit(Event event, UserAccount actor, AuditAction action,
+      LocalDateTime now, String result) {
+    db.auditLogRepository().append(new AuditLog(DomainConstants.AUDIT_LOG_ID_PREFIX
+        + UUID.randomUUID(), actor.getUserId(), actor.getRole(), action,
+        event.getEventId(), now, result));
   }
 }

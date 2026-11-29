@@ -1,42 +1,50 @@
 package com.courseproj.ticketing.service;
 
-import com.courseproj.ticketing.exception.PermissionDeniedException;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+
 import com.courseproj.ticketing.exception.RuleViolationException;
 import com.courseproj.ticketing.exception.ValidationException;
+import com.courseproj.ticketing.infra.db.TicketDatabase;
 import com.courseproj.ticketing.model.Comment;
+import com.courseproj.ticketing.model.EventStatus;
+import com.courseproj.ticketing.model.UserRole;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.UUID;
 
-/**
- * Post-event participant comment publication and read service strictly preventing organizer
- * comment deletion or official-identity impersonation (REQ-001 / REQ-013).
- */
+/** Public reviews, attributed to the authenticated holder of an eligible event ticket. */
 public class CommentService {
-  /**
-   * Publishes a post-event review authored by a valid ticket-holding participant after the event
-   * has concluded. Rejects organizers, non-buyers, refunded/unfilled users, and pre-event posts.
-   *
-   * @param userId acting user ID (must be PARTICIPANT with valid UNUSED/CHECKED_IN/EXPIRED ticket)
-   * @param eventId target concluded event ID
-   * @param content non-blank review content
-   * @param now submission timestamp
-   * @return persisted Comment
-   * @throws PermissionDeniedException if caller is an ORGANIZER/ADMIN/INSPECTOR (impersonation)
-   * @throws RuleViolationException if event has not ended or user lacks a valid non-refunded ticket
-   * @throws ValidationException if content is null or blank
-   */
-  public Comment postComment(
-      String userId, String eventId, String content, LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+  private final TicketDatabase db;
+  private final AuthService auth;
+
+  public CommentService(TicketDatabase db, AuthService auth) {
+    this.db = requireNonNull(db, "database");
+    this.auth = requireNonNull(auth, "auth");
   }
 
-  /**
-   * Lists all public comments for an event (readable by participants, organizers, and admins).
-   *
-   * @param eventId target event ID
-   * @return chronological list of comments
-   */
+  public Comment postComment(String userId, String eventId, String content, LocalDateTime now) {
+    requireNonNull(now, "now");
+    return db.transactionManager().executeInTransaction(() -> {
+      var actor = auth.requireAuthenticatedRole(userId, UserRole.PARTICIPANT);
+      var event = db.eventRepository().findById(eventId)
+          .orElseThrow(() -> new ValidationException("场次不存在"));
+      if (event.getStatus() != EventStatus.FINISHED || now.isBefore(event.getEventTime())) {
+        throw new RuleViolationException("活动尚未完结");
+      }
+      boolean eligible = db.ticketRepository().findByUserId(actor.getUserId()).stream()
+          .anyMatch(ticket -> event.getEventId().equals(ticket.getEventId())
+              && ticket.isValidPurchaseForComment() && !now.isBefore(ticket.getPurchaseTime()));
+      if (!eligible) {
+        throw new RuleViolationException("仅本场有效持票人可发评");
+      }
+      Comment comment = new Comment(UUID.randomUUID().toString(), event.getEventId(),
+          actor.getUserId(), actor.getUsername(), content, now);
+      db.commentRepository().save(comment);
+      return comment;
+    });
+  }
+
   public List<Comment> listComments(String eventId) {
-    throw new UnsupportedOperationException("Contract stub");
+    return db.commentRepository().findByEventId(eventId);
   }
 }

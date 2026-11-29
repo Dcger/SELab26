@@ -8,6 +8,7 @@ public enum AuditAction {
   USER_REGISTER,
   /** Event draft created by organizer. */
   EVENT_CREATE,
+  EVENT_UPDATE,
   /** Event submitted by organizer for platform review. */
   EVENT_SUBMIT,
   /** Event approved or rejected by platform admin. */
@@ -24,6 +25,7 @@ public enum AuditAction {
   RULE_CONFIG,
   /** Order paid and ticket issued or late-payment auto-refunded. */
   ORDER_PAYMENT,
+  ORDER_CLOSE,
   /** Ticket refunded to participant. */
   TICKET_REFUND,
   /** Prepaid waitlist entry queued, auto-filled, or deadline-refunded. */

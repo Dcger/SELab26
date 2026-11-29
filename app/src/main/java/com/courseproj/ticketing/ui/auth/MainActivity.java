@@ -1,17 +1,145 @@
 package com.courseproj.ticketing.ui.auth;
 
+import android.content.Intent;
 import android.os.Bundle;
-import android.widget.TextView;
+import android.widget.ArrayAdapter;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.Spinner;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
-import com.courseproj.ticketing.R;
+import com.courseproj.ticketing.di.AppContainer;
+import com.courseproj.ticketing.model.UserAccount;
+import com.courseproj.ticketing.model.UserRole;
+import com.courseproj.ticketing.ui.admin.AdminConsoleActivity;
+import com.courseproj.ticketing.ui.client.ClientDashboardActivity;
+import com.courseproj.ticketing.ui.common.UiKit;
+import com.courseproj.ticketing.ui.scanner.ScannerTerminalActivity;
 
-/** Entry activity hosting role-based login and quick role switcher. */
+/** Entry activity hosting real-name registration, login, and one-tap demo role switching. */
 public class MainActivity extends AppCompatActivity {
+  private EditText usernameInput;
+  private EditText passwordInput;
+
   @Override
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
-    TextView placeholder = new TextView(this);
-    placeholder.setText(R.string.app_name);
-    setContentView(placeholder);
+    setTitle("活动票务与报名系统");
+    LinearLayout root = UiKit.createScrollableRoot(this);
+
+    LinearLayout loginCard = UiKit.card(this);
+    loginCard.addView(UiKit.heading(this, "账号登录"));
+    usernameInput = UiKit.input(this, "用户名", AppContainer.DEMO_BUYER_USER);
+    passwordInput = UiKit.input(this, "密码", AppContainer.DEMO_BUYER_PASS);
+    loginCard.addView(usernameInput);
+    loginCard.addView(passwordInput);
+    loginCard.addView(UiKit.button(this, "登录", v -> performLogin()));
+    loginCard.addView(UiKit.button(this, "新用户注册（公安实名模拟）", v -> showRegisterDialog()));
+    root.addView(loginCard);
+
+    LinearLayout quickCard = UiKit.card(this);
+    quickCard.addView(UiKit.heading(this, "演示账号一键切换"));
+    quickCard.addView(
+        UiKit.body(this, "预置数据已自动初始化：含今日可检票音乐节、实名限量场次及待审核场次。"));
+    quickCard.addView(
+        UiKit.button(
+            this,
+            "参与者 (buyer)",
+            v -> quickLogin(AppContainer.DEMO_BUYER_USER, AppContainer.DEMO_BUYER_PASS)));
+    quickCard.addView(
+        UiKit.button(
+            this,
+            "参与者 2 (buyer2)",
+            v -> quickLogin(AppContainer.DEMO_BUYER2_USER, AppContainer.DEMO_BUYER2_PASS)));
+    quickCard.addView(
+        UiKit.button(
+            this,
+            "活动组织方 (org)",
+            v -> quickLogin(AppContainer.DEMO_ORG_USER, AppContainer.DEMO_ORG_PASS)));
+    quickCard.addView(
+        UiKit.button(
+            this,
+            "现场检票员 (scanner)",
+            v -> quickLogin(AppContainer.DEMO_SCANNER_USER, AppContainer.DEMO_SCANNER_PASS)));
+    quickCard.addView(
+        UiKit.button(
+            this,
+            "平台管理员 (admin)",
+            v -> quickLogin(AppContainer.DEMO_ADMIN_USER, AppContainer.DEMO_ADMIN_PASS)));
+    root.addView(quickCard);
+  }
+
+  private void performLogin() {
+    quickLogin(UiKit.textOf(usernameInput), UiKit.textOf(passwordInput));
+  }
+
+  private void quickLogin(String username, String password) {
+    try {
+      UserAccount account = UiKit.container(this).authService().login(username, password);
+      routeToRoleHome(account);
+    } catch (RuntimeException ex) {
+      UiKit.alert(this, "登录失败", ex.getMessage());
+    }
+  }
+
+  private void showRegisterDialog() {
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    int pad = UiKit.dp(this, 16);
+    box.setPadding(pad, pad, pad, pad);
+
+    EditText userEt = UiKit.input(this, "用户名", "");
+    EditText phoneEt = UiKit.input(this, "手机号", "13800009999");
+    EditText passEt = UiKit.input(this, "密码", "Pass123!");
+    EditText tokenEt = UiKit.input(this, "公安实名令牌（填 INVALID/TIMEOUT 测拦截）", "PASS-NEW");
+    Spinner roleSpinner = new Spinner(this);
+    roleSpinner.setAdapter(
+        new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, UserRole.values()));
+
+    box.addView(userEt);
+    box.addView(phoneEt);
+    box.addView(passEt);
+    box.addView(roleSpinner);
+    box.addView(tokenEt);
+
+    new AlertDialog.Builder(this)
+        .setTitle("实名注册（本地不存姓名与身份证）")
+        .setView(box)
+        .setPositiveButton(
+            "注册并登录",
+            (d, w) -> {
+              try {
+                UserRole role = (UserRole) roleSpinner.getSelectedItem();
+                UserAccount created =
+                    UiKit.container(this)
+                        .authService()
+                        .register(
+                            UiKit.textOf(userEt),
+                            UiKit.textOf(phoneEt),
+                            UiKit.textOf(passEt),
+                            role,
+                            UiKit.textOf(tokenEt));
+                UiKit.toast(this, "注册成功：" + created.getUsername());
+                routeToRoleHome(created);
+              } catch (RuntimeException ex) {
+                UiKit.alert(this, "注册被拦截", ex.getMessage());
+              }
+            })
+        .setNegativeButton("取消", null)
+        .show();
+  }
+
+  private void routeToRoleHome(UserAccount account) {
+    Class<?> target =
+        switch (account.getRole()) {
+          case PARTICIPANT, ORGANIZER -> ClientDashboardActivity.class;
+          case INSPECTOR -> ScannerTerminalActivity.class;
+          case ADMIN -> AdminConsoleActivity.class;
+        };
+    Intent intent = new Intent(this, target);
+    intent.putExtra(UiKit.EXTRA_USER_ID, account.getUserId());
+    intent.putExtra(UiKit.EXTRA_USER_ROLE, account.getRole().name());
+    intent.putExtra(UiKit.EXTRA_USERNAME, account.getUsername());
+    startActivity(intent);
   }
 }

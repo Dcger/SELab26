@@ -442,6 +442,13 @@ public class Event {
     return !now.isBefore(this.saleStartTime) && now.isBefore(this.eventTime);
   }
 
+  /** Check-in remains open through the local calendar date of the event (REQ-012). */
+  public boolean isCheckInClosed(LocalDateTime now) {
+    requireNonNull(now, "now");
+    return status == EventStatus.FINISHED || status == EventStatus.CANCELED
+        || (eventTime != null && now.toLocalDate().isAfter(eventTime.toLocalDate()));
+  }
+
   /**
    * Computes the current contractual target ticket pool ({@code price * maxCapacity}).
    *

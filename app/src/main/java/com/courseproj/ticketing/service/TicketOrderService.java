@@ -1,105 +1,238 @@
 package com.courseproj.ticketing.service;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+
 import com.courseproj.ticketing.exception.AuthenticationException;
 import com.courseproj.ticketing.exception.InvalidStateTransitionException;
 import com.courseproj.ticketing.exception.PermissionDeniedException;
 import com.courseproj.ticketing.exception.RuleViolationException;
 import com.courseproj.ticketing.exception.ValidationException;
+import com.courseproj.ticketing.gateway.PaymentGateway;
+import com.courseproj.ticketing.gateway.ThirdPartyAuthGateway;
+import com.courseproj.ticketing.infra.db.TicketDatabase;
+import com.courseproj.ticketing.model.AuditAction;
+import com.courseproj.ticketing.model.AuditLog;
+import com.courseproj.ticketing.model.DomainConstants;
+import com.courseproj.ticketing.model.Event;
+import com.courseproj.ticketing.model.EventStatus;
+import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.Order;
+import com.courseproj.ticketing.model.OrderMode;
+import com.courseproj.ticketing.model.OrderStatus;
 import com.courseproj.ticketing.model.Ticket;
+import com.courseproj.ticketing.model.TicketStatus;
+import com.courseproj.ticketing.model.UserRole;
+import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.UUID;
 
-/**
- * High-concurrency atomic order creation, escrow payment confirmation, late-payment race handling,
- * and tiered/free ticket refund service corresponding to UML {@code TicketOrderService}.
- */
+/** Coordinates reservations, escrow callbacks and refunds under the shared escrow and DB locks. */
 public class TicketOrderService {
-  /**
-   * Atomically creates a BUY order (reserving 1 seat if stock > 0) or a WAITLIST order (when
-   * stock == 0) after verifying consent, sale window, anti-duplicate rules, and real-name auth.
-   *
-   * @param participantUserId acting participant user ID
-   * @param eventId target published event ID
-   * @param agreedToConsent whether buyer explicitly checked the informed consent notice
-   * @param realNameAuthToken ephemeral real-name token (required when event.requireRealName)
-   * @param now current reference timestamp
-   * @return created PENDING Order with expiresAt and escrow payment session initialized
-   * @throws PermissionDeniedException if caller is not a PARTICIPANT
-   * @throws ValidationException if {@code !agreedToConsent}
-   * @throws InvalidStateTransitionException if event is unpublished, CANCELED, FINISHED, or
-   *     {@code now < saleStartTime} or {@code now >= eventTime}
-   * @throws RuleViolationException if user already has a PENDING order or duplicate waitlist entry
-   * @throws AuthenticationException if event requires real-name verification and auth fails
-   */
-  public Order submitOrder(
-      String participantUserId,
-      String eventId,
-      boolean agreedToConsent,
-      String realNameAuthToken,
-      LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+  private final TicketDatabase db;
+  private final AuthService auth;
+  private final ThirdPartyAuthGateway identity;
+  private final PaymentGateway payments;
+  private final WaitlistService waitlists;
+
+  public TicketOrderService(TicketDatabase db, AuthService auth, ThirdPartyAuthGateway identity,
+      PaymentGateway payments) {
+    this.db = requireNonNull(db, "database");
+    this.auth = requireNonNull(auth, "auth");
+    this.identity = requireNonNull(identity, "identity");
+    this.payments = requireNonNull(payments, "payments");
+    this.waitlists = new WaitlistService(db, payments);
   }
 
-  /**
-   * Handles payment gateway success callback idempotently (sequence_diagram lines 62-96).
-   * If order is still PENDING and unexpired: issues unique Ticket (BUY) or enqueues WaitlistEntry
-   * (WAITLIST). If order was already CLOSED due to timeout, triggers one-time full auto-refund.
-   *
-   * @param orderId target order ID
-   * @param transactionId payment gateway transaction reference
-   * @param now callback processing timestamp
-   */
+  public Order submitOrder(String participantUserId, String eventId, boolean agreedToConsent,
+      String realNameAuthToken, LocalDateTime now) {
+    requireNonNull(now, "now");
+    return waitlists.withEscrow(() -> {
+      String buyer = participantId(participantUserId);
+      Event event = waitlists.event(eventId);
+      if (!agreedToConsent) {
+        throw new ValidationException("Informed consent is required");
+      }
+      if (!event.checkSaleAvailable(now)) {
+        throw new InvalidStateTransitionException("Ticket sales are closed");
+      }
+      String id = event.getEventId();
+      if (db.orderRepository().findPendingOrderByUserAndEvent(buyer, id).isPresent()
+          || db.waitlistRepository().findActiveByUserAndEvent(buyer, id).isPresent()) {
+        throw new RuleViolationException("Participant already has a pending order or queue entry");
+      }
+      if (event.isRequireRealName()
+          && !identity.verifyIdentity(event.getThirdPartyAuthApi(), realNameAuthToken)) {
+        throw new AuthenticationException("Event identity verification failed");
+      }
+      OrderMode mode = event.availableStock() > 0 ? OrderMode.BUY : OrderMode.WAITLIST;
+      if (mode == OrderMode.BUY) {
+        event.reserveOneSeat();
+        db.eventRepository().save(event);
+      }
+      Duration hold = Duration.ofMinutes(DomainConstants.DEFAULT_ORDER_EXPIRATION_MINUTES);
+      LocalDateTime expires = Duration.between(now, event.getEventTime()).compareTo(hold) < 0
+          ? event.getEventTime() : now.plus(hold);
+      Order order = new Order(UUID.randomUUID().toString(), buyer, id, mode, event.getPrice(),
+          now, expires);
+      db.orderRepository().save(order);
+      requireNonBlank(payments.createEscrowPayment(order.getOrderId(), order.getAmount(), expires),
+          "cashierToken");
+      return order;
+    });
+  }
+
   public void onPaymentSuccess(String orderId, String transactionId, LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    String txn = requireNonBlank(transactionId, "transactionId");
+    requireNonNull(now, "now");
+    waitlists.withEscrow(() -> {
+      Order order = waitlists.order(orderId);
+      if (order.getTransactionId() != null) {
+        if (!txn.equals(order.getTransactionId())) {
+          throw new RuleViolationException("Callback conflicts with recorded payment");
+        }
+        return null;
+      }
+      if (now.isBefore(order.getCreatedAt())) {
+        throw new ValidationException("Callback predates order");
+      }
+      Event event = waitlists.event(order.getEventId());
+      if (!payments.captureEscrowPayment(order.getOrderId(), txn)) {
+        throw new RuleViolationException("Escrow capture failed");
+      }
+      if (order.getStatus() == OrderStatus.CLOSED || order.isExpired(now)
+          || !event.checkSaleAvailable(now)) {
+        refundLatePayment(order, event, txn, now);
+      } else {
+        order.markPaid(txn, now);
+        db.orderRepository().save(order);
+        if (order.getMode() == OrderMode.BUY) {
+          event.confirmReservedSeatSold();
+          db.eventRepository().save(event);
+          String ticketId = UUID.randomUUID().toString();
+          db.ticketRepository().save(Ticket.issueForPaidOrder(ticketId, order, ticketId,
+              UUID.randomUUID().toString(), now));
+        } else {
+          waitlists.enqueueWaitlist(order, now);
+        }
+      }
+      audit(order, AuditAction.ORDER_PAYMENT, order.getOrderId(), now);
+      return null;
+    });
   }
 
-  /**
-   * Atomically closes a PENDING order upon user cancellation, payment failure, or timeout,
-   * releasing reserved stock at most once (sequence_diagram lines 98-120).
-   *
-   * @param orderId target order ID
-   * @param now current timestamp
-   * @return true if closed, false if payment had already succeeded prior to closure
-   */
   public boolean closeExpiredOrFailedOrder(String orderId, LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    requireNonNull(now, "now");
+    return waitlists.withEscrow(() -> closePending(waitlists.order(orderId), now));
   }
 
-  /**
-   * Scans and closes all PENDING orders whose expiresAt has passed, releasing reserved stock.
-   *
-   * @param now current reference timestamp
-   * @return number of expired orders closed
-   */
   public int sweepExpiredOrders(LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    return waitlists.withEscrow(() -> {
+      int closed = 0;
+      for (Order order : db.orderRepository().findExpiredPendingOrders(now)) {
+        if (closePending(order, now)) {
+          closed++;
+        }
+      }
+      return closed;
+    });
   }
 
-  /**
-   * Processes a participant's refund request on an UNUSED ticket (REQ-008 / REQ-009).
-   * Enforces the 48-hour cutoff and tiered handling fee for normal events, or grants 100%
-   * unconditional fee-free refund if the event was delayed, then triggers waitlist auto-fill.
-   *
-   * @param participantUserId acting ticket owner user ID
-   * @param ticketId target ticket ID
-   * @param now current reference timestamp
-   * @return refunded Ticket in REFUNDED status
-   * @throws PermissionDeniedException if caller does not own the ticket
-   * @throws InvalidStateTransitionException if ticket is CHECKED_IN, EXPIRED, or already REFUNDED
-   * @throws RuleViolationException if event is not delayed and less than 48 hours remain
-   */
+  private boolean closePending(Order order, LocalDateTime now) {
+    if (order.getStatus() != OrderStatus.PENDING) {
+      return order.getStatus() == OrderStatus.CLOSED;
+    }
+    if (now.isBefore(order.getCreatedAt())) {
+      throw new ValidationException("Closure predates order");
+    }
+    Event event = waitlists.event(order.getEventId());
+    if (!payments.closePayment(order.getOrderId())) {
+      String captured = payments.capturedTransactionId(order.getOrderId())
+          .orElseThrow(() -> new RuleViolationException("Escrow session could not be closed"));
+      if (!order.isExpired(now)) {
+        return false;
+      }
+      refundLatePayment(order, event, captured, now);
+      audit(order, AuditAction.ORDER_PAYMENT, order.getOrderId(), now);
+      return true;
+    }
+    closeLocal(order, event, now);
+    return true;
+  }
+
+  private void refundLatePayment(Order order, Event event, String txn, LocalDateTime now) {
+    if (order.getStatus() == OrderStatus.PENDING) {
+      closeLocal(order, event, now);
+    }
+    order.markRefunded(txn);
+    refundEscrow(order, order.getAmount());
+    db.orderRepository().save(order);
+  }
+
+  private void closeLocal(Order order, Event event, LocalDateTime now) {
+    order.markClosed();
+    db.orderRepository().save(order);
+    if (order.getMode() == OrderMode.BUY) {
+      event.releaseOneReservedSeat();
+      db.eventRepository().save(event);
+      waitlists.triggerAutoFill(event.getEventId(), 1, now);
+    }
+    audit(order, AuditAction.ORDER_CLOSE, order.getOrderId(), now);
+  }
+
   public Ticket refundTicket(String participantUserId, String ticketId, LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    requireNonNull(now, "now");
+    return waitlists.withEscrow(() -> {
+      String buyer = participantId(participantUserId);
+      Ticket ticket = db.ticketRepository().findById(ticketId)
+          .orElseThrow(() -> new ValidationException("Unknown ticket"));
+      if (!buyer.equals(ticket.getUserId())) {
+        throw new PermissionDeniedException("Only the ticket owner may request a refund");
+      }
+      Event event = waitlists.event(ticket.getEventId());
+      if (ticket.getStatus() != TicketStatus.UNUSED || event.getStatus() != EventStatus.PUBLISHED
+          || event.isCheckInClosed(now)) {
+        throw new InvalidStateTransitionException("Ticket is no longer eligible for refund");
+      }
+      if (now.isBefore(ticket.getPurchaseTime())) {
+        throw new ValidationException("Refund predates purchase");
+      }
+      Order order = waitlists.order(ticket.getOrderId());
+      Money fee = db.settlementRepository().getCurrentRule().calculateRefundFee(
+          ticket.getPaidAmount(), ChronoUnit.HOURS.between(now, event.getEventTime()),
+          event.isDelayed());
+      refundEscrow(order, ticket.getPaidAmount().subtract(fee));
+      order.markPaidOrderRefunded();
+      db.orderRepository().save(order);
+      ticket.transitState(TicketStatus.REFUNDED);
+      db.ticketRepository().save(ticket);
+      event.releaseOneSoldSeat();
+      db.eventRepository().save(event);
+      waitlists.triggerAutoFill(event.getEventId(), 1, now);
+      audit(order, AuditAction.TICKET_REFUND, ticket.getTicketId(), now);
+      return ticket;
+    });
   }
 
-  /**
-   * Lists all tickets/registrations belonging to the specified participant.
-   *
-   * @param participantUserId participant user ID
-   * @return list of participant tickets
-   */
   public List<Ticket> listParticipantTickets(String participantUserId) {
-    throw new UnsupportedOperationException("Contract stub");
+    return db.ticketRepository().findByUserId(participantId(participantUserId));
+  }
+
+  private String participantId(String id) {
+    return auth.requireAuthenticatedRole(id, UserRole.PARTICIPANT).getUserId();
+  }
+
+  private void refundEscrow(Order order, Money amount) {
+    if (!payments.refund(order.getOrderId(), amount)) {
+      throw new RuleViolationException("Escrow rejected refund");
+    }
+  }
+
+  private void audit(Order order, AuditAction action, String target, LocalDateTime now) {
+    db.auditLogRepository().append(new AuditLog(DomainConstants.AUDIT_LOG_ID_PREFIX
+        + UUID.randomUUID(), order.getUserId(), UserRole.PARTICIPANT, action, target,
+        now, order.getStatus().name()));
   }
 }

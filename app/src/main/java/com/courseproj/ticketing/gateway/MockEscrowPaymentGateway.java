@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 /**
  * Thread-safe standalone escrow payment gateway routing all buyer funds exclusively into the
@@ -130,6 +131,29 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
   private Money escrowBalance = Money.ZERO;
 
   @Override
+  public <T> T executeAtomically(Supplier<T> action) {
+    requireNonNull(action, "action");
+    lock.lock();
+    try {
+      var savedSessions = new LinkedHashMap<>(sessions);
+      var savedTransactions = new LinkedHashMap<>(orderIdByTransactionId);
+      Money savedBalance = escrowBalance;
+      try {
+        return action.get();
+      } catch (RuntimeException | Error failure) {
+        sessions.clear();
+        sessions.putAll(savedSessions);
+        orderIdByTransactionId.clear();
+        orderIdByTransactionId.putAll(savedTransactions);
+        escrowBalance = savedBalance;
+        throw failure;
+      }
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  @Override
   public String createEscrowPayment(String orderId, Money amount, LocalDateTime expiresAt) {
     String cleanOrderId = requireNonBlank(orderId, "orderId");
     Money checkedAmount = requireNonNull(amount, "amount");
@@ -179,6 +203,7 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
    * @param transactionId gateway payment transaction reference
    * @return true when funds are captured into platform public escrow (idempotent for same txnId)
    */
+  @Override
   public boolean captureEscrowPayment(String orderId, String transactionId) {
     String cleanOrderId = requireNonBlank(orderId, "orderId");
     String cleanTxnId = requireNonBlank(transactionId, "transactionId");
@@ -216,6 +241,12 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
     } finally {
       lock.unlock();
     }
+  }
+
+  @Override
+  public Optional<String> capturedTransactionId(String orderId) {
+    return findSession(orderId).filter(session -> session.getStatus() == EscrowSessionStatus.PAID)
+        .map(EscrowSessionSnapshot::getTransactionId);
   }
 
   @Override

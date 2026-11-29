@@ -2,12 +2,17 @@ package com.courseproj.ticketing.gateway;
 
 import com.courseproj.ticketing.model.Money;
 import java.time.LocalDateTime;
+import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * External payment gateway contract routing all ticket and waitlist funds exclusively into the
  * platform public escrow account rather than any administrator personal account (REQ-014).
  */
 public interface PaymentGateway {
+  /** Groups local escrow mutations with a database transaction. Acquire escrow before the DB. */
+  <T> T executeAtomically(Supplier<T> action);
+
   /**
    * Creates an escrow payment session bound to the platform public escrow account.
    *
@@ -17,6 +22,12 @@ public interface PaymentGateway {
    * @return cashier invocation token/reference string
    */
   String createEscrowPayment(String orderId, Money amount, LocalDateTime expiresAt);
+
+  /** Records receipt into escrow, idempotently for the same order and transaction. */
+  boolean captureEscrowPayment(String orderId, String transactionId);
+
+  /** Looks up a captured payment whose success callback may still be in flight. */
+  Optional<String> capturedTransactionId(String orderId);
 
   /**
    * Executes an idempotent original-route refund from platform escrow back to the buyer.
