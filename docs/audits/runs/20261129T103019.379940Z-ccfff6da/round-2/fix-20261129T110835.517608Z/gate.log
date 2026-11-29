@@ -1,0 +1,52 @@
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:javaPreCompileDebug
+> Task :app:generateDebugResValues
+> Task :app:checkDebugAarMetadata
+> Task :app:mapDebugSourceSetPaths
+> Task :app:generateDebugResources
+> Task :app:packageDebugResources
+> Task :app:createDebugCompatibleScreenManifests
+> Task :app:extractDeepLinksDebug
+> Task :app:parseDebugLocalResources
+> Task :app:mergeDebugResources
+> Task :app:processDebugMainManifest
+> Task :app:processDebugManifest
+> Task :app:preDebugUnitTestBuild UP-TO-DATE
+> Task :app:javaPreCompileDebugUnitTest
+> Task :app:processDebugUnitTestJavaRes NO-SOURCE
+> Task :app:processDebugManifestForPackage
+> Task :app:processDebugResources
+> Task :app:checkstyle
+> Task :app:compileDebugJavaWithJavac
+> Task :app:processDebugJavaRes
+> Task :app:bundleDebugClassesToCompileJar
+> Task :app:bundleDebugClassesToRuntimeJar
+
+> Task :app:compileDebugUnitTestJavaWithJavac FAILED
+/home/dcger/CourseProj/软件工程/01/app/src/test/java/com/courseproj/ticketing/infra/RepositoryRoundTwoAuditRegressionTest.java:399: error: cannot find symbol
+            AuditAction.EVENT_PUBLISH,
+                       ^
+  symbol:   variable EVENT_PUBLISH
+  location: class AuditAction
+1 error
+[Incubating] Problems report is available at: file:///home/dcger/CourseProj/%E8%BD%AF%E4%BB%B6%E5%B7%A5%E7%A8%8B/01/build/reports/problems/problems-report.html
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':app:compileDebugUnitTestJavaWithJavac'.
+> Compilation failed; see the compiler output below.
+  /home/dcger/CourseProj/软件工程/01/app/src/test/java/com/courseproj/ticketing/infra/RepositoryRoundTwoAuditRegressionTest.java:399: error: cannot find symbol
+              AuditAction.EVENT_PUBLISH,
+                         ^
+    symbol:   variable EVENT_PUBLISH
+    location: class AuditAction
+  1 error
+
+* Try:
+> Check your code and dependencies to fix the compilation error(s)
+> Run with --scan to get full insights.
+
+BUILD FAILED in 13s
+21 actionable tasks: 21 executed

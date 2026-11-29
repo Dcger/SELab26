@@ -8,7 +8,6 @@ import com.courseproj.ticketing.infra.db.entity.TicketEntity;
 import com.courseproj.ticketing.infra.db.entity.UserEntity;
 import com.courseproj.ticketing.infra.db.entity.WaitlistEntryEntity;
 import com.courseproj.ticketing.model.Event;
-import com.courseproj.ticketing.model.EventStatus;
 import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.OrderMode;
 import com.courseproj.ticketing.model.OrderStatus;

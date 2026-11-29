@@ -284,6 +284,10 @@ public class EntityMapperAndIntegrityTest {
       assertEquals(original.getPurchaseTime(), restored.getPurchaseTime());
     }
 
+    verifySeatlessRefundedAndWaitlistRoundTrips();
+  }
+
+  private static void verifySeatlessRefundedAndWaitlistRoundTrips() {
     Ticket seatlessRefunded =
         Ticket.rehydrate(
             Ticket.PersistedState.builder()
