@@ -1,20 +1,24 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+
 import com.courseproj.ticketing.exception.InvalidStateTransitionException;
+import com.courseproj.ticketing.exception.ValidationException;
 import java.time.LocalDateTime;
+import java.util.Objects;
 
 /**
  * Electronic ticket (registration record) enforcing globally unique ID and strict state machine.
  */
 public class Ticket {
-  private String ticketId;
-  private String orderId;
-  private String eventId;
-  private String userId;
+  private final String ticketId;
+  private final String orderId;
+  private final String eventId;
+  private final String userId;
   private String seatNumber;
   private String qrCode;
-  private LocalDateTime purchaseTime;
-  private Money paidAmount;
+  private final LocalDateTime purchaseTime;
+  private final Money paidAmount;
   private TicketStatus status;
 
   /**
@@ -36,10 +40,16 @@ public class Ticket {
       Money paidAmount,
       LocalDateTime purchaseTime,
       TicketStatus status) {
-    this.ticketId = ticketId;
-    this.orderId = orderId;
-    this.eventId = eventId;
-    this.userId = userId;
+    this.ticketId = requireNonBlank(ticketId, "ticketId");
+    this.orderId = requireNonBlank(orderId, "orderId");
+    this.eventId = requireNonBlank(eventId, "eventId");
+    this.userId = requireNonBlank(userId, "userId");
+    if (paidAmount == null || !paidAmount.isPositive()) {
+      throw new ValidationException("paidAmount must be strictly positive");
+    }
+    if (purchaseTime == null || status == null) {
+      throw new ValidationException("purchaseTime and status must not be null");
+    }
     this.paidAmount = paidAmount;
     this.purchaseTime = purchaseTime;
     this.status = status;
@@ -48,21 +58,38 @@ public class Ticket {
   /**
    * Assigns seat number and unique single-use verification QR code payload upon issuance.
    *
-   * @param seatNumber allocated venue seat label
-   * @param qrCode globally unique verification QR token
+   * @param allocatedSeatNumber allocated venue seat label
+   * @param uniqueQrCode globally unique verification QR token
    */
-  public void assignSeatAndQrCode(String seatNumber, String qrCode) {
-    throw new UnsupportedOperationException("Contract stub");
+  public void assignSeatAndQrCode(String allocatedSeatNumber, String uniqueQrCode) {
+    this.seatNumber = requireNonBlank(allocatedSeatNumber, "seatNumber");
+    this.qrCode = requireNonBlank(uniqueQrCode, "qrCode");
   }
 
   /**
    * Evaluates whether transitioning from current status to target status is legal under REQ-006.
+   * Allowed transitions:
+   * - WAITLISTING -> UNUSED, WAITLIST_REFUNDED, REFUNDED
+   * - UNUSED -> CHECKED_IN, REFUNDED, EXPIRED
+   * All reverse and post-terminal transitions are strictly forbidden.
    *
    * @param target desired next status
    * @return true if legal, false for any reverse or terminal-outward transition
    */
   public boolean canTransitTo(TicketStatus target) {
-    throw new UnsupportedOperationException("Contract stub");
+    if (target == null || target == this.status) {
+      return false;
+    }
+    return switch (this.status) {
+      case WAITLISTING -> target == TicketStatus.UNUSED
+          || target == TicketStatus.WAITLIST_REFUNDED
+          || target == TicketStatus.REFUNDED;
+      case UNUSED -> target == TicketStatus.CHECKED_IN
+          || target == TicketStatus.REFUNDED
+          || target == TicketStatus.EXPIRED;
+      case CHECKED_IN, REFUNDED, WAITLIST_REFUNDED, EXPIRED -> false;
+      default -> false;
+    };
   }
 
   /**
@@ -72,42 +99,73 @@ public class Ticket {
    * @throws InvalidStateTransitionException if {@code !canTransitTo(target)}
    */
   public void transitState(TicketStatus target) {
-    throw new UnsupportedOperationException("Contract stub");
+    if (!canTransitTo(target)) {
+      throw new InvalidStateTransitionException(
+          "Illegal ticket state transition from " + this.status + " to " + target);
+    }
+    this.status = target;
+  }
+
+  /**
+   * Checks whether this ticket confers post-event comment eligibility (valid non-refunded ticket).
+   *
+   * @return true if status is UNUSED, CHECKED_IN, or EXPIRED
+   */
+  public boolean isValidPurchaseForComment() {
+    return this.status == TicketStatus.UNUSED
+        || this.status == TicketStatus.CHECKED_IN
+        || this.status == TicketStatus.EXPIRED;
   }
 
   public String getTicketId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return ticketId;
   }
 
   public String getOrderId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return orderId;
   }
 
   public String getEventId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return eventId;
   }
 
   public String getUserId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return userId;
   }
 
   public String getSeatNumber() {
-    throw new UnsupportedOperationException("Contract stub");
+    return seatNumber;
   }
 
   public String getQrCode() {
-    throw new UnsupportedOperationException("Contract stub");
+    return qrCode;
   }
 
   public LocalDateTime getPurchaseTime() {
-    throw new UnsupportedOperationException("Contract stub");
+    return purchaseTime;
   }
 
   public Money getPaidAmount() {
-    throw new UnsupportedOperationException("Contract stub");
+    return paidAmount;
   }
 
   public TicketStatus getStatus() {
-    throw new UnsupportedOperationException("Contract stub");
+    return status;
+  }
+
+  @Override
+  public boolean equals(Object obj) {
+    if (this == obj) {
+      return true;
+    }
+    if (!(obj instanceof Ticket other)) {
+      return false;
+    }
+    return Objects.equals(this.ticketId, other.ticketId);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(this.ticketId);
   }
 }

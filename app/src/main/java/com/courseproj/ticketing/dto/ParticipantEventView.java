@@ -1,5 +1,10 @@
 package com.courseproj.ticketing.dto;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+
+import com.courseproj.ticketing.model.DomainConstants;
+import com.courseproj.ticketing.model.Event;
 import com.courseproj.ticketing.model.EventDetail;
 import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.RemainingStatus;
@@ -16,7 +21,10 @@ public class ParticipantEventView {
   private final LocalDateTime saleStartTime;
   private final Money price;
   private final RemainingStatus remainingStatus;
+  private final boolean delayed;
   private final boolean requireRealName;
+  private final BigDecimal displayedCommissionRate;
+  private final BigDecimal displayedCancelPenaltyRate;
   private final EventDetail detail;
 
   /**
@@ -40,46 +48,105 @@ public class ParticipantEventView {
       RemainingStatus remainingStatus,
       boolean requireRealName,
       EventDetail detail) {
-    this.eventId = eventId;
-    this.title = title;
+    validateCoreFields(eventId, title, eventTime, saleStartTime, price, remainingStatus, detail);
+    this.eventId = eventId.trim();
+    this.title = title.trim();
     this.eventTime = eventTime;
     this.saleStartTime = saleStartTime;
     this.price = price;
     this.remainingStatus = remainingStatus;
+    this.delayed = false;
     this.requireRealName = requireRealName;
+    this.displayedCommissionRate = DomainConstants.DEFAULT_COMMISSION_RATE;
+    this.displayedCancelPenaltyRate = DomainConstants.DEFAULT_CANCEL_PENALTY_RATE;
     this.detail = detail;
   }
 
+  private ParticipantEventView(Event event) {
+    RemainingStatus computedStatus = event.getRemainingStatus();
+    validateCoreFields(
+        event.getEventId(),
+        event.getTitle(),
+        event.getEventTime(),
+        event.getSaleStartTime(),
+        event.getPrice(),
+        computedStatus,
+        event.getDetail());
+    this.eventId = event.getEventId();
+    this.title = event.getTitle();
+    this.eventTime = event.getEventTime();
+    this.saleStartTime = event.getSaleStartTime();
+    this.price = event.getPrice();
+    this.remainingStatus = computedStatus;
+    this.delayed = event.isDelayed();
+    this.requireRealName = event.isRequireRealName();
+    this.displayedCommissionRate = event.getCommissionRateSnapshot();
+    this.displayedCancelPenaltyRate = event.getCancelPenaltyRateSnapshot();
+    this.detail = event.getDetail();
+  }
+
+  private static void validateCoreFields(
+      String eventId,
+      String title,
+      LocalDateTime eventTime,
+      LocalDateTime saleStartTime,
+      Money price,
+      RemainingStatus remainingStatus,
+      EventDetail detail) {
+    requireNonBlank(eventId, "eventId");
+    requireNonBlank(title, "title");
+    requireNonNull(eventTime, "eventTime");
+    requireNonNull(saleStartTime, "saleStartTime");
+    requireNonNull(price, "price");
+    requireNonNull(remainingStatus, "remainingStatus");
+    requireNonNull(detail, "detail");
+  }
+
+  /**
+   * Projects an {@link Event} aggregate into a desensitized participant storefront view.
+   * Exact stock numbers (maxCapacity, soldCount, reservedCount) are strictly stripped.
+   *
+   * @param event source event aggregate
+   * @return desensitized ParticipantEventView
+   */
+  public static ParticipantEventView fromEvent(Event event) {
+    return new ParticipantEventView(requireNonNull(event, "event"));
+  }
+
   public String getEventId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return eventId;
   }
 
   public String getTitle() {
-    throw new UnsupportedOperationException("Contract stub");
+    return title;
   }
 
   public LocalDateTime getEventTime() {
-    throw new UnsupportedOperationException("Contract stub");
+    return eventTime;
   }
 
   public LocalDateTime getSaleStartTime() {
-    throw new UnsupportedOperationException("Contract stub");
+    return saleStartTime;
   }
 
   public Money getPrice() {
-    throw new UnsupportedOperationException("Contract stub");
+    return price;
   }
 
   public RemainingStatus getRemainingStatus() {
-    throw new UnsupportedOperationException("Contract stub");
+    return remainingStatus;
+  }
+
+  public boolean isDelayed() {
+    return delayed;
   }
 
   public boolean isRequireRealName() {
-    throw new UnsupportedOperationException("Contract stub");
+    return requireRealName;
   }
 
   public EventDetail getDetail() {
-    throw new UnsupportedOperationException("Contract stub");
+    return detail;
   }
 
   /**
@@ -88,6 +155,15 @@ public class ParticipantEventView {
    * @return commission rate snapshot
    */
   public BigDecimal getDisplayedCommissionRate() {
-    throw new UnsupportedOperationException("Contract stub");
+    return displayedCommissionRate;
+  }
+
+  /**
+   * Exposes cancellation penalty rate snapshot for transparent checkout display (REQ-014).
+   *
+   * @return cancellation penalty rate snapshot
+   */
+  public BigDecimal getDisplayedCancelPenaltyRate() {
+    return displayedCancelPenaltyRate;
   }
 }

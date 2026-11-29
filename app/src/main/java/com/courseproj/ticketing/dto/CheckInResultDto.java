@@ -1,5 +1,7 @@
 package com.courseproj.ticketing.dto;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+
 /**
  * Desensitized QR check-in verification response strictly omitting buyer identity and phone.
  */
@@ -19,24 +21,45 @@ public class CheckInResultDto {
    */
   public CheckInResultDto(boolean valid, String ticketId, String seatNumber, String message) {
     this.valid = valid;
-    this.ticketId = ticketId;
-    this.seatNumber = seatNumber;
-    this.message = message;
+    this.ticketId = ticketId == null || ticketId.trim().isEmpty() ? null : ticketId.trim();
+    this.seatNumber = seatNumber == null || seatNumber.trim().isEmpty() ? null : seatNumber.trim();
+    this.message = requireNonBlank(message, "message");
+  }
+
+  /**
+   * Factory helper creating a VALID check-in response.
+   *
+   * @param ticketId verified ticket ID
+   * @param seatNumber allocated seat label
+   * @return valid CheckInResultDto
+   */
+  public static CheckInResultDto valid(String ticketId, String seatNumber) {
+    return new CheckInResultDto(true, ticketId, seatNumber, "VALID");
+  }
+
+  /**
+   * Factory helper creating an INVALID check-in response without exposing PII.
+   *
+   * @param reason desensitized rejection reason
+   * @return invalid CheckInResultDto
+   */
+  public static CheckInResultDto invalid(String reason) {
+    return new CheckInResultDto(false, null, null, reason);
   }
 
   public boolean isValid() {
-    throw new UnsupportedOperationException("Contract stub");
+    return valid;
   }
 
   public String getTicketId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return ticketId;
   }
 
   public String getSeatNumber() {
-    throw new UnsupportedOperationException("Contract stub");
+    return seatNumber;
   }
 
   public String getMessage() {
-    throw new UnsupportedOperationException("Contract stub");
+    return message;
   }
 }

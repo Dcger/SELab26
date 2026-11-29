@@ -1,5 +1,10 @@
 package com.courseproj.ticketing.dto;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+import static com.courseproj.ticketing.model.DomainPreconditions.requirePositive;
+
+import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.model.EventDetail;
 import com.courseproj.ticketing.model.Money;
 import java.time.LocalDateTime;
@@ -18,7 +23,7 @@ public class EventDraftCommand {
   private final EventDetail detail;
 
   /**
-   * Constructs an event draft creation/update command.
+   * Constructs and validates an event draft creation/update command.
    *
    * @param title event title
    * @param eventTime scheduled event start date-time
@@ -38,45 +43,56 @@ public class EventDraftCommand {
       boolean requireRealName,
       String thirdPartyAuthApi,
       EventDetail detail) {
-    this.title = title;
-    this.eventTime = eventTime;
-    this.saleStartTime = saleStartTime;
+    this.title = requireNonBlank(title, "title");
+    this.eventTime = requireNonNull(eventTime, "eventTime");
+    this.saleStartTime = requireNonNull(saleStartTime, "saleStartTime");
+    if (saleStartTime.isAfter(eventTime)) {
+      throw new ValidationException("saleStartTime must not be after eventTime");
+    }
+    if (price == null || !price.isPositive()) {
+      throw new ValidationException("Ticket price must be strictly positive");
+    }
     this.price = price;
-    this.maxCapacity = maxCapacity;
+    this.maxCapacity = requirePositive(maxCapacity, "maxCapacity");
+    String cleanAuthApi = thirdPartyAuthApi == null ? "" : thirdPartyAuthApi.trim();
+    if (requireRealName && cleanAuthApi.isEmpty()) {
+      throw new ValidationException("thirdPartyAuthApi is required when requireRealName is true");
+    }
     this.requireRealName = requireRealName;
-    this.thirdPartyAuthApi = thirdPartyAuthApi;
-    this.detail = detail;
+    this.thirdPartyAuthApi = cleanAuthApi;
+    this.detail = requireNonNull(detail, "detail");
+    this.detail.validateContent();
   }
 
   public String getTitle() {
-    throw new UnsupportedOperationException("Contract stub");
+    return title;
   }
 
   public LocalDateTime getEventTime() {
-    throw new UnsupportedOperationException("Contract stub");
+    return eventTime;
   }
 
   public LocalDateTime getSaleStartTime() {
-    throw new UnsupportedOperationException("Contract stub");
+    return saleStartTime;
   }
 
   public Money getPrice() {
-    throw new UnsupportedOperationException("Contract stub");
+    return price;
   }
 
   public int getMaxCapacity() {
-    throw new UnsupportedOperationException("Contract stub");
+    return maxCapacity;
   }
 
   public boolean isRequireRealName() {
-    throw new UnsupportedOperationException("Contract stub");
+    return requireRealName;
   }
 
   public String getThirdPartyAuthApi() {
-    throw new UnsupportedOperationException("Contract stub");
+    return thirdPartyAuthApi;
   }
 
   public EventDetail getDetail() {
-    throw new UnsupportedOperationException("Contract stub");
+    return detail;
   }
 }

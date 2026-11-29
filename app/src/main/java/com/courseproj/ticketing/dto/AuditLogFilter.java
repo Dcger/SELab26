@@ -1,6 +1,8 @@
 package com.courseproj.ticketing.dto;
 
+import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.model.AuditAction;
+import com.courseproj.ticketing.model.AuditLog;
 import java.time.LocalDateTime;
 
 /**
@@ -25,25 +27,59 @@ public class AuditLogFilter {
       LocalDateTime toTime,
       String operatorId,
       AuditAction actionType) {
+    if (fromTime != null && toTime != null && fromTime.isAfter(toTime)) {
+      throw new ValidationException("fromTime must not be after toTime");
+    }
     this.fromTime = fromTime;
     this.toTime = toTime;
-    this.operatorId = operatorId;
+    this.operatorId = operatorId == null || operatorId.trim().isEmpty() ? null : operatorId.trim();
     this.actionType = actionType;
   }
 
+  /**
+   * Returns a wildcard filter matching all audit logs.
+   *
+   * @return wildcard AuditLogFilter
+   */
+  public static AuditLogFilter all() {
+    return new AuditLogFilter(null, null, null, null);
+  }
+
+  /**
+   * Evaluates whether a given AuditLog entry satisfies all non-null predicates in this filter.
+   *
+   * @param log candidate audit log entry
+   * @return true if matched
+   */
+  public boolean matches(AuditLog log) {
+    if (log == null) {
+      return false;
+    }
+    if (fromTime != null && log.getTimestamp().isBefore(fromTime)) {
+      return false;
+    }
+    if (toTime != null && log.getTimestamp().isAfter(toTime)) {
+      return false;
+    }
+    if (operatorId != null && !operatorId.equals(log.getOperatorId())) {
+      return false;
+    }
+    return actionType == null || actionType == log.getActionType();
+  }
+
   public LocalDateTime getFromTime() {
-    throw new UnsupportedOperationException("Contract stub");
+    return fromTime;
   }
 
   public LocalDateTime getToTime() {
-    throw new UnsupportedOperationException("Contract stub");
+    return toTime;
   }
 
   public String getOperatorId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return operatorId;
   }
 
   public AuditAction getActionType() {
-    throw new UnsupportedOperationException("Contract stub");
+    return actionType;
   }
 }

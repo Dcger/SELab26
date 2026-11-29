@@ -1,14 +1,20 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * On-site ticket inspector / turnstile account scoped to explicitly authorized events (REQ-012).
  */
 public class Inspector extends UserAccount {
-  private String inspectorId;
-  private String deviceId;
-  private List<String> authorizedEventIds;
+  private final String inspectorId;
+  private final String deviceId;
+  private final Set<String> authorizedEventIds;
 
   /**
    * Constructs an inspector account.
@@ -30,9 +36,23 @@ public class Inspector extends UserAccount {
       String deviceId,
       List<String> authorizedEventIds) {
     super(userId, username, passwordHash, phone, UserRole.INSPECTOR, true);
-    this.inspectorId = inspectorId;
-    this.deviceId = deviceId;
-    this.authorizedEventIds = authorizedEventIds;
+    this.inspectorId = requireNonBlank(inspectorId, "inspectorId");
+    this.deviceId = requireNonBlank(deviceId, "deviceId");
+    this.authorizedEventIds = new LinkedHashSet<>();
+    if (authorizedEventIds != null) {
+      for (String eventId : authorizedEventIds) {
+        this.authorizedEventIds.add(requireNonBlank(eventId, "authorizedEventId"));
+      }
+    }
+  }
+
+  /**
+   * Grants on-site check-in verification permission for the specified event idempotently.
+   *
+   * @param eventId target event identifier
+   */
+  public void grantEventAuthorization(String eventId) {
+    this.authorizedEventIds.add(requireNonBlank(eventId, "eventId"));
   }
 
   /**
@@ -42,18 +62,21 @@ public class Inspector extends UserAccount {
    * @return true if authorized for the event
    */
   public boolean isAuthorizedFor(String eventId) {
-    throw new UnsupportedOperationException("Contract stub");
+    if (eventId == null || eventId.trim().isEmpty()) {
+      return false;
+    }
+    return this.authorizedEventIds.contains(eventId.trim());
   }
 
   public String getInspectorId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return inspectorId;
   }
 
   public String getDeviceId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return deviceId;
   }
 
   public List<String> getAuthorizedEventIds() {
-    throw new UnsupportedOperationException("Contract stub");
+    return Collections.unmodifiableList(new ArrayList<>(authorizedEventIds));
   }
 }

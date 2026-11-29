@@ -1,9 +1,16 @@
 package com.courseproj.ticketing.dto;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNegative;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+import static com.courseproj.ticketing.model.DomainPreconditions.requirePositive;
+
 import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.RemainingStatus;
 import java.time.LocalDate;
+import java.util.Collections;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Desensitized event statistics view for organizers containing daily aggregates without PII.
@@ -39,45 +46,51 @@ public class OrganizerStatsDto {
       Money grossTicketRevenue,
       Money estimatedOrSettledNetIncome,
       int organizerDelayCount) {
-    this.eventId = eventId;
-    this.maxCapacity = maxCapacity;
-    this.activeParticipantCount = activeParticipantCount;
-    this.remainingStatus = remainingStatus;
-    this.salesCountByDate = salesCountByDate;
-    this.grossTicketRevenue = grossTicketRevenue;
-    this.estimatedOrSettledNetIncome = estimatedOrSettledNetIncome;
-    this.organizerDelayCount = organizerDelayCount;
+    this.eventId = requireNonBlank(eventId, "eventId");
+    this.maxCapacity = requirePositive(maxCapacity, "maxCapacity");
+    this.activeParticipantCount =
+        requireNonNegative(activeParticipantCount, "activeParticipantCount");
+    this.remainingStatus = requireNonNull(remainingStatus, "remainingStatus");
+    Map<LocalDate, Integer> sortedCopy = new TreeMap<>();
+    if (salesCountByDate != null) {
+      sortedCopy.putAll(salesCountByDate);
+    }
+    this.salesCountByDate = Collections.unmodifiableMap(sortedCopy);
+    this.grossTicketRevenue = requireNonNull(grossTicketRevenue, "grossTicketRevenue");
+    this.estimatedOrSettledNetIncome =
+        requireNonNull(estimatedOrSettledNetIncome, "estimatedOrSettledNetIncome");
+    this.organizerDelayCount = requireNonNegative(organizerDelayCount, "organizerDelayCount");
   }
 
   public String getEventId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return eventId;
   }
 
   public int getMaxCapacity() {
-    throw new UnsupportedOperationException("Contract stub");
+    return maxCapacity;
   }
 
   public int getActiveParticipantCount() {
-    throw new UnsupportedOperationException("Contract stub");
+    return activeParticipantCount;
   }
 
   public RemainingStatus getRemainingStatus() {
-    throw new UnsupportedOperationException("Contract stub");
+    return remainingStatus;
   }
 
   public Map<LocalDate, Integer> getSalesCountByDate() {
-    throw new UnsupportedOperationException("Contract stub");
+    return salesCountByDate;
   }
 
   public Money getGrossTicketRevenue() {
-    throw new UnsupportedOperationException("Contract stub");
+    return grossTicketRevenue;
   }
 
   public Money getEstimatedOrSettledNetIncome() {
-    throw new UnsupportedOperationException("Contract stub");
+    return estimatedOrSettledNetIncome;
   }
 
   public int getOrganizerDelayCount() {
-    throw new UnsupportedOperationException("Contract stub");
+    return organizerDelayCount;
   }
 }

@@ -1,5 +1,8 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+
 import com.courseproj.ticketing.exception.ValidationException;
 import java.time.LocalDateTime;
 
@@ -7,12 +10,12 @@ import java.time.LocalDateTime;
  * Immutable post-event participant review publicly readable and protected against deletion.
  */
 public class Comment {
-  private String commentId;
-  private String eventId;
-  private String userId;
-  private String authorUsername;
-  private String content;
-  private LocalDateTime createdAt;
+  private final String commentId;
+  private final String eventId;
+  private final String userId;
+  private final String authorUsername;
+  private final String content;
+  private final LocalDateTime createdAt;
 
   /**
    * Constructs a post-event comment entity.
@@ -31,12 +34,13 @@ public class Comment {
       String authorUsername,
       String content,
       LocalDateTime createdAt) {
-    this.commentId = commentId;
-    this.eventId = eventId;
-    this.userId = userId;
-    this.authorUsername = authorUsername;
+    this.commentId = requireNonBlank(commentId, "commentId");
+    this.eventId = requireNonBlank(eventId, "eventId");
+    this.userId = requireNonBlank(userId, "userId");
+    this.authorUsername = requireNonBlank(authorUsername, "authorUsername");
+    this.createdAt = requireNonNull(createdAt, "createdAt");
     this.content = content;
-    this.createdAt = createdAt;
+    validateNotEmpty();
   }
 
   /**
@@ -45,31 +49,34 @@ public class Comment {
    * @return true if valid
    * @throws ValidationException if content is null or blank
    */
-  public boolean validateNotEmpty() {
-    throw new UnsupportedOperationException("Contract stub");
+  public final boolean validateNotEmpty() {
+    if (this.content == null || this.content.trim().isEmpty()) {
+      throw new ValidationException("Comment content must not be blank");
+    }
+    return true;
   }
 
   public String getCommentId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return commentId;
   }
 
   public String getEventId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return eventId;
   }
 
   public String getUserId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return userId;
   }
 
   public String getAuthorUsername() {
-    throw new UnsupportedOperationException("Contract stub");
+    return authorUsername;
   }
 
   public String getContent() {
-    throw new UnsupportedOperationException("Contract stub");
+    return content;
   }
 
   public LocalDateTime getCreatedAt() {
-    throw new UnsupportedOperationException("Contract stub");
+    return createdAt;
   }
 }

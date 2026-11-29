@@ -1,5 +1,6 @@
 package com.courseproj.ticketing.dto;
 
+import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.model.RemainingStatus;
 import java.time.LocalDateTime;
 
@@ -28,30 +29,42 @@ public class EventSearchCriteria {
       LocalDateTime startTimeTo,
       RemainingStatus remainingStatusFilter,
       boolean includeUpcomingSales) {
-    this.keyword = keyword;
+    if (startTimeFrom != null && startTimeTo != null && startTimeFrom.isAfter(startTimeTo)) {
+      throw new ValidationException("startTimeFrom must not be after startTimeTo");
+    }
+    this.keyword = keyword == null ? "" : keyword.trim();
     this.startTimeFrom = startTimeFrom;
     this.startTimeTo = startTimeTo;
     this.remainingStatusFilter = remainingStatusFilter;
     this.includeUpcomingSales = includeUpcomingSales;
   }
 
+  /**
+   * Creates an unfiltered storefront criteria including both active and upcoming sales.
+   *
+   * @return default storefront search criteria
+   */
+  public static EventSearchCriteria allPublished() {
+    return new EventSearchCriteria("", null, null, null, true);
+  }
+
   public String getKeyword() {
-    throw new UnsupportedOperationException("Contract stub");
+    return keyword;
   }
 
   public LocalDateTime getStartTimeFrom() {
-    throw new UnsupportedOperationException("Contract stub");
+    return startTimeFrom;
   }
 
   public LocalDateTime getStartTimeTo() {
-    throw new UnsupportedOperationException("Contract stub");
+    return startTimeTo;
   }
 
   public RemainingStatus getRemainingStatusFilter() {
-    throw new UnsupportedOperationException("Contract stub");
+    return remainingStatusFilter;
   }
 
   public boolean isIncludeUpcomingSales() {
-    throw new UnsupportedOperationException("Contract stub");
+    return includeUpcomingSales;
   }
 }

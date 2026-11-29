@@ -1,10 +1,12 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+
 /**
  * Platform administrator entity responsible for rule governance, event review, and settlement.
  */
 public class PlatformAdmin extends UserAccount {
-  private String adminId;
+  private final String adminId;
 
   /**
    * Constructs a platform administrator account.
@@ -22,10 +24,10 @@ public class PlatformAdmin extends UserAccount {
       String passwordHash,
       String phone) {
     super(userId, username, passwordHash, phone, UserRole.ADMIN, true);
-    this.adminId = adminId;
+    this.adminId = requireNonBlank(adminId, "adminId");
   }
 
   public String getAdminId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return adminId;
   }
 }

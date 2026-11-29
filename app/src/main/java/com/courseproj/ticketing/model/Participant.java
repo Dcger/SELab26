@@ -1,12 +1,14 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+
 import java.time.LocalDateTime;
 
 /**
  * Event participant (ticket buyer) domain entity corresponding to UML Participant class.
  */
 public class Participant extends UserAccount {
-  private LocalDateTime registeredAt;
+  private final LocalDateTime registeredAt;
 
   /**
    * Constructs a participant account.
@@ -26,10 +28,10 @@ public class Participant extends UserAccount {
       boolean realNameVerified,
       LocalDateTime registeredAt) {
     super(userId, username, passwordHash, phone, UserRole.PARTICIPANT, realNameVerified);
-    this.registeredAt = registeredAt;
+    this.registeredAt = requireNonNull(registeredAt, "registeredAt");
   }
 
   public LocalDateTime getRegisteredAt() {
-    throw new UnsupportedOperationException("Contract stub");
+    return registeredAt;
   }
 }

@@ -1,10 +1,14 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNegative;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+
 /**
  * Event organizer (ticket seller) domain entity tracking cumulative delay count and settled income.
  */
 public class Organizer extends UserAccount {
-  private String organizerId;
+  private final String organizerId;
   private int delayCount;
   private Money totalSettledIncome;
 
@@ -30,16 +34,16 @@ public class Organizer extends UserAccount {
       int delayCount,
       Money totalSettledIncome) {
     super(userId, username, passwordHash, phone, UserRole.ORGANIZER, realNameVerified);
-    this.organizerId = organizerId;
-    this.delayCount = delayCount;
-    this.totalSettledIncome = totalSettledIncome;
+    this.organizerId = requireNonBlank(organizerId, "organizerId");
+    this.delayCount = requireNonNegative(delayCount, "delayCount");
+    this.totalSettledIncome = requireNonNull(totalSettledIncome, "totalSettledIncome");
   }
 
   /**
    * Increments the organizer delay counter by one upon postponing a published event.
    */
   public void recordDelay() {
-    throw new UnsupportedOperationException("Contract stub");
+    this.delayCount = this.delayCount + 1;
   }
 
   /**
@@ -48,18 +52,18 @@ public class Organizer extends UserAccount {
    * @param netIncome settled net amount for an event
    */
   public void addSettledIncome(Money netIncome) {
-    throw new UnsupportedOperationException("Contract stub");
+    this.totalSettledIncome = this.totalSettledIncome.add(requireNonNull(netIncome, "netIncome"));
   }
 
   public String getOrganizerId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return organizerId;
   }
 
   public int getDelayCount() {
-    throw new UnsupportedOperationException("Contract stub");
+    return delayCount;
   }
 
   public Money getTotalSettledIncome() {
-    throw new UnsupportedOperationException("Contract stub");
+    return totalSettledIncome;
   }
 }

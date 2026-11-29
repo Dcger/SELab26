@@ -1,5 +1,8 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+
 import java.time.LocalDateTime;
 
 /**
@@ -33,40 +36,40 @@ public class AuditLog {
       String targetObjectId,
       LocalDateTime timestamp,
       String result) {
-    this.logId = logId;
-    this.operatorId = operatorId;
-    this.operatorRole = operatorRole;
-    this.actionType = actionType;
-    this.targetObjectId = targetObjectId;
-    this.timestamp = timestamp;
-    this.result = result;
+    this.logId = requireNonBlank(logId, "logId");
+    this.operatorId = requireNonBlank(operatorId, "operatorId");
+    this.operatorRole = requireNonNull(operatorRole, "operatorRole");
+    this.actionType = requireNonNull(actionType, "actionType");
+    this.targetObjectId = targetObjectId == null ? "" : targetObjectId.trim();
+    this.timestamp = requireNonNull(timestamp, "timestamp");
+    this.result = requireNonBlank(result, "result");
   }
 
   public String getLogId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return logId;
   }
 
   public String getOperatorId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return operatorId;
   }
 
   public UserRole getOperatorRole() {
-    throw new UnsupportedOperationException("Contract stub");
+    return operatorRole;
   }
 
   public AuditAction getActionType() {
-    throw new UnsupportedOperationException("Contract stub");
+    return actionType;
   }
 
   public String getTargetObjectId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return targetObjectId;
   }
 
   public LocalDateTime getTimestamp() {
-    throw new UnsupportedOperationException("Contract stub");
+    return timestamp;
   }
 
   public String getResult() {
-    throw new UnsupportedOperationException("Contract stub");
+    return result;
   }
 }

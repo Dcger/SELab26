@@ -18,6 +18,27 @@ public final class DomainConstants {
   /** Standard currency scale for all monetary calculations. */
   public static final int MONEY_SCALE = 2;
 
+  /** Upper bound (100%) for commission, penalty, and refund fee rates. */
+  public static final BigDecimal MAX_RATE_BOUND = BigDecimal.ONE;
+
+  /** Default platform rule identifier. */
+  public static final String DEFAULT_RULE_ID = "GLOBAL_PLATFORM_RULE";
+
+  /** Default platform commission rate (8.5%). */
+  public static final BigDecimal DEFAULT_COMMISSION_RATE = new BigDecimal("0.085");
+
+  /** Default organizer delay penalty rate (5.0%). */
+  public static final BigDecimal DEFAULT_DELAY_PENALTY_RATE = new BigDecimal("0.050");
+
+  /** Default organizer cancellation penalty rate (15.0%, strictly > delay penalty). */
+  public static final BigDecimal DEFAULT_CANCEL_PENALTY_RATE = new BigDecimal("0.150");
+
+  /**
+   * Default mainstream tiered voluntary refund fee specification (hoursBefore:feeRate):
+   * >= 168h (7d): 5%, >= 72h (3d): 10%, >= 48h (2d): 20% (REQ-008 / INT-03-L010).
+   */
+  public static final String DEFAULT_TIERED_REFUND_SPEC = "168:0.05,72:0.10,48:0.20";
+
   /** Public security real-name verification endpoint identifier (REQ-002). */
   public static final String PUBLIC_SECURITY_AUTH_ENDPOINT = "https://gov-auth.mock/verify";
 
@@ -25,6 +46,6 @@ public final class DomainConstants {
   public static final String PLATFORM_ESCROW_ACCOUNT_ID = "PLATFORM_PUBLIC_ESCROW";
 
   private DomainConstants() {
-    throw new UnsupportedOperationException("Utility constants class");
+    throw new AssertionError("Utility constants class cannot be instantiated");
   }
 }

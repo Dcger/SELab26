@@ -1,17 +1,21 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+
 import com.courseproj.ticketing.exception.ValidationException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
  * Rich event presentation content, seating rules, and mandatory informed consent notice (REQ-003).
  */
 public class EventDetail {
-  private String description;
-  private List<String> imageUrls;
-  private String videoUrl;
-  private String informedConsentText;
-  private String seatLayoutInfo;
+  private final String description;
+  private final List<String> imageUrls;
+  private final String videoUrl;
+  private final String informedConsentText;
+  private final String seatLayoutInfo;
 
   /**
    * Constructs an event detail value composition owned by an {@link Event}.
@@ -29,8 +33,16 @@ public class EventDetail {
       String informedConsentText,
       String seatLayoutInfo) {
     this.description = description;
-    this.imageUrls = imageUrls;
-    this.videoUrl = videoUrl;
+    List<String> copiedUrls = new ArrayList<>();
+    if (imageUrls != null) {
+      for (String url : imageUrls) {
+        if (url != null && !url.trim().isEmpty()) {
+          copiedUrls.add(url.trim());
+        }
+      }
+    }
+    this.imageUrls = Collections.unmodifiableList(copiedUrls);
+    this.videoUrl = videoUrl == null ? "" : videoUrl.trim();
     this.informedConsentText = informedConsentText;
     this.seatLayoutInfo = seatLayoutInfo;
   }
@@ -42,26 +54,29 @@ public class EventDetail {
    * @throws ValidationException if any mandatory field is missing or blank
    */
   public boolean validateContent() {
-    throw new UnsupportedOperationException("Contract stub");
+    requireNonBlank(description, "description");
+    requireNonBlank(informedConsentText, "informedConsentText");
+    requireNonBlank(seatLayoutInfo, "seatLayoutInfo");
+    return true;
   }
 
   public String getDescription() {
-    throw new UnsupportedOperationException("Contract stub");
+    return description;
   }
 
   public List<String> getImageUrls() {
-    throw new UnsupportedOperationException("Contract stub");
+    return imageUrls;
   }
 
   public String getVideoUrl() {
-    throw new UnsupportedOperationException("Contract stub");
+    return videoUrl;
   }
 
   public String getInformedConsentText() {
-    throw new UnsupportedOperationException("Contract stub");
+    return informedConsentText;
   }
 
   public String getSeatLayoutInfo() {
-    throw new UnsupportedOperationException("Contract stub");
+    return seatLayoutInfo;
   }
 }

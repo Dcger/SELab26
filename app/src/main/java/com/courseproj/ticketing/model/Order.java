@@ -1,20 +1,24 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+
+import com.courseproj.ticketing.exception.InvalidStateTransitionException;
+import com.courseproj.ticketing.exception.ValidationException;
 import java.time.LocalDateTime;
 
 /**
  * Purchase or waitlist payment order managing stock reservation expiry and payment idempotency.
  */
 public class Order {
-  private String orderId;
-  private String userId;
-  private String eventId;
-  private OrderMode mode;
-  private Money amount;
+  private final String orderId;
+  private final String userId;
+  private final String eventId;
+  private final OrderMode mode;
+  private final Money amount;
   private OrderStatus status;
-  private LocalDateTime expiresAt;
+  private final LocalDateTime expiresAt;
   private String transactionId;
-  private LocalDateTime createdAt;
+  private final LocalDateTime createdAt;
 
   /**
    * Constructs a payment order record.
@@ -37,9 +41,18 @@ public class Order {
       OrderStatus status,
       LocalDateTime expiresAt,
       LocalDateTime createdAt) {
-    this.orderId = orderId;
-    this.userId = userId;
-    this.eventId = eventId;
+    this.orderId = requireNonBlank(orderId, "orderId");
+    this.userId = requireNonBlank(userId, "userId");
+    this.eventId = requireNonBlank(eventId, "eventId");
+    if (mode == null || status == null || expiresAt == null || createdAt == null) {
+      throw new ValidationException("Order mode, status, expiresAt, and createdAt are required");
+    }
+    if (amount == null || !amount.isPositive()) {
+      throw new ValidationException("Order amount must be strictly positive");
+    }
+    if (expiresAt.isBefore(createdAt)) {
+      throw new ValidationException("Order expiresAt must not precede createdAt");
+    }
     this.mode = mode;
     this.amount = amount;
     this.status = status;
@@ -54,7 +67,10 @@ public class Order {
    * @return true if {@code now >= expiresAt}
    */
   public boolean isExpired(LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    if (now == null) {
+      throw new ValidationException("Reference timestamp now must not be null");
+    }
+    return !now.isBefore(this.expiresAt);
   }
 
   /**
@@ -64,42 +80,97 @@ public class Order {
    * @return true if eligible to transition to PAID
    */
   public boolean canConfirmPayment(LocalDateTime now) {
-    throw new UnsupportedOperationException("Contract stub");
+    return this.status == OrderStatus.PENDING && !isExpired(now);
+  }
+
+  /**
+   * Confirms escrow payment within the validity window and records the gateway transaction ID.
+   *
+   * @param paymentTransactionId external gateway transaction reference
+   * @param now payment confirmation timestamp
+   */
+  public void markPaid(String paymentTransactionId, LocalDateTime now) {
+    String cleanTxnId = requireNonBlank(paymentTransactionId, "transactionId");
+    if (!canConfirmPayment(now)) {
+      throw new InvalidStateTransitionException(
+          "Order " + this.orderId + " cannot confirm payment in status " + this.status);
+    }
+    this.transactionId = cleanTxnId;
+    this.status = OrderStatus.PAID;
+  }
+
+  /**
+   * Closes an unpaid PENDING order upon cancellation, failure, or expiration.
+   */
+  public void markClosed() {
+    if (this.status != OrderStatus.PENDING) {
+      throw new InvalidStateTransitionException(
+          "Only PENDING orders can be closed; current: " + this.status);
+    }
+    this.status = OrderStatus.CLOSED;
+  }
+
+  /**
+   * Transitions a PAID order (or a CLOSED order receiving a late payment callback) to REFUNDED.
+   *
+   * @param lateTransactionId optional transaction ID if triggered by late payment race
+   */
+  public void markRefunded(String lateTransactionId) {
+    if (this.status != OrderStatus.PAID && this.status != OrderStatus.CLOSED) {
+      throw new InvalidStateTransitionException(
+          "Cannot mark order REFUNDED from status " + this.status);
+    }
+    if (lateTransactionId != null && !lateTransactionId.trim().isEmpty()) {
+      this.transactionId = lateTransactionId.trim();
+    }
+    this.status = OrderStatus.REFUNDED;
+  }
+
+  /**
+   * Restores persisted transactionId when hydrating from database storage.
+   *
+   * @param persistedTransactionId nullable persisted transaction ID
+   */
+  public void restoreTransactionId(String persistedTransactionId) {
+    this.transactionId =
+        persistedTransactionId == null || persistedTransactionId.trim().isEmpty()
+            ? null
+            : persistedTransactionId.trim();
   }
 
   public String getOrderId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return orderId;
   }
 
   public String getUserId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return userId;
   }
 
   public String getEventId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return eventId;
   }
 
   public OrderMode getMode() {
-    throw new UnsupportedOperationException("Contract stub");
+    return mode;
   }
 
   public Money getAmount() {
-    throw new UnsupportedOperationException("Contract stub");
+    return amount;
   }
 
   public OrderStatus getStatus() {
-    throw new UnsupportedOperationException("Contract stub");
+    return status;
   }
 
   public LocalDateTime getExpiresAt() {
-    throw new UnsupportedOperationException("Contract stub");
+    return expiresAt;
   }
 
   public String getTransactionId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return transactionId;
   }
 
   public LocalDateTime getCreatedAt() {
-    throw new UnsupportedOperationException("Contract stub");
+    return createdAt;
   }
 }

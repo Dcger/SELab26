@@ -1,22 +1,26 @@
 package com.courseproj.ticketing.model;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+
+import com.courseproj.ticketing.exception.ValidationException;
 import java.time.LocalDateTime;
 
 /**
  * Per-event financial settlement statement recording gross sales, commission, penalties, and net.
  */
 public class EventSettlement {
-  private String settlementId;
-  private String eventId;
-  private String organizerId;
-  private Money grossSales;
-  private Money commissionAmount;
-  private Money penaltyAmount;
-  private Money netIncome;
-  private LocalDateTime settledAt;
+  private final String settlementId;
+  private final String eventId;
+  private final String organizerId;
+  private final Money grossSales;
+  private final Money commissionAmount;
+  private final Money penaltyAmount;
+  private final Money netIncome;
+  private final LocalDateTime settledAt;
 
   /**
-   * Constructs an event settlement statement.
+   * Constructs an event settlement statement and verifies arithmetic consistency.
    *
    * @param settlementId unique settlement statement identifier
    * @param eventId settled event identifier
@@ -36,14 +40,25 @@ public class EventSettlement {
       Money penaltyAmount,
       Money netIncome,
       LocalDateTime settledAt) {
-    this.settlementId = settlementId;
-    this.eventId = eventId;
-    this.organizerId = organizerId;
+    this.settlementId = requireNonBlank(settlementId, "settlementId");
+    this.eventId = requireNonBlank(eventId, "eventId");
+    this.organizerId = requireNonBlank(organizerId, "organizerId");
+    requireNonNull(grossSales, "grossSales");
+    requireNonNull(commissionAmount, "commissionAmount");
+    requireNonNull(penaltyAmount, "penaltyAmount");
+    if (grossSales.isNegative() || commissionAmount.isNegative() || penaltyAmount.isNegative()) {
+      throw new ValidationException("Gross sales, commission, and penalty must not be negative");
+    }
+    this.settledAt = requireNonNull(settledAt, "settledAt");
     this.grossSales = grossSales;
     this.commissionAmount = commissionAmount;
     this.penaltyAmount = penaltyAmount;
-    this.netIncome = netIncome;
-    this.settledAt = settledAt;
+    Money expectedNet = grossSales.subtract(commissionAmount).subtract(penaltyAmount);
+    if (netIncome != null && !netIncome.equals(expectedNet)) {
+      throw new ValidationException(
+          "Provided netIncome " + netIncome + " disagrees with calculated " + expectedNet);
+    }
+    this.netIncome = expectedNet;
   }
 
   /**
@@ -52,38 +67,38 @@ public class EventSettlement {
    * @return exact net income using BigDecimal scale-2 arithmetic
    */
   public Money calculateNetIncome() {
-    throw new UnsupportedOperationException("Contract stub");
+    return this.grossSales.subtract(this.commissionAmount).subtract(this.penaltyAmount);
   }
 
   public String getSettlementId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return settlementId;
   }
 
   public String getEventId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return eventId;
   }
 
   public String getOrganizerId() {
-    throw new UnsupportedOperationException("Contract stub");
+    return organizerId;
   }
 
   public Money getGrossSales() {
-    throw new UnsupportedOperationException("Contract stub");
+    return grossSales;
   }
 
   public Money getCommissionAmount() {
-    throw new UnsupportedOperationException("Contract stub");
+    return commissionAmount;
   }
 
   public Money getPenaltyAmount() {
-    throw new UnsupportedOperationException("Contract stub");
+    return penaltyAmount;
   }
 
   public Money getNetIncome() {
-    throw new UnsupportedOperationException("Contract stub");
+    return netIncome;
   }
 
   public LocalDateTime getSettledAt() {
-    throw new UnsupportedOperationException("Contract stub");
+    return settledAt;
   }
 }
