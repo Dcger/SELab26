@@ -70,8 +70,10 @@
         │           └── common/      # 二维码 Bitmap 渲染工具与通用列表组件
         └── test/java/com/courseproj/ticketing/
             ├── SmokeTest.java       # 测试框架冒烟基准测试
-            ├── service/             # 各业务模块单元测试、状态机穷举测试、并发零超卖压测
-            └── simulation/          # 基于 corner_case.md 的多角色多轮交互模拟用户压测
+            ├── model/               # M1 领域模型、状态机与金额精度单测
+            ├── infra/               # M2 存储仓储与外部模拟网关单测
+            ├── service/             # M3 ~ M6 各核心业务服务模块单测与高并发零超卖压测
+            └── simulation/          # M7 前置：基于 corner_case.md (1~16) 的多角色模拟用户压测
 ```
 
 ### 分层依赖铁律
@@ -164,9 +166,22 @@ adb shell am start -n com.courseproj.ticketing/.ui.auth.MainActivity
 
 ---
 
-## 5. 研发推进与质量验收工作流
+## 5. 模块划分、依赖方向与开发验收顺序
 
-1. **契约先行（Stub & Javadoc 规约）**：依据 UML 先建立全部包、类/接口、方法签名、参数/返回值类型及 Javadoc 前置/后置/异常契约。
-2. **逐模块实现 + 同步单测**：**每完成一个业务模块（如 `model`、`EventService`、`TicketOrderService` 等），必须同步补全对应的 JUnit 单元测试**，立即运行 `./gradlew checkstyle testDebugUnitTest` 通过后方可进入下一模块。
-3. **模拟用户多轮压测（`corner_case.md`）**：核心业务与持久化跑通后，Agent 必须逐条对照 `corner_case.md` 中的全部极端场景，在 `src/test/.../simulation/` 中扮演多角色用户生成多轮交互输入序列压测状态机、并发竞态与权限边界。
-4. **人工实测验收（`docs/acceptance-plan.md`）**：交付前先通过 `./gradlew check assembleDebug countLoc` 全量门禁，再对照 `docs/acceptance-plan.md` 供人工在模拟器/界面上逐条核验打勾。
+### 5.1 模块边界与验收映射表
+全项目按职责与拓扑依赖划分为 **7 个无环模块（`M1` ~ `M7`）**，严禁跨层逆向依赖：
+
+| 模块 | 包含目录 / 核心类 | 核心职责 | 允许依赖 | 同步必补单测文件 | 对应 `acceptance-plan.md` 验收项 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`M1` 领域模型** | `model/*`, `dto/*`, `exception/*` | `Money` 精度运算、状态枚举与状态机、余票 30% 分界、脱敏 DTO、业务异常 | 仅 JDK 17 | `model/DomainModelTest.java` | `AC-13`, `AC-15`, `AC-18`（规则/精度底座） |
+| **`M2` 存储与网关** | `repository/*`, `infra/db/*`, `gateway/*` | Room SQLite 四大核心表与治理表事务存储、只追加审计仓储、实名与公户托管支付模拟网关 | `M1` | `infra/RepositoryAndGatewayTest.java` | `AC-01`, `AC-06`, `AC-12`（零实名落库/公户托管/防删改底座） |
+| **`M3` 认证与结算** | `service/AuthService`, `service/SettlementService` | 公安实名注册、登录与 RBAC 鉴权；全局费率配置、场次资金结算、脱敏按日统计、敏感查询留痕与审计检索 | `M1`, `M2` | `service/AuthAndSettlementServiceTest.java` | `AC-01`, `AC-02`, `AC-11`, `AC-12`, `AC-15`, `AC-18` |
+| **`M4` 活动与候补** | `service/WaitlistService`, `service/EventService` | 候补 FIFO 入队/自动递补/截止退费；活动草稿、提审固化快照、审核发布/驳回、脱敏搜索、推迟、取消全退、免费扩容、授权检票员 | `M1`, `M2`, `M3` | `service/EventAndWaitlistServiceTest.java` | `AC-03`, `AC-04`, `AC-05`, `AC-08`, `AC-13`, `AC-17`, `AC-20`, `AC-22`, `AC-24` |
+| **`M5` 订单与退票** | `service/TicketOrderService` | 同意书与活动实名拦截、原子预占/候补建单、防重幂等、支付出票、超时关单与延迟回调自动单次退款、48h 阶梯退票与推迟免责全退、高并发零超卖 | `M1`~`M4` | `service/TicketOrderAndConcurrencyTest.java` | `AC-06`, `AC-07`, `AC-14`, `AC-16`, `AC-19`, `AC-23` |
+| **`M6` 核验与评论** | `service/CheckInService`, `service/CommentService` | 检票授权校验、双闸机并发原子单次扫码（零隐私返回、防跨场误伤）、缺席转 `EXPIRED`；完结持票发评、防抢评/空评/删评 | `M1`~`M3` | `service/CheckInAndCommentServiceTest.java` | `AC-09`, `AC-10`, `AC-21`, `AC-25`, `AC-26` |
+| **`M7` 装配与界面** | `di/AppContainer`, `TicketingApplication`, `ui/**`, `res/**` | 单机容器与预置演示数据装配、ZXing 二维码渲染、登录/参与者与组织方/检票终端/管理后台四角色薄视图 | `M1`~`M6` | 模拟压测 `simulation/CornerCaseSimulationTest.java` + 模拟器实测 | 全表端到端人工验收 `AC-01` ~ `AC-26` |
+
+### 5.2 模块依赖方向与开发推进顺序
+- **单向依赖 DAG**：`M1` $\leftarrow$ `M2` $\leftarrow$ `M3` $\leftarrow$ `{M4, M6}`，`M4` $\leftarrow$ `M5`，`{M1..M6}` $\leftarrow$ `M7`。
+- **严格开发顺序**：`契约存根（已完成）` $\rightarrow$ **`M1` $\rightarrow$ `M2` $\rightarrow$ `M3` $\rightarrow$ `M4` $\rightarrow$ `M5` $\rightarrow$ `M6`** $\rightarrow$ `corner_case.md (1~16) 多轮模拟用户压测` $\rightarrow$ **`M7`** $\rightarrow$ `docs/acceptance-plan.md 人工打勾验收`。
+- **过站门禁**：每完成一个模块（`M1`~`M7`），必须同步补全上表对应单测并执行 `./gradlew checkstyle testDebugUnitTest` 全部通过后，方可进入下一模块。
