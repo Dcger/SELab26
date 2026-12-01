@@ -2,5 +2,5 @@
   "scope": "人工审查第一轮8项问题精简修复及M1~M7全仓残余缺陷排查",
   "base": "d7578dfc2fdb31c26e8a19af6c8722d5e14d40ac",
   "round": 2,
-  "phase": "review"
+  "phase": "self-review"
 }
