@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two recorded review/fix rounds, with fallback self-review and scoped Git checkpoints."""
+"""Two-round post-development issue review and concise fix cycle with Git checkpoints."""
 import argparse
 import datetime as dt
 import difflib
@@ -28,13 +28,14 @@ INPUTS = [".agents", ".github", "app/src", "UML", "docs", "scripts", "config", "
           ":(exclude)local.properties"]
 TEXT = {".java", ".xml", ".md", ".gradle", ".properties", ".puml", ".py", ".sh",
         ".json", ".sql", ".kt", ".kts", ".toml", ".yaml", ".yml", ".txt", ".csv"}
-RUBRIC = f"""你是本轮只读审计者。请先阅读 `{SKILL_PATH}` 与根目录 `AGENTS.md`，严格执行审计六步法：
-1. 记录提交基线并核对 `evidence/changes.patch`；
-2. 对照 `docs/audits/` 对应模块旧报告及 `evidence/` 内前序报告逐条复验；
+RUBRIC = f"""你是本轮只读审计者（项目 M1~M7 已全部开发完毕，当前为“精简修改 -> 双 Agent 审核仍存在的问题 -> 再精简修改”两轮收口流程）。
+请先阅读 `{SKILL_PATH}` 与根目录 `AGENTS.md`，严格执行审计六步法：
+1. 记录提交基线，核对 `evidence/changes.patch` 是否彻底解决目标问题且保持代码精简紧凑；
+2. 对照 `docs/audits/` 历史报告及 `evidence/` 内前序报告逐条复验，并排查全仓仍存留的缺陷（含前后端/草稿保存与提审校验一致性、表单无损回显防时间截断与防空值被默认值覆盖、可见字段标签、业务时钟自动同步到期清理、退票明细与审计留痕明示）；
 3. 穷举同一业务不变式的所有公开入口（构造器、工厂、状态流转、rehydrate）；
 4. 验证失败后的对象状态原子性（异常 + 原字段未变）及合法状态持久化往返恢复；
 5. 对比新旧测试实际执行的断言，排查测试遮蔽（每个反例仅引入一个非法条件）与断言退化；
-6. 严格区分 `已复现`、`源码核对`、`规则待确认` 三类证据（静态推演严禁标为已复现/实测；未敲定的业务口径标为规则待确认）。
+6. 严格区分 `已复现`、`源码核对`、`规则待确认` 三类证据（静态推演严禁标为已复现/实测；未敲定的业务口径标为规则待确认），修复建议须保持最小精简改动。
 看不到源码须明确报错。以中文 Markdown 输出；无新增问题也须列出已核对范围。
 你只负责返回报告，父 coding agent 负责修改、执行门禁和推进工作流。不要递归调用 `scripts/audit_cycle.py`。
 完成有效审计后最后一行单独写 AUDIT_COMPLETE。"""
@@ -275,7 +276,7 @@ def fix(root, run, state, paths):
     (record / "fixes.md").write_text(notes + "\n")
     current = snapshot(root, record / "source.zip")
     (record / "fix.patch").write_text(difference(unzip_data(attempt / "source.zip"), current))
-    cmd = ["./gradlew", "checkstyle", "testDebugUnitTest", "--rerun-tasks"]
+    cmd = ["./gradlew", "checkstyle", "testDebugUnitTest", "lintDebug", "--rerun-tasks"]
     event(run, "gate_started", attempt=str(record.relative_to(run)), command=cmd)
     with (record / "gate.log").open("wb") as log:
         result = subprocess.run(cmd, cwd=root, stdout=log, stderr=subprocess.STDOUT)
@@ -287,18 +288,18 @@ def fix(root, run, state, paths):
         (attempt / name).write_bytes((record / name).read_bytes())
     if state["round"] == 1:
         state.update(phase="review", round=2)
-        print("第一轮处置已归档。继续执行 review，然后处理第二轮。")
+        print("第一轮精简修改与门禁已归档。继续执行 review 进入第二轮问题审核。")
     else:
         state["phase"] = "complete"
-        print("两轮审计及修复已归档。继续下一项已授权的开发任务。")
+        print("两轮问题审核与精简修复已全部归档完成。")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start")
-    start.add_argument("scope", help="模块及本批开发目标")
-    start.add_argument("--base", default="HEAD", help="本批开发前的 Git 提交")
+    start.add_argument("scope", help="本轮修复说明及仍存留问题审查重点")
+    start.add_argument("--base", default="HEAD", help="本轮初始修改前的 Git 基线提交")
     for name in ["review", "self-review", "fix", "status"]:
         cmd = commands.add_parser(name)
         cmd.add_argument("run_id")

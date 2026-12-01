@@ -41,7 +41,7 @@ import com.courseproj.ticketing.infra.db.entity.WaitlistEntryEntity;
       EventSettlementEntity.class,
       AuditLogEntity.class
     },
-    version = 2,
+    version = 3,
     exportSchema = false)
 public abstract class TicketingRoomDatabase extends RoomDatabase {
   /** Default on-device SQLite database filename. */

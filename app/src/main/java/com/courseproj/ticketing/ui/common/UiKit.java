@@ -201,6 +201,29 @@ public final class UiKit {
     return tv;
   }
 
+  public static TextView warningBanner(Context ctx, String text) {
+    TextView tv = new TextView(ctx);
+    tv.setText(text);
+    tv.setTextSize(13.5f);
+    tv.setTypeface(Typeface.DEFAULT_BOLD);
+    tv.setTextColor(Color.parseColor("#B91C1C"));
+    GradientDrawable bg = new GradientDrawable();
+    bg.setColor(Color.parseColor("#FEF2F2"));
+    bg.setCornerRadius(dp(ctx, 6));
+    bg.setStroke(dp(ctx, 1), Color.parseColor("#FCA5A5"));
+    tv.setBackground(bg);
+    int padH = dp(ctx, 10);
+    int padV = dp(ctx, 6);
+    tv.setPadding(padH, padV, padH, padV);
+    LinearLayout.LayoutParams lp =
+        new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    lp.topMargin = dp(ctx, 4);
+    lp.bottomMargin = dp(ctx, 4);
+    tv.setLayoutParams(lp);
+    return tv;
+  }
+
   public static LinearLayout card(Context ctx) {
     LinearLayout box = new LinearLayout(ctx);
     box.setOrientation(LinearLayout.VERTICAL);
@@ -290,48 +313,41 @@ public final class UiKit {
     return btn;
   }
 
-  /** Renders a monotonic forward time-control banner shared across screens. */
+  /**
+   * Synchronizes due deadlines on render and provides forward clock-advance buttons that
+   * automatically sweep expired orders, refund unfilled waitlists, and finish due events.
+   */
   public static void addClockBanner(Activity activity, LinearLayout parent, Runnable onChanged) {
     AppContainer c = container(activity);
+    c.syncDueDeadlines();
     LinearLayout box = card(activity);
     String mode = c.clock().isSimulated() ? " [模拟推进中]" : " [系统时间]";
     box.addView(body(activity, "业务时钟: " + formatTime(c.now()) + mode));
     LinearLayout row = row(activity);
     row.addView(
         compactButton(
-            activity,
-            "+16分",
-            v -> {
-              c.clock().advance(Duration.ofMinutes(16));
-              onChanged.run();
-            }));
+            activity, "+16分", v -> stepClock(activity, c, Duration.ofMinutes(16), onChanged)));
     row.addView(
         compactButton(
-            activity,
-            "+1天",
-            v -> {
-              c.clock().advance(Duration.ofDays(1));
-              onChanged.run();
-            }));
+            activity, "+1天", v -> stepClock(activity, c, Duration.ofDays(1), onChanged)));
     row.addView(
         compactButton(
-            activity,
-            "+3天",
-            v -> {
-              c.clock().advance(Duration.ofDays(3));
-              onChanged.run();
-            }));
+            activity, "+3天", v -> stepClock(activity, c, Duration.ofDays(3), onChanged)));
     row.addView(
         compactButton(
-            activity,
-            "+7天",
-            v -> {
-              c.clock().advance(Duration.ofDays(7));
-              onChanged.run();
-            }));
+            activity, "+7天", v -> stepClock(activity, c, Duration.ofDays(7), onChanged)));
     box.addView(row);
-    box.addView(body(activity, "提示: 时钟仅单向推进以保证订单/门票因果一致；如需回初始状态请在登录页重置演示数据。"));
+    box.addView(body(activity, "推进时钟会自动清扫超时订单、完结跨日场次、退回未成候补并标记缺席票过期。"));
     parent.addView(box);
+  }
+
+  private static void stepClock(
+      Activity activity, AppContainer c, Duration delta, Runnable onChanged) {
+    String notice = c.advanceClockAndSync(delta);
+    if (!notice.isEmpty()) {
+      toast(activity, "自动到期同步：" + notice);
+    }
+    onChanged.run();
   }
 
   public static String formatTime(LocalDateTime time) {

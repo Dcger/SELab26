@@ -23,6 +23,7 @@ public class Ticket {
   private String qrCode;
   private final LocalDateTime purchaseTime;
   private final Money paidAmount;
+  private Money refundedAmount;
   private TicketStatus status;
 
   private Ticket(
@@ -70,6 +71,30 @@ public class Ticket {
     }
     this.seatNumber = cleanSeat.isEmpty() ? null : cleanSeat;
     this.qrCode = cleanQr.isEmpty() ? null : cleanQr;
+    this.refundedAmount = resolvePersistedRefund(this.status, state.refundedAmount);
+  }
+
+  private Money resolvePersistedRefund(TicketStatus targetStatus, Money candidate) {
+    if (isRefundTerminal(targetStatus)) {
+      Money effective = candidate == null ? this.paidAmount : candidate;
+      if (effective.isNegative() || effective.compareTo(this.paidAmount) > 0) {
+        throw new ValidationException("Persisted ticket refundedAmount must be in [0, paidAmount]");
+      }
+      if (this.seatNumber == null && !effective.equals(this.paidAmount)) {
+        throw new ValidationException(
+            "Waitlist/unissued refunded ticket must carry full paidAmount as refundedAmount");
+      }
+      return effective;
+    }
+    if (candidate != null && !candidate.isZero()) {
+      throw new ValidationException(
+          "Ticket in status " + targetStatus + " must not carry a positive refundedAmount");
+    }
+    return null;
+  }
+
+  private static boolean isRefundTerminal(TicketStatus targetStatus) {
+    return targetStatus == TicketStatus.REFUNDED || targetStatus == TicketStatus.WAITLIST_REFUNDED;
   }
 
   /**
@@ -159,6 +184,7 @@ public class Ticket {
         .qrCode(this.qrCode)
         .purchaseTime(this.purchaseTime)
         .paidAmount(this.paidAmount)
+        .refundedAmount(isRefundTerminal(this.status) ? this.refundedAmount : null)
         .status(this.status)
         .build();
   }
@@ -258,7 +284,30 @@ public class Ticket {
       throw new RuleViolationException(
           "Ticket " + this.ticketId + " with assigned seat/QR cannot transition to " + target);
     }
+    if (isRefundTerminal(target)) {
+      this.refundedAmount = this.paidAmount;
+    }
     this.status = target;
+  }
+
+  /**
+   * Transitions an {@link TicketStatus#UNUSED} ticket to {@link TicketStatus#REFUNDED} while
+   * recording the exact net amount returned to the buyer (after any voluntary handling fee).
+   *
+   * @param actualRefundedAmount net refunded amount within {@code [0, paidAmount]}
+   */
+  public void recordRefund(Money actualRefundedAmount) {
+    if (this.status != TicketStatus.UNUSED) {
+      throw new InvalidStateTransitionException(
+          "Only UNUSED tickets can record voluntary refund; current: " + this.status);
+    }
+    Money checked = requireNonNull(actualRefundedAmount, "actualRefundedAmount");
+    if (checked.isNegative() || checked.compareTo(this.paidAmount) > 0) {
+      throw new ValidationException(
+          "actualRefundedAmount must be within [0, " + this.paidAmount + "]");
+    }
+    this.refundedAmount = checked;
+    this.status = TicketStatus.REFUNDED;
   }
 
   /**
@@ -302,6 +351,14 @@ public class Ticket {
     return paidAmount;
   }
 
+  public Money getRefundedAmount() {
+    return refundedAmount;
+  }
+
+  public Money getRefundFee() {
+    return refundedAmount == null ? Money.ZERO : paidAmount.subtract(refundedAmount);
+  }
+
   public TicketStatus getStatus() {
     return status;
   }
@@ -332,6 +389,7 @@ public class Ticket {
     private final String qrCode;
     private final LocalDateTime purchaseTime;
     private final Money paidAmount;
+    private final Money refundedAmount;
     private final TicketStatus status;
 
     private PersistedState(Builder builder) {
@@ -343,6 +401,7 @@ public class Ticket {
       this.qrCode = builder.qrCode;
       this.purchaseTime = builder.purchaseTime;
       this.paidAmount = builder.paidAmount;
+      this.refundedAmount = builder.refundedAmount;
       this.status = builder.status;
     }
 
@@ -360,6 +419,7 @@ public class Ticket {
       private String qrCode;
       private LocalDateTime purchaseTime;
       private Money paidAmount;
+      private Money refundedAmount;
       private TicketStatus status;
 
       private Builder() {}
@@ -401,6 +461,11 @@ public class Ticket {
 
       public Builder paidAmount(Money value) {
         this.paidAmount = value;
+        return this;
+      }
+
+      public Builder refundedAmount(Money value) {
+        this.refundedAmount = value;
         return this;
       }
 

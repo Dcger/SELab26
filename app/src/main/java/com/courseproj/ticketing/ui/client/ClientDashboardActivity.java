@@ -91,18 +91,16 @@ public class ClientDashboardActivity extends AppCompatActivity {
   private void renderSearchCard() {
     LinearLayout searchCard = UiKit.card(this);
     searchCard.addView(UiKit.heading(this, "活动多条件搜索（余票脱敏）"));
-    EditText kwEt = UiKit.input(this, "输入关键词搜索标题或简介", searchKeyword);
-    EditText fromEt =
-        UiKit.input(this, "开演起始时间（选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）", startFromText);
-    EditText toEt =
-        UiKit.input(this, "开演截止时间（选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）", startToText);
+    EditText kwEt = UiKit.input(this, "留空不限，匹配标题或简介", searchKeyword);
+    EditText fromEt = UiKit.input(this, "选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd", startFromText);
+    EditText toEt = UiKit.input(this, "选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd", startToText);
     Spinner statusSpinner = UiForms.spinner(this, STATUS_LABELS);
     statusSpinner.setSelection(selectedStatusIndex);
     CheckBox upcomingCb = UiForms.checkBox(this, "包含即将开售活动", includeUpcoming);
-    searchCard.addView(kwEt);
-    searchCard.addView(fromEt);
-    searchCard.addView(toEt);
-    searchCard.addView(statusSpinner);
+    UiForms.addField(searchCard, "搜索关键词", kwEt);
+    UiForms.addField(searchCard, "开演起始时间", fromEt);
+    UiForms.addField(searchCard, "开演截止时间", toEt);
+    UiForms.addField(searchCard, "余票状态筛选", statusSpinner);
     searchCard.addView(upcomingCb);
     searchCard.addView(
         UiKit.button(
@@ -217,14 +215,7 @@ public class ClientDashboardActivity extends AppCompatActivity {
     for (Ticket t : myTickets) {
       LinearLayout card = UiKit.card(this);
       String eventTitle = c.eventService().findEventTitle(t.getEventId()).orElse(t.getEventId());
-      String extraLine = "";
-      if (t.getStatus() == TicketStatus.WAITLISTING) {
-        Optional<WaitlistEntry> wl =
-            c.ticketOrderService().findParticipantActiveWaitlist(userId, t.getEventId());
-        extraLine =
-            wl.map(e -> "\n候补排队序号: #" + e.getQueueNumber() + "（有退票/扩容将自动递补，到期未成全额退费）")
-                .orElse("\n候补队列等待中");
-      }
+      String extraLine = formatTicketExtraLine(c, t);
       card.addView(
           UiKit.body(
               this,
@@ -234,7 +225,7 @@ public class ClientDashboardActivity extends AppCompatActivity {
                   + t.getStatus()
                   + " | 座位: "
                   + (t.getSeatNumber() == null ? "待分配" : t.getSeatNumber())
-                  + " | 实付: ¥"
+                  + " | 原付: ¥"
                   + t.getPaidAmount()
                   + extraLine));
       if (t.getQrCode() != null && t.getStatus() == TicketStatus.UNUSED) {
@@ -254,6 +245,25 @@ public class ClientDashboardActivity extends AppCompatActivity {
           UiKit.button(this, "查看 / 发表评论", v -> showCommentsDialog(t.getEventId(), eventTitle)));
       root.addView(card);
     }
+  }
+
+  private String formatTicketExtraLine(AppContainer c, Ticket t) {
+    if (t.getStatus() == TicketStatus.WAITLISTING) {
+      Optional<WaitlistEntry> wl =
+          c.ticketOrderService().findParticipantActiveWaitlist(userId, t.getEventId());
+      return wl.map(e -> "\n候补排队序号: #" + e.getQueueNumber() + "（有退票/扩容将自动递补，到期未成全额退费）")
+          .orElse("\n候补队列等待中");
+    }
+    if (t.getStatus() == TicketStatus.REFUNDED
+        || t.getStatus() == TicketStatus.WAITLIST_REFUNDED) {
+      return "\n退票明细: 原付 ¥"
+          + t.getPaidAmount()
+          + " | 扣除手续费 ¥"
+          + t.getRefundFee()
+          + " | 实际原路退回 ¥"
+          + t.getRefundedAmount();
+    }
+    return "";
   }
 
   private void renderFinishedEventsForComments(AppContainer c) {
@@ -314,9 +324,9 @@ public class ClientDashboardActivity extends AppCompatActivity {
     CheckBox consentCb = UiForms.checkBox(this, "我已阅读并同意以上条款（不勾选可测拦截）", true);
     box.addView(consentCb);
 
-    EditText tokenEt = UiKit.input(this, "活动实名令牌（填 INVALID/TIMEOUT 测拦截）", "PASS-EVENT");
+    EditText tokenEt = UiKit.input(this, "填 INVALID/TIMEOUT 可测拦截", "PASS-EVENT");
     if (ev.isRequireRealName()) {
-      box.addView(tokenEt);
+      UiForms.addField(box, "活动第三方实名核验令牌", tokenEt);
     }
 
     new AlertDialog.Builder(this)
@@ -380,8 +390,16 @@ public class ClientDashboardActivity extends AppCompatActivity {
     try {
       AppContainer c = UiKit.container(this);
       Ticket refunded = c.ticketOrderService().refundTicket(userId, ticketId, c.now());
-      UiKit.toast(this, "退票成功，状态：" + refunded.getStatus());
       refresh();
+      UiKit.alert(
+          this,
+          "退票成功（款项原路退回）",
+          "原付票款: ¥"
+              + refunded.getPaidAmount()
+              + "\n扣除手续费: ¥"
+              + refunded.getRefundFee()
+              + "\n实际原路退回: ¥"
+              + refunded.getRefundedAmount());
     } catch (RuntimeException ex) {
       UiKit.alert(this, "退票被拦截", ex.getMessage());
     }
@@ -401,8 +419,8 @@ public class ClientDashboardActivity extends AppCompatActivity {
     }
     LinearLayout box = UiForms.dialogBox(this);
     box.addView(UiKit.body(this, sb.toString()));
-    EditText contentEt = UiKit.input(this, "输入评价内容（需活动完结且持有效票）", "");
-    box.addView(contentEt);
+    EditText contentEt = UiKit.input(this, "需活动已完结且持有有效门票", "");
+    UiForms.addField(box, "发表新评价", contentEt);
 
     new AlertDialog.Builder(this)
         .setTitle("评论区 - " + title)

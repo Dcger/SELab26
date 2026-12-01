@@ -3,6 +3,7 @@ package com.courseproj.ticketing.ui.common;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
 import android.view.View;
@@ -18,22 +19,29 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.widget.CompoundButtonCompat;
 import com.courseproj.ticketing.exception.ValidationException;
+import com.courseproj.ticketing.model.Event;
+import com.courseproj.ticketing.model.EventDetail;
 import java.math.BigDecimal;
-import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.util.Arrays;
 import java.util.List;
 
 /**
- * High-contrast form widgets (numeric inputs, checkboxes, spinners, scrollable dialog containers)
- * and user-friendly input parsers translating malformed text into {@link ValidationException}.
+ * High-contrast form widgets, permanent visible field labels, lossless date-time round-trip
+ * formatters, and full event detail renderers.
  */
 public final class UiForms {
   private static final DateTimeFormatter MINUTE_FMT =
-      DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm");
+      DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm").withResolverStyle(ResolverStyle.STRICT);
+  private static final DateTimeFormatter SECOND_FMT =
+      DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss").withResolverStyle(ResolverStyle.STRICT);
+  private static final DateTimeFormatter NANO_FMT =
+      DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSSSSS")
+          .withResolverStyle(ResolverStyle.STRICT);
 
   private UiForms() {
     throw new UnsupportedOperationException("Utility class");
@@ -57,6 +65,24 @@ public final class UiForms {
         new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     return sv;
+  }
+
+  /** Appends a permanent visible field label directly above an input or spinner control. */
+  public static void addField(LinearLayout parent, String labelText, View control) {
+    Context ctx = parent.getContext();
+    TextView label = new TextView(ctx);
+    label.setText(labelText);
+    label.setTextSize(12.5f);
+    label.setTypeface(Typeface.DEFAULT_BOLD);
+    label.setTextColor(Color.parseColor("#475569"));
+    LinearLayout.LayoutParams lp =
+        new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    lp.topMargin = UiKit.dp(ctx, 6);
+    lp.bottomMargin = UiKit.dp(ctx, 1);
+    label.setLayoutParams(lp);
+    parent.addView(label);
+    parent.addView(control);
   }
 
   public static EditText signedIntInput(Context ctx, String hint, String initial) {
@@ -108,7 +134,7 @@ public final class UiForms {
     LinearLayout.LayoutParams lp =
         new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-    lp.topMargin = UiKit.dp(ctx, 4);
+    lp.topMargin = UiKit.dp(ctx, 2);
     lp.bottomMargin = UiKit.dp(ctx, 4);
     sp.setLayoutParams(lp);
 
@@ -157,18 +183,6 @@ public final class UiForms {
     }
   }
 
-  public static long parseLong(EditText et, String fieldLabel) {
-    String raw = UiKit.textOf(et);
-    if (raw.isEmpty()) {
-      throw new ValidationException(fieldLabel + " 不能为空");
-    }
-    try {
-      return Long.parseLong(raw);
-    } catch (NumberFormatException ex) {
-      throw new ValidationException(fieldLabel + " 必须为有效整数: " + raw);
-    }
-  }
-
   public static BigDecimal parseDecimal(EditText et, String fieldLabel) {
     String raw = UiKit.textOf(et);
     if (raw.isEmpty()) {
@@ -181,33 +195,112 @@ public final class UiForms {
     }
   }
 
-  public static LocalDateTime plusHoursSafe(LocalDateTime base, long hours, String fieldLabel) {
+  /** Formats a timestamp without truncating non-zero seconds or nanoseconds on edit round-trips. */
+  public static String formatEditableDateTime(LocalDateTime time) {
+    if (time == null) {
+      return "";
+    }
+    if (time.getNano() != 0) {
+      return time.format(NANO_FMT);
+    }
+    if (time.getSecond() != 0) {
+      return time.format(SECOND_FMT);
+    }
+    return time.format(MINUTE_FMT);
+  }
+
+  /** Parses a required timestamp formatted as {@code yyyy-MM-dd HH:mm[:ss[.SSSSSSSSS]]}. */
+  public static LocalDateTime parseRequiredDateTime(String rawInput, String fieldLabel) {
+    String raw = rawInput == null ? "" : rawInput.trim();
+    if (raw.isEmpty()) {
+      throw new ValidationException(fieldLabel + " 不能为空");
+    }
     try {
-      return base.plusHours(hours);
-    } catch (DateTimeException | ArithmeticException ex) {
-      throw new ValidationException(fieldLabel + " 超出合法日期范围: " + hours);
+      if (raw.contains("T")) {
+        return LocalDateTime.parse(raw);
+      }
+      if (raw.length() == 16) {
+        return LocalDateTime.parse(raw, MINUTE_FMT);
+      }
+      if (raw.length() == 19 && raw.charAt(10) == ' ') {
+        return LocalDateTime.parse(raw, SECOND_FMT);
+      }
+      if (raw.length() > 19 && raw.charAt(10) == ' ' && !raw.substring(11).contains(" ")) {
+        return LocalDateTime.parse(raw.substring(0, 10) + "T" + raw.substring(11));
+      }
+      throw new ValidationException(
+          fieldLabel + " 格式错误（请填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd HH:mm:ss）: " + raw);
+    } catch (DateTimeParseException ex) {
+      throw new ValidationException(
+          fieldLabel + " 格式错误（请填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd HH:mm:ss）: " + raw);
     }
   }
 
-  /**
-   * Parses an optional timestamp formatted as {@code yyyy-MM-dd HH:mm} or {@code yyyy-MM-dd}
-   * (expanding date-only bounds to {@code 00:00} for start or {@code 23:59:59} for end).
-   */
   public static LocalDateTime parseOptionalDateTime(
       String rawInput, String fieldLabel, boolean endOfDayWhenDateOnly) {
     String raw = rawInput == null ? "" : rawInput.trim();
     if (raw.isEmpty()) {
       return null;
     }
-    try {
-      if (raw.length() == 10) {
+    if (raw.length() == 10) {
+      try {
         LocalDate d = LocalDate.parse(raw);
         return endOfDayWhenDateOnly ? d.atTime(23, 59, 59) : d.atStartOfDay();
+      } catch (DateTimeParseException ex) {
+        throw new ValidationException(fieldLabel + " 日期格式错误（请填 yyyy-MM-dd）: " + raw);
       }
-      return LocalDateTime.parse(raw, MINUTE_FMT);
-    } catch (DateTimeParseException ex) {
-      throw new ValidationException(
-          fieldLabel + " 格式错误（请填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）: " + raw);
     }
+    return parseRequiredDateTime(raw, fieldLabel);
+  }
+
+  /** Formats complete event configuration, detail media, consent, and rate snapshots for review. */
+  public static String formatFullEventDetail(Event ev) {
+    EventDetail d = ev.getDetail();
+    String detailBlock =
+        d == null
+            ? "\n详情配置: （未填写）"
+            : "\n文字介绍: "
+                + d.getDescription()
+                + "\n宣传图片: "
+                + (d.getImageUrls().isEmpty() ? "无" : d.getImageUrls())
+                + "\n宣传视频: "
+                + (d.getVideoUrl().isEmpty() ? "无" : d.getVideoUrl())
+                + "\n座位分配说明: "
+                + d.getSeatLayoutInfo()
+                + "\n购票知情同意书: "
+                + d.getInformedConsentText();
+    return "活动ID: "
+        + ev.getEventId()
+        + "\n组织方ID: "
+        + ev.getOrganizerId()
+        + "\n状态: "
+        + ev.getStatus()
+        + "\n票价: ¥"
+        + ev.getPrice()
+        + " | 已售/预占/容量: "
+        + ev.getSoldCount()
+        + "/"
+        + ev.getReservedCount()
+        + "/"
+        + ev.getMaxCapacity()
+        + "\n开售时间: "
+        + formatEditableDateTime(ev.getSaleStartTime())
+        + "\n开演时间: "
+        + formatEditableDateTime(ev.getEventTime())
+        + "\n推迟次数: "
+        + ev.getEventDelayCount()
+        + " | 已计违约金: ¥"
+        + ev.calculateTriggeredPenalty()
+        + "\n要求活动实名: "
+        + (ev.isRequireRealName() ? "是" : "否")
+        + "\n第三方实名API: "
+        + (ev.getThirdPartyAuthApi().isEmpty() ? "无" : ev.getThirdPartyAuthApi())
+        + "\n费率快照: 佣金="
+        + ev.getCommissionRateSnapshot()
+        + " / 推迟违约="
+        + ev.getDelayPenaltyRateSnapshot()
+        + " / 取消违约="
+        + ev.getCancelPenaltyRateSnapshot()
+        + detailBlock;
   }
 }

@@ -363,6 +363,8 @@ public final class EntityMappers {
     row.qrCode = ticket.getQrCode();
     row.purchaseTime = formatRequiredDateTime(ticket.getPurchaseTime());
     row.paidAmount = ticket.getPaidAmount().toString();
+    row.refundedAmount =
+        ticket.getRefundedAmount() == null ? null : ticket.getRefundedAmount().toString();
     row.status = ticket.getStatus().name();
     row.ticketId = ticket.getTicketId();
     row.orderId = ticket.getOrderId();
@@ -373,6 +375,10 @@ public final class EntityMappers {
 
   public static Ticket toDomain(TicketEntity entity) {
     requireNonNull(entity, "ticketEntity");
+    Money parsedRefund =
+        entity.refundedAmount == null || entity.refundedAmount.isEmpty()
+            ? null
+            : Money.of(entity.refundedAmount);
     return Ticket.rehydrate(
         Ticket.PersistedState.builder()
             .ticketId(entity.ticketId)
@@ -383,6 +389,7 @@ public final class EntityMappers {
             .qrCode(entity.qrCode)
             .purchaseTime(parseRequiredDateTime(entity.purchaseTime, "ticket.purchaseTime"))
             .paidAmount(Money.of(entity.paidAmount))
+            .refundedAmount(parsedRefund)
             .status(parseEnum(TicketStatus.class, entity.status, "ticket.status"))
             .build());
   }

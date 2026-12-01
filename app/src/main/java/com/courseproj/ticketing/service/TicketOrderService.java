@@ -220,12 +220,22 @@ public class TicketOrderService {
       refundEscrow(order, refundAmount);
       order.markPaidOrderRefunded(refundAmount);
       db.orderRepository().save(order);
-      ticket.transitState(TicketStatus.REFUNDED);
+      ticket.recordRefund(refundAmount);
       db.ticketRepository().save(ticket);
       event.releaseOneSoldSeat();
       db.eventRepository().save(event);
       waitlists.triggerAutoFill(event.getEventId(), 1, now);
-      audit(order, AuditAction.TICKET_REFUND, ticket.getTicketId(), now);
+      auditWithResult(
+          order,
+          AuditAction.TICKET_REFUND,
+          ticket.getTicketId(),
+          now,
+          "REFUNDED: paid="
+              + ticket.getPaidAmount()
+              + ", fee="
+              + fee
+              + ", refunded="
+              + refundAmount);
       return ticket;
     });
   }
@@ -259,8 +269,13 @@ public class TicketOrderService {
   }
 
   private void audit(Order order, AuditAction action, String target, LocalDateTime now) {
+    auditWithResult(order, action, target, now, order.getStatus().name());
+  }
+
+  private void auditWithResult(
+      Order order, AuditAction action, String target, LocalDateTime now, String result) {
     db.auditLogRepository().append(new AuditLog(DomainConstants.AUDIT_LOG_ID_PREFIX
         + UUID.randomUUID(), order.getUserId(), UserRole.PARTICIPANT, action, target,
-        now, order.getStatus().name()));
+        now, result));
   }
 }

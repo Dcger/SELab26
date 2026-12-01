@@ -50,10 +50,10 @@ public class MainActivity extends AppCompatActivity {
 
     LinearLayout loginCard = UiKit.card(this);
     loginCard.addView(UiKit.heading(this, "账号登录"));
-    usernameInput = UiKit.input(this, "用户名", usernameDraft);
-    passwordInput = UiKit.passwordInput(this, "密码", passwordDraft);
-    loginCard.addView(usernameInput);
-    loginCard.addView(passwordInput);
+    usernameInput = UiKit.input(this, "请输入用户名", usernameDraft);
+    passwordInput = UiKit.passwordInput(this, "请输入密码", passwordDraft);
+    UiForms.addField(loginCard, "用户名", usernameInput);
+    UiForms.addField(loginCard, "登录密码", passwordInput);
     loginCard.addView(UiKit.button(this, "登录", v -> performLogin()));
     loginCard.addView(UiKit.button(this, "新用户注册（公安实名模拟）", v -> showRegisterDialog()));
     root.addView(loginCard);
@@ -127,18 +127,18 @@ public class MainActivity extends AppCompatActivity {
 
   private void showRegisterDialog() {
     LinearLayout box = UiForms.dialogBox(this);
-    EditText userEt = UiKit.input(this, "用户名", "");
-    EditText phoneEt = UiKit.input(this, "手机号", "13800009999");
-    EditText passEt = UiKit.passwordInput(this, "密码", "Pass123!");
+    EditText userEt = UiKit.input(this, "请输入唯一用户名", "");
+    EditText phoneEt = UiKit.input(this, "请输入手机号", "13800009999");
+    EditText passEt = UiKit.passwordInput(this, "请输入登录密码", "Pass123!");
     Spinner roleSpinner = UiForms.spinner(this, UserRole.values());
-    EditText tokenEt = UiKit.input(this, "公安实名令牌（填 INVALID/TIMEOUT 测拦截）", "PASS-NEW");
+    EditText tokenEt = UiKit.input(this, "填 INVALID/TIMEOUT 可测拦截", "PASS-NEW");
 
-    box.addView(UiKit.body(this, "选择注册角色并通过公安实名核验（平台本地零姓名/身份证留存）："));
-    box.addView(userEt);
-    box.addView(phoneEt);
-    box.addView(passEt);
-    box.addView(roleSpinner);
-    box.addView(tokenEt);
+    box.addView(UiKit.body(this, "通过公安实名接口核验注册（平台本地零姓名/身份证留存）："));
+    UiForms.addField(box, "用户名", userEt);
+    UiForms.addField(box, "手机号码", phoneEt);
+    UiForms.addField(box, "登录密码", passEt);
+    UiForms.addField(box, "账号角色", roleSpinner);
+    UiForms.addField(box, "公安实名核验令牌", tokenEt);
 
     new AlertDialog.Builder(this)
         .setTitle("实名注册")

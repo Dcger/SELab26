@@ -6,6 +6,7 @@ import com.courseproj.ticketing.infra.db.entity.OrderEntity;
 import com.courseproj.ticketing.infra.db.entity.TicketEntity;
 import com.courseproj.ticketing.infra.db.entity.UserEntity;
 import com.courseproj.ticketing.infra.db.entity.WaitlistEntryEntity;
+import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.OrderMode;
 import com.courseproj.ticketing.model.OrderStatus;
 import com.courseproj.ticketing.model.Ticket;
@@ -111,6 +112,15 @@ final class PersistenceMutationGuards {
         throw new RuleViolationException(
             "Refunded ticket requires PAID or REFUNDED order; found: " + orderStatus);
       }
+      if (orderStatus == OrderStatus.REFUNDED) {
+        String orderRefund = order.refundedAmount == null ? order.amount : order.refundedAmount;
+        String ticketRefund =
+            candidate.refundedAmount == null ? candidate.paidAmount : candidate.refundedAmount;
+        if (!Money.of(orderRefund).equals(Money.of(ticketRefund))) {
+          throw new RuleViolationException(
+              "Refunded ticket amount must match refunded order amount for " + candidate.ticketId);
+        }
+      }
     } else if (orderStatus != OrderStatus.PAID) {
       throw new RuleViolationException(
           "Active or waitlisting ticket requires PAID order; found: " + orderStatus);
@@ -149,6 +159,11 @@ final class PersistenceMutationGuards {
               + prev.getStatus()
               + " to "
               + next.getStatus());
+    }
+    if (prev.getRefundedAmount() != null
+        && !Objects.equals(prev.getRefundedAmount(), next.getRefundedAmount())) {
+      throw new RuleViolationException(
+          "Persisted refundedAmount cannot be altered on ticket " + candidate.ticketId);
     }
   }
 

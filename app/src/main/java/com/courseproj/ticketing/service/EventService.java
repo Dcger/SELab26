@@ -52,9 +52,11 @@ public class EventService {
     return db.transactionManager().executeInTransaction(() -> {
       var actor = auth.requireAuthenticatedRole(organizerUserId, UserRole.ORGANIZER);
       requireNonNull(command, "command");
+      LocalDateTime now = LocalDateTime.now(clock);
+      assertFutureEventTime(command.eventTime(), now);
       Event event = new Event(UUID.randomUUID().toString(), actor.getUserId(), command.title());
       event.applyDraft(command);
-      return save(event, actor, AuditAction.EVENT_CREATE, LocalDateTime.now(clock));
+      return save(event, actor, AuditAction.EVENT_CREATE, now);
     });
   }
 
@@ -62,11 +64,13 @@ public class EventService {
     return db.transactionManager().executeInTransaction(() -> {
       Organizer actor = organizer(organizerUserId);
       Event event = ownedEvent(actor, eventId);
+      LocalDateTime now = LocalDateTime.now(clock);
       event.applyDraft(command);
+      assertFutureEventTime(command.eventTime(), now);
       if (event.getStatus() == EventStatus.REJECTED) {
         event.transitStatus(EventStatus.DRAFT);
       }
-      return save(event, actor, AuditAction.EVENT_UPDATE, LocalDateTime.now(clock));
+      return save(event, actor, AuditAction.EVENT_UPDATE, now);
     });
   }
 
@@ -75,12 +79,16 @@ public class EventService {
       Organizer actor = organizer(organizerUserId);
       Event event = ownedEvent(actor, eventId);
       LocalDateTime now = LocalDateTime.now(clock);
-      if (event.getEventTime() != null && !event.getEventTime().isAfter(now)) {
-        throw new ValidationException("eventTime must be strictly in the future on submission");
-      }
       event.submitForReview(db.settlementRepository().getCurrentRule());
+      assertFutureEventTime(event.getEventTime(), now);
       return save(event, actor, AuditAction.EVENT_SUBMIT, now);
     });
+  }
+
+  private static void assertFutureEventTime(LocalDateTime eventTime, LocalDateTime now) {
+    if (eventTime == null || !eventTime.isAfter(now)) {
+      throw new ValidationException("eventTime must be strictly in the future");
+    }
   }
 
   public Event auditEvent(String adminUserId, String eventId, boolean approved) {

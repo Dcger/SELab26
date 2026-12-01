@@ -1,28 +1,27 @@
 ---
 name: audit-ticketing-module
 description: >-
-  Audit or re-audit a ticketing module batch (M1-M7) during the two-round review workflow
-  (agy review, GPT Astra review, or coding-agent fallback self-review). Checks commit baselines,
-  prior audit findings, all public entry points, failure atomicity, persistence round-trips,
-  and actual executed JUnit assertions while classifying findings into reproduced, source-verified,
-  or pending-rule-clarification.
+  Audit changes and residual full-project defects across M1-M7 during the two-round post-development
+  remediation workflow (modify -> agy + GPT Astra review remaining issues -> modify, with coding-agent
+  self-review fallback on Astra quota exhaustion). Verifies commit baselines, prior findings, public
+  entry points, failure atomicity, UI/backend parity, persistence round-trips, and JUnit assertions.
 ---
 
-# Ticketing Module Audit Skill (`audit-ticketing-module`)
+# Ticketing Remediation Audit Skill (`audit-ticketing-module`)
 
-执行本仓库模块审计（含 `agy` 初审、`GPT-6.2 Astra` 复审，以及 Astra 额度耗尽时当前 coding agent 的独立替代复审）时，严格按以下六个动作逐项核查。仓库技术栈、分层依赖、Checkstyle 门禁与业务红线统一引用根目录 [`AGENTS.md`](../../../AGENTS.md)，不在本文件中重复维护第二份规范。
+`M1` ~ `M7` 全部模块已开发完毕，不再新增功能模块。当前工作流为**“精简修改 $\rightarrow$ 两个 Agent 审核仍存在的问题 $\rightarrow$ 再精简修改”的两轮闭环**（`agy` 初审、`GPT-6.2 Astra` 复审，以及 Astra 额度耗尽时当前 coding agent 的独立替代复审）。审计时严格按以下六个动作核查本次改动与全仓残余缺陷；技术栈、分层依赖、Checkstyle 门禁与业务红线统一引用根目录 [`AGENTS.md`](../../../AGENTS.md)，不重复维护第二份规范。
 
 ---
 
 ## 审计执行六步法
 
-### 1. 记录提交基线与变更范围
-- 记录基线提交 SHA、当前代码快照及 `evidence/changes.patch`（若在本地仓库自审则核对 `git diff <base>`）。
-- 明确本批所属模块（`M1` ~ `M7`），对照 [`AGENTS.md`](../../../AGENTS.md) 检查是否存在跨层逆向依赖、`android.*` 侵入纯 Java 层、魔法值或重复校验代码。
+### 1. 记录提交基线、变更范围与代码精简性
+- 记录基线提交 SHA、当前代码快照及 `evidence/changes.patch`（本地自审核对 `git diff <base>`）。
+- 对照 [`AGENTS.md`](../../../AGENTS.md) 检查是否存在跨层逆向依赖、`android.*` 侵入纯 Java 层、魔法值、冗余包装或代码膨胀（严守 Checkstyle 单文件 `<= 600` 行、单方法 `<= 80` 行等精简约束）。
 
-### 2. 对照历史审计报告逐条复验
-- 读取 `docs/audits/` 下对应模块的历史报告，以及 `evidence/previous-*`（第 2 轮）或同轮前序 `evidence/agy.md`（复审/自审阶段）。
-- 对旧报告每条问题逐一核验当前源码与测试：确认是**彻底修复**、**修出一半引入衍生漏洞**（如提取快照类后破坏合法空草稿往返），还是**误报**；对前序审计者的结论逐条确认、修正或补充遗漏。
+### 2. 对照历史报告复验并深挖全仓仍存留的问题
+- 读取 `docs/audits/` 历史报告，以及 `evidence/previous-*`（第 2 轮）或同轮前序 `evidence/agy.md`（复审/自审阶段），逐条确认旧问题是否**彻底修复**、**引入衍生回归**或属**误报**。
+- 同步排查 `M1` ~ `M7` 仍存留的逻辑与交互缺陷，重点核查：**前后端与多阶段校验一致性**（草稿保存/重改/提审/发布口径统一）、**表单无损回显与可用性**（防时间截断漂移、防空值被默认值覆盖、输入框具备持久可见字段标签）、**业务时钟推进与到期批处理自动同步**、**退票明细与审计日志金额明示**。
 
 ### 3. 穷举同一业务不变式的全部公开入口
 - 针对每条状态守卫、费率快照锁定、终态防篡改、隐私/余票脱敏规则，列出目标实体与 DTO 的**所有公开入口**：

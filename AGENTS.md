@@ -181,22 +181,20 @@ adb shell am start -n com.courseproj.ticketing/.ui.auth.MainActivity
 | **`M6` 核验与评论** | `service/CheckInService`, `service/CommentService` | 检票授权校验、双闸机并发原子单次扫码（零隐私返回、防跨场误伤）、缺席转 `EXPIRED`；完结持票发评、防抢评/空评/删评 | `M1`~`M3` | `service/CheckInAndCommentServiceTest.java` | `AC-09`, `AC-10`, `AC-21`, `AC-25`, `AC-26` |
 | **`M7` 装配与界面** | `di/AppContainer`, `TicketingApplication`, `ui/**`, `res/**` | 单机容器与预置演示数据装配、ZXing 二维码渲染、登录/参与者与组织方/检票终端/管理后台四角色薄视图 | `M1`~`M6` | 模拟压测 `simulation/CornerCaseSimulationTest.java` + 模拟器实测 | 全表端到端人工验收 `AC-01` ~ `AC-26` |
 
-### 5.2 模块依赖方向与开发推进顺序
+### 5.2 模块依赖方向与收口状态
 - **单向依赖 DAG**：`M1` $\leftarrow$ `M2` $\leftarrow$ `M3` $\leftarrow$ `{M4, M6}`，`M4` $\leftarrow$ `M5`，`{M1..M6}` $\leftarrow$ `M7`。
-- **严格开发顺序**：`契约存根（已完成）` $\rightarrow$ **`M1` $\rightarrow$ `M2` $\rightarrow$ `M3` $\rightarrow$ `M4` $\rightarrow$ `M5` $\rightarrow$ `M6`** $\rightarrow$ `corner_case.md (1~16) 多轮模拟用户压测` $\rightarrow$ **`M7`** $\rightarrow$ `docs/acceptance-plan.md 人工打勾验收`。
-- **过站门禁**：每完成一个模块（`M1`~`M7`），必须同步补全上表对应单测并执行 `./gradlew checkstyle testDebugUnitTest` 全部通过后，方可进入下一模块。
+- **开发状态**：`M1` ~ `M7` 及 `corner_case.md (1~16)` 模拟压测已全部实现完成，不再进行新功能模块开发；当前统一执行下述**存量问题精简修改与双 Agent 两轮审核闭环**，收敛至 `docs/acceptance-plan.md` 人工验收。
+- **精简原则**：M4～M6 的 Service 负责鉴权、事务、调用领域方法、保存和审计；单对象不变量由领域模型校验；Command 与 DTO 使用 Java 17 `record`。所有修复须保持代码精简紧凑，严禁堆砌冗余辅助类或死代码。
 
-M4～M6 的 Service 负责鉴权、事务、调用领域方法、保存和审计。单对象不变量由领域模型校验。新增 Command 和 DTO 使用 Java 17 record，字段较多时按业务含义分组。
+### 5.3 存量问题两轮审核与精简修复工作流
 
-### 5.3 每批实现后的两轮审计与确定性测试门禁
+针对人工审查或验收发现的问题，采用 **“先精简修改并过门禁 $\rightarrow$ 两个 Agent 审核仍存在的问题 $\rightarrow$ 再精简修改并过门禁（共两轮）”** 的闭环工作流，由 `scripts/audit_cycle.py` 驱动并全程 Git 留痕，审计细则见 [`.agents/skills/audit-ticketing-module/SKILL.md`](.agents/skills/audit-ticketing-module/SKILL.md)：
 
-当前 coding agent 每完成一批可测试的功能或修复，在继续下一批授权开发前必须运行 `scripts/audit_cycle.py`。一次完整的两轮审计修复循环算同一批。两轮均按 **`agy`（Gemini 4 Neon High）初审 $\rightarrow$ `GPT-6.2 Astra`（High）连同初审报告复核（若 Astra 额度耗尽则由当前 coding agent 独立自审替代）$\rightarrow$ 当前 coding agent 修改并过门禁** 的顺序推进，审计方法统一固化于 [`.agents/skills/audit-ticketing-module/SKILL.md`](.agents/skills/audit-ticketing-module/SKILL.md)。
-
-1. 记录本批开发前的提交。实现完成后运行 `python3 scripts/audit_cycle.py start "模块及本批目标" --base <开发前提交>`，保存标准输出的运行编号。已有未完运行直接沿用该编号。
-2. 运行 `python3 scripts/audit_cycle.py review <运行编号>`。脚本以非交互全权限依次调用 `agy` 与 `codex`（各自在附带 `local.properties` 的临时快照副本中运行，超时默认 `1800` 秒，可设 `AUDIT_TIMEOUT_SECONDS`）：
-   - **正常完成**：直接进入 `fix` 阶段，阅读输出目录里的 `agy.md` 与 `astra.md` 逐项复核；
-   - **Astra 额度耗尽跳过**：脚本提交 `astra quota skip` 并将阶段置为 `self-review`。当前 coding agent 必须亲自按 `.agents/skills/audit-ticketing-module/SKILL.md` 连同 `agy.md` 独立复审一遍（末行写 `AUDIT_COMPLETE`），运行 `python3 scripts/audit_cycle.py self-review <运行编号> < 自审报告` 单独提交 Git 后进入 `fix`。（认证、网络、普通 `429` 限流及其他 CLI 错误留下失败提交，排除故障后重试 `review`）。
-3. 对确认的确定性问题修改源码并补充 JUnit 回归断言：**每个反例只引入一个非法条件（防测试遮蔽）**；**状态变更失败时同时断言异常与原对象字段值未变**；**持久化模型验证全部合法状态可往返恢复**。对误报记录反证；对需求未敲定的纯业务策略（如“未发布草稿撤回是否计收赔偿”、“极端微额分位舍入规则”）标为 **`规则待确认`**，等用户确认口径后再写成断言。
-4. 将本轮每项发现、处置理由、改动位置、测试及待确认项写入临时 Markdown 文件，运行 `python3 scripts/audit_cycle.py fix <运行编号> --files <本轮修复文件路径...> < 处置文件`（无代码改动时用 `--no-change`）。脚本记录修复差异并重跑 `./gradlew checkstyle testDebugUnitTest --rerun-tasks`。门禁失败时修复并重试 `fix`。
-5. 第一次 `fix` 成功后立即重复步骤 2～4 完成第二轮（第二轮审计者自动读取上一轮 `previous-*` 报告、自审报告、处置与门禁日志）。第二次 `fix` 成功后继续下一项已授权开发任务。
-6. 每批证据保存在 `docs/audits/runs/<运行编号>/`（可用 `status <运行编号>` 查询阶段，审计报告严格区分 `已复现`、`源码核对`、`规则待确认`）。每次审计、额度跳过、自审和修复均由脚本在当前分支单独提交到本地 Git（`fix` 只传本轮负责的完整文件，混有其他批次改动时先分离提交）；CI（`.github/workflows/ci.yml`）在代码变更时自动执行 Gradle 门禁并归档 Checkstyle、JUnit 与 Android Lint 报告。
+1. 记录修改前的基线提交 SHA。当前 coding agent 完成首轮已知问题的精简修改、回归单测并通过 `./gradlew check` 后提交代码，运行 `python3 scripts/audit_cycle.py start "本轮问题修改与全仓残余缺陷排查" --base <修改前基线提交>`，保存运行编号（已有未完运行直接沿用）。
+2. 运行 `python3 scripts/audit_cycle.py review <运行编号>`。脚本以非交互全权限依次调用 `agy`（Gemini 4 Neon High）与 `codex`（`GPT-6.2 Astra` High，各自在附带 `local.properties` 的临时快照副本中运行，超时默认 `1800` 秒，可设 `AUDIT_TIMEOUT_SECONDS`）审核本次改动及全仓仍存在的问题：
+   - **正常完成**：进入 `fix` 阶段，阅读输出目录里的 `agy.md` 与 `astra.md` 逐项复核；
+   - **Astra 额度耗尽跳过**：脚本提交 `astra quota skip` 并将阶段置为 `self-review`。当前 coding agent 亲自按 `.agents/skills/audit-ticketing-module/SKILL.md` 连同 `agy.md` 独立复审一遍仍存在的问题（末行写 `AUDIT_COMPLETE`），运行 `python3 scripts/audit_cycle.py self-review <运行编号> < 自审报告` 单独提交 Git 后进入 `fix`。（其他 CLI 故障排除后重试 `review`）。
+3. 对确认的确定性问题做**最小精简修改**并补充 JUnit 回归断言：**每个反例只引入一个非法条件（防测试遮蔽）**；**状态变更失败时同时断言异常与原对象字段值未变**；**持久化模型验证全部合法状态可往返恢复**。对误报记录反证；对需求未敲定的纯业务策略标为 **`规则待确认`**，等用户确认口径后再写成断言。
+4. 将本轮每项发现、处置理由、改动位置、测试及待确认项写入临时 Markdown 文件，运行 `python3 scripts/audit_cycle.py fix <运行编号> --files <本轮修复文件路径...> < 处置文件`（无代码改动时用 `--no-change`）。脚本记录修复差异并重跑 `./gradlew checkstyle testDebugUnitTest lintDebug --rerun-tasks`。门禁失败时修复并重试 `fix`。
+5. 第一次 `fix` 成功后立即重复步骤 2～4 执行第二轮审核与精简修改（第二轮审计者自动读取上一轮 `previous-*` 报告、自审报告、处置与门禁日志）。第二次 `fix` 成功后完成两轮收口并重新打包 APK，不再开启新功能开发。
+6. 每轮证据保存在 `docs/audits/runs/<运行编号>/`（可用 `status <运行编号>` 查询阶段，审计报告严格区分 `已复现`、`源码核对`、`规则待确认`）。每次审计、额度跳过、自审和修复均单独提交到本地 Git；CI（`.github/workflows/ci.yml`）自动执行 Gradle 门禁并归档 Checkstyle、JUnit 与 Android Lint 报告。

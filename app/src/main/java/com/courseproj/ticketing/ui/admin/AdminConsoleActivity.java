@@ -18,7 +18,6 @@ import com.courseproj.ticketing.model.PlatformRule;
 import com.courseproj.ticketing.model.Ticket;
 import com.courseproj.ticketing.ui.common.UiForms;
 import com.courseproj.ticketing.ui.common.UiKit;
-import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -80,29 +79,26 @@ public class AdminConsoleActivity extends AppCompatActivity {
                 + rule.getTieredRefundRatesSpec()));
     ruleCard.addView(UiKit.button(this, "修改全局费率与退票阶梯", v -> showEditRuleDialog(rule)));
     ruleCard.addView(UiKit.button(this, "多条件检索不可篡改审计日志", v -> showAuditFilterDialog()));
-    ruleCard.addView(
-        UiKit.button(
-            this,
-            "按当前时钟清扫超时待支付订单",
-            v -> {
-              int closed = c.ticketOrderService().sweepExpiredOrders(c.now());
-              UiKit.toast(this, "已关单数量: " + closed + "（可先点上方 +16分 触发超时）");
-              refresh();
-            }));
     root.addView(ruleCard);
 
     renderPendingReviews(c);
     renderEventSection(c, EventStatus.FINISHED, "已完结活动（可执行结算）");
     renderEventSection(c, EventStatus.CANCELED, "已取消活动（可结算违约）");
-    renderEventSection(c, EventStatus.PUBLISHED, "已发布活动（到期清理 / 敏感查询）");
+    renderEventSection(c, EventStatus.PUBLISHED, "已发布活动（敏感统计与查票留痕）");
   }
 
   private void renderPendingReviews(AppContainer c) {
     List<Event> pending =
         c.eventService().listEventsByStatusForAdmin(userId, EventStatus.PENDING_REVIEW);
     root.addView(UiKit.heading(this, "待审核活动 (" + pending.size() + ")"));
+    LocalDateTime now = c.now();
     for (Event ev : pending) {
       LinearLayout card = UiKit.card(this);
+      boolean expired = ev.getEventTime() == null || !ev.getEventTime().isAfter(now);
+      if (expired) {
+        card.addView(
+            UiKit.warningBanner(this, "已过开演时间：该场次无法审核通过发布，请执行驳回或等待组织方撤回"));
+      }
       card.addView(
           UiKit.body(
               this,
@@ -112,12 +108,23 @@ public class AdminConsoleActivity extends AppCompatActivity {
                   + ev.getPrice()
                   + " / 容量 "
                   + ev.getMaxCapacity()
+                  + "\n开售: "
+                  + UiKit.formatTime(ev.getSaleStartTime())
                   + " | 开演: "
                   + UiKit.formatTime(ev.getEventTime())
                   + "\n快照: 佣金="
                   + ev.getCommissionRateSnapshot()
+                  + " 推迟违约="
+                  + ev.getDelayPenaltyRateSnapshot()
                   + " 取消违约="
                   + ev.getCancelPenaltyRateSnapshot()));
+      card.addView(
+          UiKit.button(
+              this,
+              "查看活动完整详情",
+              v ->
+                  UiKit.alert(
+                      this, "待审详情 - " + ev.getTitle(), UiForms.formatFullEventDetail(ev))));
       card.addView(
           UiKit.button(
               this,
@@ -157,13 +164,11 @@ public class AdminConsoleActivity extends AppCompatActivity {
                   + ev.getReservedCount()
                   + "/"
                   + ev.getMaxCapacity()));
-      if (status == EventStatus.PUBLISHED || status == EventStatus.FINISHED) {
-        card.addView(
-            UiKit.button(
-                this,
-                "推进至次日并执行到期批处理",
-                v -> confirmAndRunCleanup(c, ev)));
-      }
+      card.addView(
+          UiKit.button(
+              this,
+              "查看活动完整详情",
+              v -> UiKit.alert(this, ev.getTitle(), UiForms.formatFullEventDetail(ev))));
       if (status == EventStatus.FINISHED || status == EventStatus.CANCELED) {
         card.addView(UiKit.button(this, "执行场次资金结算", v -> settleEvent(ev.getEventId())));
       }
@@ -176,46 +181,20 @@ public class AdminConsoleActivity extends AppCompatActivity {
     }
   }
 
-  private void confirmAndRunCleanup(AppContainer c, Event ev) {
-    LocalDateTime target = ev.getEventTime().plusDays(1).toLocalDate().atTime(10, 0);
-    new AlertDialog.Builder(this)
-        .setTitle("执行到期批处理")
-        .setMessage(
-            "将共享业务时钟推进至 "
-                + UiKit.formatTime(target)
-                + " 并协调完成所有已到期场次的超时关单、候补全退与缺席票过期完结？")
-        .setPositiveButton(
-            "确认执行",
-            (d, w) ->
-                runAdminAction(
-                    () -> {
-                      if (c.now().isBefore(target)) {
-                        c.clock().advance(Duration.between(c.now(), target));
-                      }
-                      String summary = c.runAllDueDeadlineCleanups(c.now());
-                      UiKit.alert(this, "到期批处理完成", summary);
-                    },
-                    "到期批处理完成"))
-        .setNegativeButton("取消", null)
-        .show();
-  }
-
   private void showEditRuleDialog(PlatformRule current) {
     LinearLayout box = UiForms.dialogBox(this);
     EditText commEt =
-        UiForms.signedDecimalInput(
-            this, "佣金比例（如 0.085）", current.getCommissionRate().toPlainString());
+        UiForms.signedDecimalInput(this, "如 0.085", current.getCommissionRate().toPlainString());
     EditText delayEt =
-        UiForms.signedDecimalInput(
-            this, "推迟违约比例（如 0.05）", current.getDelayPenaltyRate().toPlainString());
+        UiForms.signedDecimalInput(this, "如 0.05", current.getDelayPenaltyRate().toPlainString());
     EditText cancelEt =
-        UiForms.signedDecimalInput(
-            this, "取消违约比例（须大于推迟比例）", current.getCancelPenaltyRate().toPlainString());
-    EditText tierEt = UiKit.input(this, "阶梯退票配置", current.getTieredRefundRatesSpec());
-    box.addView(commEt);
-    box.addView(delayEt);
-    box.addView(cancelEt);
-    box.addView(tierEt);
+        UiForms.signedDecimalInput(this, "如 0.15", current.getCancelPenaltyRate().toPlainString());
+    EditText tierEt =
+        UiKit.input(this, "如 168:0.05,72:0.10,48:0.20", current.getTieredRefundRatesSpec());
+    UiForms.addField(box, "平台佣金比例 [0, 1)", commEt);
+    UiForms.addField(box, "活动推迟违约比例 [0, 1)", delayEt);
+    UiForms.addField(box, "活动取消违约比例（须大于推迟比例）", cancelEt);
+    UiForms.addField(box, "阶梯退票费率配置（小时:比例）", tierEt);
 
     new AlertDialog.Builder(this)
         .setTitle("配置全局规则")
@@ -318,18 +297,15 @@ public class AdminConsoleActivity extends AppCompatActivity {
       actionLabels.add(action.name());
     }
     Spinner actionSpinner = UiForms.spinner(this, actionLabels);
-    EditText operatorEt = UiKit.input(this, "按操作人 userId 筛选（留空不限）", "");
-    EditText fromEt =
-        UiKit.input(this, "起始时间（选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）", "");
-    EditText toEt =
-        UiKit.input(this, "截止时间（选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）", "");
+    EditText operatorEt = UiKit.input(this, "留空不限", "");
+    EditText fromEt = UiKit.input(this, "选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd", "");
+    EditText toEt = UiKit.input(this, "选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd", "");
 
-    box.addView(UiKit.body(this, "组合条件检索（操作类型 + 操作人ID + 时间范围）："));
-    box.addView(actionSpinner);
-    box.addView(operatorEt);
+    UiForms.addField(box, "操作类型", actionSpinner);
+    UiForms.addField(box, "操作人 userId", operatorEt);
     box.addView(UiKit.button(this, "快捷填入当前管理员 userId", v -> operatorEt.setText(userId)));
-    box.addView(fromEt);
-    box.addView(toEt);
+    UiForms.addField(box, "起始时间", fromEt);
+    UiForms.addField(box, "截止时间", toEt);
 
     new AlertDialog.Builder(this)
         .setTitle("审计日志多条件筛选")
@@ -341,11 +317,10 @@ public class AdminConsoleActivity extends AppCompatActivity {
                 int idx = actionSpinner.getSelectedItemPosition();
                 AuditAction action = idx == 0 ? null : AuditAction.values()[idx - 1];
                 String op = UiKit.textOf(operatorEt);
-                LocalDateTime from = UiForms.parseOptionalDateTime(UiKit.textOf(fromEt), "起始时间",
-                    false);
+                LocalDateTime from =
+                    UiForms.parseOptionalDateTime(UiKit.textOf(fromEt), "起始时间", false);
                 LocalDateTime to = UiForms.parseOptionalDateTime(UiKit.textOf(toEt), "截止时间", true);
-                showAuditLogs(
-                    new AuditLogFilter(from, to, op.isEmpty() ? null : op, action));
+                showAuditLogs(new AuditLogFilter(from, to, op.isEmpty() ? null : op, action));
               } catch (RuntimeException ex) {
                 UiKit.alert(this, "筛选参数错误", ex.getMessage());
               }

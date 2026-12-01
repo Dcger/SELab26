@@ -57,17 +57,15 @@ public class ScannerTerminalActivity extends AppCompatActivity {
     UiKit.addClockBanner(this, root, this::render);
 
     LinearLayout card = UiKit.card(this);
-    card.addView(UiKit.heading(this, "选择已授权场次"));
+    card.addView(UiKit.heading(this, "现场扫码单次核验"));
     List<String> labels = loadAuthorizedEventLabels();
     eventSpinner = UiForms.spinner(this, labels);
     if (prevIdx >= 0 && prevIdx < labels.size()) {
       eventSpinner.setSelection(prevIdx);
     }
-    card.addView(eventSpinner);
-
-    card.addView(UiKit.heading(this, "输入或粘贴门票二维码"));
-    qrInput = UiKit.input(this, "粘贴二维码字符串", prevQr);
-    card.addView(qrInput);
+    qrInput = UiKit.input(this, "粘贴或输入门票二维码字符串", prevQr);
+    UiForms.addField(card, "已授权核验场次", eventSpinner);
+    UiForms.addField(card, "待核验门票二维码", qrInput);
     card.addView(UiKit.button(this, "核验入场（单次有效，零隐私返回）", v -> performScan()));
     card.addView(UiKit.button(this, "填入本场待核验票码（授权范围内快捷测试）", v -> fillQr(false)));
     card.addView(UiKit.button(this, "填入另一已授权场次票码（测跨场隔离）", v -> fillQr(true)));

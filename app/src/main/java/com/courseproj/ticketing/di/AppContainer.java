@@ -22,6 +22,7 @@ import com.courseproj.ticketing.service.EventService;
 import com.courseproj.ticketing.service.SettlementService;
 import com.courseproj.ticketing.service.TicketOrderService;
 import com.courseproj.ticketing.service.WaitlistService;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.List;
@@ -55,6 +56,7 @@ public class AppContainer {
   private final SettlementService settlementService;
   private final CheckInService checkInService;
   private final CommentService commentService;
+  private volatile String lastNonZeroSyncNotice = "";
 
   public AppContainer(Context context) {
     this(createRoomBundle(context, new MutableAppClock()));
@@ -88,6 +90,7 @@ public class AppContainer {
     this.checkInService = new CheckInService(db, authService);
     this.commentService = new CommentService(db, authService);
     rehydrateEscrowGateway();
+    this.clock.setOnAdvanceListener(() -> runAllDueDeadlineCleanups(this.clock.now()));
   }
 
   /**
@@ -119,6 +122,7 @@ public class AppContainer {
    */
   public void seedDemoDataIfEmpty() {
     if (isDemoSeedComplete()) {
+      syncDueDeadlines();
       return;
     }
     if (db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()) {
@@ -286,14 +290,15 @@ public class AppContainer {
 
   /**
    * Executes coordinated post-deadline cleanup across all events whose check-in dates have passed
-   * at {@code atTime}, preventing earlier PUBLISHED events from being stranded when advancing the
-   * shared clock.
+   * at {@code atTime}, and sweeps all expired pending orders. Automatically invoked whenever the
+   * business clock advances or screens synchronize.
    */
   public String runAllDueDeadlineCleanups(LocalDateTime atTime) {
     int closedOrders = ticketOrderService.sweepExpiredOrders(atTime);
     int refundedWaitlist = 0;
     int expiredTickets = 0;
     int finishedEvents = 0;
+    List<Event> alreadyFinished = db.eventRepository().findByStatus(EventStatus.FINISHED);
     for (Event ev : db.eventRepository().findByStatus(EventStatus.PUBLISHED)) {
       if (ev.isCheckInClosed(atTime)) {
         refundedWaitlist += waitlistService.refundUnfilledWaitlist(ev.getEventId(), atTime);
@@ -301,18 +306,34 @@ public class AppContainer {
         finishedEvents++;
       }
     }
-    for (Event ev : db.eventRepository().findByStatus(EventStatus.FINISHED)) {
+    for (Event ev : alreadyFinished) {
       refundedWaitlist += waitlistService.refundUnfilledWaitlist(ev.getEventId(), atTime);
       expiredTickets += checkInService.expireUncheckedTickets(ev.getEventId(), atTime);
     }
-    return "已完结到期场次: "
-        + finishedEvents
-        + "\n超时关单: "
-        + closedOrders
-        + " | 候补全退: "
-        + refundedWaitlist
-        + " | 缺席过期: "
-        + expiredTickets;
+    String summary =
+        "已完结到期场次: "
+            + finishedEvents
+            + " | 超时关单: "
+            + closedOrders
+            + " | 候补全退: "
+            + refundedWaitlist
+            + " | 缺席过期: "
+            + expiredTickets;
+    lastNonZeroSyncNotice =
+        (finishedEvents + closedOrders + refundedWaitlist + expiredTickets) > 0 ? summary : "";
+    return summary;
+  }
+
+  /** Synchronizes expired pending orders and due event deadlines against current clock time. */
+  public String syncDueDeadlines() {
+    return runAllDueDeadlineCleanups(clock.now());
+  }
+
+  /** Advances the business clock forward and returns any non-empty automatic cleanup notice. */
+  public String advanceClockAndSync(Duration delta) {
+    lastNonZeroSyncNotice = "";
+    clock.advance(delta);
+    return lastNonZeroSyncNotice;
   }
 
   /** Lists active PENDING orders belonging to a participant across all event states. */

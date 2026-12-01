@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class MutableAppClock extends Clock {
   private final ZoneId zone;
   private final AtomicReference<Duration> offset = new AtomicReference<>(Duration.ZERO);
+  private volatile Runnable onAdvanceListener;
 
   public MutableAppClock() {
     this(ZoneId.systemDefault());
@@ -49,12 +50,20 @@ public final class MutableAppClock extends Clock {
     return LocalDateTime.now(this);
   }
 
-  /** Advances simulated time strictly forward (non-negative delta). */
+  /** Advances simulated time strictly forward (non-negative delta) and notifies sync hook. */
   public void advance(Duration delta) {
     if (delta == null || delta.isNegative()) {
       throw new ValidationException("Clock advance delta must be non-negative");
     }
     offset.updateAndGet(current -> current.plus(delta));
+    Runnable listener = onAdvanceListener;
+    if (listener != null && !delta.isZero()) {
+      listener.run();
+    }
+  }
+
+  void setOnAdvanceListener(Runnable listener) {
+    this.onAdvanceListener = listener;
   }
 
   /** Package-private reset invoked exclusively alongside storage wipe in {@link AppContainer}. */

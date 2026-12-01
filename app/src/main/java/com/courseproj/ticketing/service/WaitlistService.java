@@ -157,7 +157,15 @@ public class WaitlistService {
           ? TicketStatus.REFUNDED : TicketStatus.WAITLIST_REFUNDED);
       entry.transitTo(target);
       db.waitlistRepository().save(entry);
-      appendWaitlistAudit(entry.getUserId(), entry.getOrderId(), now, target.name());
+      appendWaitlistAudit(
+          entry.getUserId(),
+          entry.getOrderId(),
+          now,
+          target.name()
+              + ": paid="
+              + ticket.getPaidAmount()
+              + ", fee=0.00, refunded="
+              + ticket.getRefundedAmount());
     }
     return queue.size();
   }
@@ -170,6 +178,17 @@ public class WaitlistService {
       if (ticket.getStatus() == TicketStatus.UNUSED) {
         refund(ticket, TicketStatus.REFUNDED);
         event.releaseOneSoldSeat();
+        db.auditLogRepository().append(new AuditLog(
+            DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
+            ticket.getUserId(),
+            UserRole.PARTICIPANT,
+            AuditAction.TICKET_REFUND,
+            ticket.getTicketId(),
+            now,
+            "CANCELED_REFUND: paid="
+                + ticket.getPaidAmount()
+                + ", fee=0.00, refunded="
+                + ticket.getRefundedAmount()));
       } else if (ticket.getStatus() == TicketStatus.CHECKED_IN
           || ticket.getStatus() == TicketStatus.EXPIRED) {
         throw new RuleViolationException("Cannot cancel an event with used or expired tickets");

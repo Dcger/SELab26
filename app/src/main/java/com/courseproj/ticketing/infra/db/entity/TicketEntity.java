@@ -60,6 +60,9 @@ public final class TicketEntity {
   @NonNull @ColumnInfo(name = "paid_amount")
   public String paidAmount;
 
+  @ColumnInfo(name = "refunded_amount")
+  public String refundedAmount;
+
   @NonNull @ColumnInfo(name = "status")
   public String status;
 }
