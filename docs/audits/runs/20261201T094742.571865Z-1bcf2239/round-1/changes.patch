@@ -1,0 +1,1995 @@
+diff --git a/.agents/skills/audit-ticketing-module/SKILL.md b/.agents/skills/audit-ticketing-module/SKILL.md
+index 92e13e4..44f1552 100644
+--- a/.agents/skills/audit-ticketing-module/SKILL.md
++++ b/.agents/skills/audit-ticketing-module/SKILL.md
+@@ -1,28 +1,27 @@
+ ---
+ name: audit-ticketing-module
+ description: >-
+-  Audit or re-audit a ticketing module batch (M1-M7) during the two-round review workflow
+-  (agy review, GPT Astra review, or coding-agent fallback self-review). Checks commit baselines,
+-  prior audit findings, all public entry points, failure atomicity, persistence round-trips,
+-  and actual executed JUnit assertions while classifying findings into reproduced, source-verified,
+-  or pending-rule-clarification.
++  Audit changes and residual full-project defects across M1-M7 during the two-round post-development
++  remediation workflow (modify -> agy + GPT Astra review remaining issues -> modify, with coding-agent
++  self-review fallback on Astra quota exhaustion). Verifies commit baselines, prior findings, public
++  entry points, failure atomicity, UI/backend parity, persistence round-trips, and JUnit assertions.
+ ---
+ 
+-# Ticketing Module Audit Skill (`audit-ticketing-module`)
++# Ticketing Remediation Audit Skill (`audit-ticketing-module`)
+ 
+-执行本仓库模块审计（含 `agy` 初审、`GPT-6.2 Astra` 复审，以及 Astra 额度耗尽时当前 coding agent 的独立替代复审）时，严格按以下六个动作逐项核查。仓库技术栈、分层依赖、Checkstyle 门禁与业务红线统一引用根目录 [`AGENTS.md`](../../../AGENTS.md)，不在本文件中重复维护第二份规范。
++`M1` ~ `M7` 全部模块已开发完毕，不再新增功能模块。当前工作流为**“精简修改 $\rightarrow$ 两个 Agent 审核仍存在的问题 $\rightarrow$ 再精简修改”的两轮闭环**（`agy` 初审、`GPT-6.2 Astra` 复审，以及 Astra 额度耗尽时当前 coding agent 的独立替代复审）。审计时严格按以下六个动作核查本次改动与全仓残余缺陷；技术栈、分层依赖、Checkstyle 门禁与业务红线统一引用根目录 [`AGENTS.md`](../../../AGENTS.md)，不重复维护第二份规范。
+ 
+ ---
+ 
+ ## 审计执行六步法
+ 
+-### 1. 记录提交基线与变更范围
+-- 记录基线提交 SHA、当前代码快照及 `evidence/changes.patch`（若在本地仓库自审则核对 `git diff <base>`）。
+-- 明确本批所属模块（`M1` ~ `M7`），对照 [`AGENTS.md`](../../../AGENTS.md) 检查是否存在跨层逆向依赖、`android.*` 侵入纯 Java 层、魔法值或重复校验代码。
++### 1. 记录提交基线、变更范围与代码精简性
++- 记录基线提交 SHA、当前代码快照及 `evidence/changes.patch`（本地自审核对 `git diff <base>`）。
++- 对照 [`AGENTS.md`](../../../AGENTS.md) 检查是否存在跨层逆向依赖、`android.*` 侵入纯 Java 层、魔法值、冗余包装或代码膨胀（严守 Checkstyle 单文件 `<= 600` 行、单方法 `<= 80` 行等精简约束）。
+ 
+-### 2. 对照历史审计报告逐条复验
+-- 读取 `docs/audits/` 下对应模块的历史报告，以及 `evidence/previous-*`（第 2 轮）或同轮前序 `evidence/agy.md`（复审/自审阶段）。
+-- 对旧报告每条问题逐一核验当前源码与测试：确认是**彻底修复**、**修出一半引入衍生漏洞**（如提取快照类后破坏合法空草稿往返），还是**误报**；对前序审计者的结论逐条确认、修正或补充遗漏。
++### 2. 对照历史报告复验并深挖全仓仍存留的问题
++- 读取 `docs/audits/` 历史报告，以及 `evidence/previous-*`（第 2 轮）或同轮前序 `evidence/agy.md`（复审/自审阶段），逐条确认旧问题是否**彻底修复**、**引入衍生回归**或属**误报**。
++- 同步排查 `M1` ~ `M7` 仍存留的逻辑与交互缺陷，重点核查：**前后端与多阶段校验一致性**（草稿保存/重改/提审/发布口径统一）、**表单无损回显与可用性**（防时间截断漂移、防空值被默认值覆盖、输入框具备持久可见字段标签）、**业务时钟推进与到期批处理自动同步**、**退票明细与审计日志金额明示**。
+ 
+ ### 3. 穷举同一业务不变式的全部公开入口
+ - 针对每条状态守卫、费率快照锁定、终态防篡改、隐私/余票脱敏规则，列出目标实体与 DTO 的**所有公开入口**：
+diff --git a/AGENTS.md b/AGENTS.md
+index 3a675e8..2009a41 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -181,22 +181,20 @@ adb shell am start -n com.courseproj.ticketing/.ui.auth.MainActivity
+ | **`M6` 核验与评论** | `service/CheckInService`, `service/CommentService` | 检票授权校验、双闸机并发原子单次扫码（零隐私返回、防跨场误伤）、缺席转 `EXPIRED`；完结持票发评、防抢评/空评/删评 | `M1`~`M3` | `service/CheckInAndCommentServiceTest.java` | `AC-09`, `AC-10`, `AC-21`, `AC-25`, `AC-26` |
+ | **`M7` 装配与界面** | `di/AppContainer`, `TicketingApplication`, `ui/**`, `res/**` | 单机容器与预置演示数据装配、ZXing 二维码渲染、登录/参与者与组织方/检票终端/管理后台四角色薄视图 | `M1`~`M6` | 模拟压测 `simulation/CornerCaseSimulationTest.java` + 模拟器实测 | 全表端到端人工验收 `AC-01` ~ `AC-26` |
+ 
+-### 5.2 模块依赖方向与开发推进顺序
++### 5.2 模块依赖方向与收口状态
+ - **单向依赖 DAG**：`M1` $\leftarrow$ `M2` $\leftarrow$ `M3` $\leftarrow$ `{M4, M6}`，`M4` $\leftarrow$ `M5`，`{M1..M6}` $\leftarrow$ `M7`。
+-- **严格开发顺序**：`契约存根（已完成）` $\rightarrow$ **`M1` $\rightarrow$ `M2` $\rightarrow$ `M3` $\rightarrow$ `M4` $\rightarrow$ `M5` $\rightarrow$ `M6`** $\rightarrow$ `corner_case.md (1~16) 多轮模拟用户压测` $\rightarrow$ **`M7`** $\rightarrow$ `docs/acceptance-plan.md 人工打勾验收`。
+-- **过站门禁**：每完成一个模块（`M1`~`M7`），必须同步补全上表对应单测并执行 `./gradlew checkstyle testDebugUnitTest` 全部通过后，方可进入下一模块。
++- **开发状态**：`M1` ~ `M7` 及 `corner_case.md (1~16)` 模拟压测已全部实现完成，不再进行新功能模块开发；当前统一执行下述**存量问题精简修改与双 Agent 两轮审核闭环**，收敛至 `docs/acceptance-plan.md` 人工验收。
++- **精简原则**：M4～M6 的 Service 负责鉴权、事务、调用领域方法、保存和审计；单对象不变量由领域模型校验；Command 与 DTO 使用 Java 17 `record`。所有修复须保持代码精简紧凑，严禁堆砌冗余辅助类或死代码。
+ 
+-M4～M6 的 Service 负责鉴权、事务、调用领域方法、保存和审计。单对象不变量由领域模型校验。新增 Command 和 DTO 使用 Java 17 record，字段较多时按业务含义分组。
++### 5.3 存量问题两轮审核与精简修复工作流
+ 
+-### 5.3 每批实现后的两轮审计与确定性测试门禁
++针对人工审查或验收发现的问题，采用 **“先精简修改并过门禁 $\rightarrow$ 两个 Agent 审核仍存在的问题 $\rightarrow$ 再精简修改并过门禁（共两轮）”** 的闭环工作流，由 `scripts/audit_cycle.py` 驱动并全程 Git 留痕，审计细则见 [`.agents/skills/audit-ticketing-module/SKILL.md`](.agents/skills/audit-ticketing-module/SKILL.md)：
+ 
+-当前 coding agent 每完成一批可测试的功能或修复，在继续下一批授权开发前必须运行 `scripts/audit_cycle.py`。一次完整的两轮审计修复循环算同一批。两轮均按 **`agy`（Gemini 4 Neon High）初审 $\rightarrow$ `GPT-6.2 Astra`（High）连同初审报告复核（若 Astra 额度耗尽则由当前 coding agent 独立自审替代）$\rightarrow$ 当前 coding agent 修改并过门禁** 的顺序推进，审计方法统一固化于 [`.agents/skills/audit-ticketing-module/SKILL.md`](.agents/skills/audit-ticketing-module/SKILL.md)。
+-
+-1. 记录本批开发前的提交。实现完成后运行 `python3 scripts/audit_cycle.py start "模块及本批目标" --base <开发前提交>`，保存标准输出的运行编号。已有未完运行直接沿用该编号。
+-2. 运行 `python3 scripts/audit_cycle.py review <运行编号>`。脚本以非交互全权限依次调用 `agy` 与 `codex`（各自在附带 `local.properties` 的临时快照副本中运行，超时默认 `1800` 秒，可设 `AUDIT_TIMEOUT_SECONDS`）：
+-   - **正常完成**：直接进入 `fix` 阶段，阅读输出目录里的 `agy.md` 与 `astra.md` 逐项复核；
+-   - **Astra 额度耗尽跳过**：脚本提交 `astra quota skip` 并将阶段置为 `self-review`。当前 coding agent 必须亲自按 `.agents/skills/audit-ticketing-module/SKILL.md` 连同 `agy.md` 独立复审一遍（末行写 `AUDIT_COMPLETE`），运行 `python3 scripts/audit_cycle.py self-review <运行编号> < 自审报告` 单独提交 Git 后进入 `fix`。（认证、网络、普通 `429` 限流及其他 CLI 错误留下失败提交，排除故障后重试 `review`）。
+-3. 对确认的确定性问题修改源码并补充 JUnit 回归断言：**每个反例只引入一个非法条件（防测试遮蔽）**；**状态变更失败时同时断言异常与原对象字段值未变**；**持久化模型验证全部合法状态可往返恢复**。对误报记录反证；对需求未敲定的纯业务策略（如“未发布草稿撤回是否计收赔偿”、“极端微额分位舍入规则”）标为 **`规则待确认`**，等用户确认口径后再写成断言。
+-4. 将本轮每项发现、处置理由、改动位置、测试及待确认项写入临时 Markdown 文件，运行 `python3 scripts/audit_cycle.py fix <运行编号> --files <本轮修复文件路径...> < 处置文件`（无代码改动时用 `--no-change`）。脚本记录修复差异并重跑 `./gradlew checkstyle testDebugUnitTest --rerun-tasks`。门禁失败时修复并重试 `fix`。
+-5. 第一次 `fix` 成功后立即重复步骤 2～4 完成第二轮（第二轮审计者自动读取上一轮 `previous-*` 报告、自审报告、处置与门禁日志）。第二次 `fix` 成功后继续下一项已授权开发任务。
+-6. 每批证据保存在 `docs/audits/runs/<运行编号>/`（可用 `status <运行编号>` 查询阶段，审计报告严格区分 `已复现`、`源码核对`、`规则待确认`）。每次审计、额度跳过、自审和修复均由脚本在当前分支单独提交到本地 Git（`fix` 只传本轮负责的完整文件，混有其他批次改动时先分离提交）；CI（`.github/workflows/ci.yml`）在代码变更时自动执行 Gradle 门禁并归档 Checkstyle、JUnit 与 Android Lint 报告。
++1. 记录修改前的基线提交 SHA。当前 coding agent 完成首轮已知问题的精简修改、回归单测并通过 `./gradlew check` 后提交代码，运行 `python3 scripts/audit_cycle.py start "本轮问题修改与全仓残余缺陷排查" --base <修改前基线提交>`，保存运行编号（已有未完运行直接沿用）。
++2. 运行 `python3 scripts/audit_cycle.py review <运行编号>`。脚本以非交互全权限依次调用 `agy`（Gemini 4 Neon High）与 `codex`（`GPT-6.2 Astra` High，各自在附带 `local.properties` 的临时快照副本中运行，超时默认 `1800` 秒，可设 `AUDIT_TIMEOUT_SECONDS`）审核本次改动及全仓仍存在的问题：
++   - **正常完成**：进入 `fix` 阶段，阅读输出目录里的 `agy.md` 与 `astra.md` 逐项复核；
++   - **Astra 额度耗尽跳过**：脚本提交 `astra quota skip` 并将阶段置为 `self-review`。当前 coding agent 亲自按 `.agents/skills/audit-ticketing-module/SKILL.md` 连同 `agy.md` 独立复审一遍仍存在的问题（末行写 `AUDIT_COMPLETE`），运行 `python3 scripts/audit_cycle.py self-review <运行编号> < 自审报告` 单独提交 Git 后进入 `fix`。（其他 CLI 故障排除后重试 `review`）。
++3. 对确认的确定性问题做**最小精简修改**并补充 JUnit 回归断言：**每个反例只引入一个非法条件（防测试遮蔽）**；**状态变更失败时同时断言异常与原对象字段值未变**；**持久化模型验证全部合法状态可往返恢复**。对误报记录反证；对需求未敲定的纯业务策略标为 **`规则待确认`**，等用户确认口径后再写成断言。
++4. 将本轮每项发现、处置理由、改动位置、测试及待确认项写入临时 Markdown 文件，运行 `python3 scripts/audit_cycle.py fix <运行编号> --files <本轮修复文件路径...> < 处置文件`（无代码改动时用 `--no-change`）。脚本记录修复差异并重跑 `./gradlew checkstyle testDebugUnitTest lintDebug --rerun-tasks`。门禁失败时修复并重试 `fix`。
++5. 第一次 `fix` 成功后立即重复步骤 2～4 执行第二轮审核与精简修改（第二轮审计者自动读取上一轮 `previous-*` 报告、自审报告、处置与门禁日志）。第二次 `fix` 成功后完成两轮收口并重新打包 APK，不再开启新功能开发。
++6. 每轮证据保存在 `docs/audits/runs/<运行编号>/`（可用 `status <运行编号>` 查询阶段，审计报告严格区分 `已复现`、`源码核对`、`规则待确认`）。每次审计、额度跳过、自审和修复均单独提交到本地 Git；CI（`.github/workflows/ci.yml`）自动执行 Gradle 门禁并归档 Checkstyle、JUnit 与 Android Lint 报告。
+diff --git a/app/src/main/java/com/courseproj/ticketing/di/AppContainer.java b/app/src/main/java/com/courseproj/ticketing/di/AppContainer.java
+index c16a5ec..b9bd4b1 100644
+--- a/app/src/main/java/com/courseproj/ticketing/di/AppContainer.java
++++ b/app/src/main/java/com/courseproj/ticketing/di/AppContainer.java
+@@ -22,6 +22,7 @@ import com.courseproj.ticketing.service.EventService;
+ import com.courseproj.ticketing.service.SettlementService;
+ import com.courseproj.ticketing.service.TicketOrderService;
+ import com.courseproj.ticketing.service.WaitlistService;
++import java.time.Duration;
+ import java.time.LocalDateTime;
+ import java.time.LocalTime;
+ import java.util.List;
+@@ -55,6 +56,7 @@ public class AppContainer {
+   private final SettlementService settlementService;
+   private final CheckInService checkInService;
+   private final CommentService commentService;
++  private volatile String lastNonZeroSyncNotice = "";
+ 
+   public AppContainer(Context context) {
+     this(createRoomBundle(context, new MutableAppClock()));
+@@ -88,6 +90,7 @@ public class AppContainer {
+     this.checkInService = new CheckInService(db, authService);
+     this.commentService = new CommentService(db, authService);
+     rehydrateEscrowGateway();
++    this.clock.setOnAdvanceListener(() -> runAllDueDeadlineCleanups(this.clock.now()));
+   }
+ 
+   /**
+@@ -119,6 +122,7 @@ public class AppContainer {
+    */
+   public void seedDemoDataIfEmpty() {
+     if (isDemoSeedComplete()) {
++      syncDueDeadlines();
+       return;
+     }
+     if (db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()) {
+@@ -286,14 +290,15 @@ public class AppContainer {
+ 
+   /**
+    * Executes coordinated post-deadline cleanup across all events whose check-in dates have passed
+-   * at {@code atTime}, preventing earlier PUBLISHED events from being stranded when advancing the
+-   * shared clock.
++   * at {@code atTime}, and sweeps all expired pending orders. Automatically invoked whenever the
++   * business clock advances or screens synchronize.
+    */
+   public String runAllDueDeadlineCleanups(LocalDateTime atTime) {
+     int closedOrders = ticketOrderService.sweepExpiredOrders(atTime);
+     int refundedWaitlist = 0;
+     int expiredTickets = 0;
+     int finishedEvents = 0;
++    List<Event> alreadyFinished = db.eventRepository().findByStatus(EventStatus.FINISHED);
+     for (Event ev : db.eventRepository().findByStatus(EventStatus.PUBLISHED)) {
+       if (ev.isCheckInClosed(atTime)) {
+         refundedWaitlist += waitlistService.refundUnfilledWaitlist(ev.getEventId(), atTime);
+@@ -301,18 +306,34 @@ public class AppContainer {
+         finishedEvents++;
+       }
+     }
+-    for (Event ev : db.eventRepository().findByStatus(EventStatus.FINISHED)) {
++    for (Event ev : alreadyFinished) {
+       refundedWaitlist += waitlistService.refundUnfilledWaitlist(ev.getEventId(), atTime);
+       expiredTickets += checkInService.expireUncheckedTickets(ev.getEventId(), atTime);
+     }
+-    return "已完结到期场次: "
+-        + finishedEvents
+-        + "\n超时关单: "
+-        + closedOrders
+-        + " | 候补全退: "
+-        + refundedWaitlist
+-        + " | 缺席过期: "
+-        + expiredTickets;
++    String summary =
++        "已完结到期场次: "
++            + finishedEvents
++            + " | 超时关单: "
++            + closedOrders
++            + " | 候补全退: "
++            + refundedWaitlist
++            + " | 缺席过期: "
++            + expiredTickets;
++    lastNonZeroSyncNotice =
++        (finishedEvents + closedOrders + refundedWaitlist + expiredTickets) > 0 ? summary : "";
++    return summary;
++  }
++
++  /** Synchronizes expired pending orders and due event deadlines against current clock time. */
++  public String syncDueDeadlines() {
++    return runAllDueDeadlineCleanups(clock.now());
++  }
++
++  /** Advances the business clock forward and returns any non-empty automatic cleanup notice. */
++  public String advanceClockAndSync(Duration delta) {
++    lastNonZeroSyncNotice = "";
++    clock.advance(delta);
++    return lastNonZeroSyncNotice;
+   }
+ 
+   /** Lists active PENDING orders belonging to a participant across all event states. */
+diff --git a/app/src/main/java/com/courseproj/ticketing/di/MutableAppClock.java b/app/src/main/java/com/courseproj/ticketing/di/MutableAppClock.java
+index b37b3f4..4405b53 100644
+--- a/app/src/main/java/com/courseproj/ticketing/di/MutableAppClock.java
++++ b/app/src/main/java/com/courseproj/ticketing/di/MutableAppClock.java
+@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicReference;
+ public final class MutableAppClock extends Clock {
+   private final ZoneId zone;
+   private final AtomicReference<Duration> offset = new AtomicReference<>(Duration.ZERO);
++  private volatile Runnable onAdvanceListener;
+ 
+   public MutableAppClock() {
+     this(ZoneId.systemDefault());
+@@ -49,12 +50,20 @@ public final class MutableAppClock extends Clock {
+     return LocalDateTime.now(this);
+   }
+ 
+-  /** Advances simulated time strictly forward (non-negative delta). */
++  /** Advances simulated time strictly forward (non-negative delta) and notifies sync hook. */
+   public void advance(Duration delta) {
+     if (delta == null || delta.isNegative()) {
+       throw new ValidationException("Clock advance delta must be non-negative");
+     }
+     offset.updateAndGet(current -> current.plus(delta));
++    Runnable listener = onAdvanceListener;
++    if (listener != null && !delta.isZero()) {
++      listener.run();
++    }
++  }
++
++  void setOnAdvanceListener(Runnable listener) {
++    this.onAdvanceListener = listener;
+   }
+ 
+   /** Package-private reset invoked exclusively alongside storage wipe in {@link AppContainer}. */
+diff --git a/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java b/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java
+index 0dadff8..9eb548f 100644
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/EntityMappers.java
+@@ -363,6 +363,8 @@ public final class EntityMappers {
+     row.qrCode = ticket.getQrCode();
+     row.purchaseTime = formatRequiredDateTime(ticket.getPurchaseTime());
+     row.paidAmount = ticket.getPaidAmount().toString();
++    row.refundedAmount =
++        ticket.getRefundedAmount() == null ? null : ticket.getRefundedAmount().toString();
+     row.status = ticket.getStatus().name();
+     row.ticketId = ticket.getTicketId();
+     row.orderId = ticket.getOrderId();
+@@ -373,6 +375,10 @@ public final class EntityMappers {
+ 
+   public static Ticket toDomain(TicketEntity entity) {
+     requireNonNull(entity, "ticketEntity");
++    Money parsedRefund =
++        entity.refundedAmount == null || entity.refundedAmount.isEmpty()
++            ? null
++            : Money.of(entity.refundedAmount);
+     return Ticket.rehydrate(
+         Ticket.PersistedState.builder()
+             .ticketId(entity.ticketId)
+@@ -383,6 +389,7 @@ public final class EntityMappers {
+             .qrCode(entity.qrCode)
+             .purchaseTime(parseRequiredDateTime(entity.purchaseTime, "ticket.purchaseTime"))
+             .paidAmount(Money.of(entity.paidAmount))
++            .refundedAmount(parsedRefund)
+             .status(parseEnum(TicketStatus.class, entity.status, "ticket.status"))
+             .build());
+   }
+diff --git a/app/src/main/java/com/courseproj/ticketing/infra/db/PersistenceMutationGuards.java b/app/src/main/java/com/courseproj/ticketing/infra/db/PersistenceMutationGuards.java
+index cd0f90f..8795654 100644
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/PersistenceMutationGuards.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/PersistenceMutationGuards.java
+@@ -6,6 +6,7 @@ import com.courseproj.ticketing.infra.db.entity.OrderEntity;
+ import com.courseproj.ticketing.infra.db.entity.TicketEntity;
+ import com.courseproj.ticketing.infra.db.entity.UserEntity;
+ import com.courseproj.ticketing.infra.db.entity.WaitlistEntryEntity;
++import com.courseproj.ticketing.model.Money;
+ import com.courseproj.ticketing.model.OrderMode;
+ import com.courseproj.ticketing.model.OrderStatus;
+ import com.courseproj.ticketing.model.Ticket;
+@@ -111,6 +112,15 @@ final class PersistenceMutationGuards {
+         throw new RuleViolationException(
+             "Refunded ticket requires PAID or REFUNDED order; found: " + orderStatus);
+       }
++      if (orderStatus == OrderStatus.REFUNDED) {
++        String orderRefund = order.refundedAmount == null ? order.amount : order.refundedAmount;
++        String ticketRefund =
++            candidate.refundedAmount == null ? candidate.paidAmount : candidate.refundedAmount;
++        if (!Money.of(orderRefund).equals(Money.of(ticketRefund))) {
++          throw new RuleViolationException(
++              "Refunded ticket amount must match refunded order amount for " + candidate.ticketId);
++        }
++      }
+     } else if (orderStatus != OrderStatus.PAID) {
+       throw new RuleViolationException(
+           "Active or waitlisting ticket requires PAID order; found: " + orderStatus);
+@@ -150,6 +160,11 @@ final class PersistenceMutationGuards {
+               + " to "
+               + next.getStatus());
+     }
++    if (prev.getRefundedAmount() != null
++        && !Objects.equals(prev.getRefundedAmount(), next.getRefundedAmount())) {
++      throw new RuleViolationException(
++          "Persisted refundedAmount cannot be altered on ticket " + candidate.ticketId);
++    }
+   }
+ 
+   static void verifyWaitlistOrderStatus(WaitlistEntryEntity candidate, OrderEntity order) {
+diff --git a/app/src/main/java/com/courseproj/ticketing/infra/db/TicketingRoomDatabase.java b/app/src/main/java/com/courseproj/ticketing/infra/db/TicketingRoomDatabase.java
+index 3908840..e32c28a 100644
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/TicketingRoomDatabase.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/TicketingRoomDatabase.java
+@@ -41,7 +41,7 @@ import com.courseproj.ticketing.infra.db.entity.WaitlistEntryEntity;
+       EventSettlementEntity.class,
+       AuditLogEntity.class
+     },
+-    version = 2,
++    version = 3,
+     exportSchema = false)
+ public abstract class TicketingRoomDatabase extends RoomDatabase {
+   /** Default on-device SQLite database filename. */
+diff --git a/app/src/main/java/com/courseproj/ticketing/infra/db/entity/TicketEntity.java b/app/src/main/java/com/courseproj/ticketing/infra/db/entity/TicketEntity.java
+index 20e9077..c0f5b13 100644
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/entity/TicketEntity.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/entity/TicketEntity.java
+@@ -60,6 +60,9 @@ public final class TicketEntity {
+   @NonNull @ColumnInfo(name = "paid_amount")
+   public String paidAmount;
+ 
++  @ColumnInfo(name = "refunded_amount")
++  public String refundedAmount;
++
+   @NonNull @ColumnInfo(name = "status")
+   public String status;
+ }
+diff --git a/app/src/main/java/com/courseproj/ticketing/model/Ticket.java b/app/src/main/java/com/courseproj/ticketing/model/Ticket.java
+index 38acaa4..fec3e6d 100644
+--- a/app/src/main/java/com/courseproj/ticketing/model/Ticket.java
++++ b/app/src/main/java/com/courseproj/ticketing/model/Ticket.java
+@@ -23,6 +23,7 @@ public class Ticket {
+   private String qrCode;
+   private final LocalDateTime purchaseTime;
+   private final Money paidAmount;
++  private Money refundedAmount;
+   private TicketStatus status;
+ 
+   private Ticket(
+@@ -70,6 +71,30 @@ public class Ticket {
+     }
+     this.seatNumber = cleanSeat.isEmpty() ? null : cleanSeat;
+     this.qrCode = cleanQr.isEmpty() ? null : cleanQr;
++    this.refundedAmount = resolvePersistedRefund(this.status, state.refundedAmount);
++  }
++
++  private Money resolvePersistedRefund(TicketStatus targetStatus, Money candidate) {
++    if (isRefundTerminal(targetStatus)) {
++      Money effective = candidate == null ? this.paidAmount : candidate;
++      if (effective.isNegative() || effective.compareTo(this.paidAmount) > 0) {
++        throw new ValidationException("Persisted ticket refundedAmount must be in [0, paidAmount]");
++      }
++      if (this.seatNumber == null && !effective.equals(this.paidAmount)) {
++        throw new ValidationException(
++            "Waitlist/unissued refunded ticket must carry full paidAmount as refundedAmount");
++      }
++      return effective;
++    }
++    if (candidate != null && !candidate.isZero()) {
++      throw new ValidationException(
++          "Ticket in status " + targetStatus + " must not carry a positive refundedAmount");
++    }
++    return null;
++  }
++
++  private static boolean isRefundTerminal(TicketStatus targetStatus) {
++    return targetStatus == TicketStatus.REFUNDED || targetStatus == TicketStatus.WAITLIST_REFUNDED;
+   }
+ 
+   /**
+@@ -159,6 +184,7 @@ public class Ticket {
+         .qrCode(this.qrCode)
+         .purchaseTime(this.purchaseTime)
+         .paidAmount(this.paidAmount)
++        .refundedAmount(isRefundTerminal(this.status) ? this.refundedAmount : null)
+         .status(this.status)
+         .build();
+   }
+@@ -258,9 +284,32 @@ public class Ticket {
+       throw new RuleViolationException(
+           "Ticket " + this.ticketId + " with assigned seat/QR cannot transition to " + target);
+     }
++    if (isRefundTerminal(target)) {
++      this.refundedAmount = this.paidAmount;
++    }
+     this.status = target;
+   }
+ 
++  /**
++   * Transitions an {@link TicketStatus#UNUSED} ticket to {@link TicketStatus#REFUNDED} while
++   * recording the exact net amount returned to the buyer (after any voluntary handling fee).
++   *
++   * @param actualRefundedAmount net refunded amount within {@code [0, paidAmount]}
++   */
++  public void recordRefund(Money actualRefundedAmount) {
++    if (this.status != TicketStatus.UNUSED) {
++      throw new InvalidStateTransitionException(
++          "Only UNUSED tickets can record voluntary refund; current: " + this.status);
++    }
++    Money checked = requireNonNull(actualRefundedAmount, "actualRefundedAmount");
++    if (checked.isNegative() || checked.compareTo(this.paidAmount) > 0) {
++      throw new ValidationException(
++          "actualRefundedAmount must be within [0, " + this.paidAmount + "]");
++    }
++    this.refundedAmount = checked;
++    this.status = TicketStatus.REFUNDED;
++  }
++
+   /**
+    * Checks whether this ticket confers post-event comment eligibility (valid non-refunded ticket).
+    *
+@@ -302,6 +351,14 @@ public class Ticket {
+     return paidAmount;
+   }
+ 
++  public Money getRefundedAmount() {
++    return refundedAmount;
++  }
++
++  public Money getRefundFee() {
++    return refundedAmount == null ? Money.ZERO : paidAmount.subtract(refundedAmount);
++  }
++
+   public TicketStatus getStatus() {
+     return status;
+   }
+@@ -332,6 +389,7 @@ public class Ticket {
+     private final String qrCode;
+     private final LocalDateTime purchaseTime;
+     private final Money paidAmount;
++    private final Money refundedAmount;
+     private final TicketStatus status;
+ 
+     private PersistedState(Builder builder) {
+@@ -343,6 +401,7 @@ public class Ticket {
+       this.qrCode = builder.qrCode;
+       this.purchaseTime = builder.purchaseTime;
+       this.paidAmount = builder.paidAmount;
++      this.refundedAmount = builder.refundedAmount;
+       this.status = builder.status;
+     }
+ 
+@@ -360,6 +419,7 @@ public class Ticket {
+       private String qrCode;
+       private LocalDateTime purchaseTime;
+       private Money paidAmount;
++      private Money refundedAmount;
+       private TicketStatus status;
+ 
+       private Builder() {}
+@@ -404,6 +464,11 @@ public class Ticket {
+         return this;
+       }
+ 
++      public Builder refundedAmount(Money value) {
++        this.refundedAmount = value;
++        return this;
++      }
++
+       public Builder status(TicketStatus value) {
+         this.status = value;
+         return this;
+diff --git a/app/src/main/java/com/courseproj/ticketing/service/EventService.java b/app/src/main/java/com/courseproj/ticketing/service/EventService.java
+index 0f1b570..fc79f2d 100644
+--- a/app/src/main/java/com/courseproj/ticketing/service/EventService.java
++++ b/app/src/main/java/com/courseproj/ticketing/service/EventService.java
+@@ -52,9 +52,11 @@ public class EventService {
+     return db.transactionManager().executeInTransaction(() -> {
+       var actor = auth.requireAuthenticatedRole(organizerUserId, UserRole.ORGANIZER);
+       requireNonNull(command, "command");
++      LocalDateTime now = LocalDateTime.now(clock);
++      assertFutureEventTime(command.eventTime(), now);
+       Event event = new Event(UUID.randomUUID().toString(), actor.getUserId(), command.title());
+       event.applyDraft(command);
+-      return save(event, actor, AuditAction.EVENT_CREATE, LocalDateTime.now(clock));
++      return save(event, actor, AuditAction.EVENT_CREATE, now);
+     });
+   }
+ 
+@@ -62,11 +64,13 @@ public class EventService {
+     return db.transactionManager().executeInTransaction(() -> {
+       Organizer actor = organizer(organizerUserId);
+       Event event = ownedEvent(actor, eventId);
++      LocalDateTime now = LocalDateTime.now(clock);
+       event.applyDraft(command);
++      assertFutureEventTime(command.eventTime(), now);
+       if (event.getStatus() == EventStatus.REJECTED) {
+         event.transitStatus(EventStatus.DRAFT);
+       }
+-      return save(event, actor, AuditAction.EVENT_UPDATE, LocalDateTime.now(clock));
++      return save(event, actor, AuditAction.EVENT_UPDATE, now);
+     });
+   }
+ 
+@@ -75,14 +79,18 @@ public class EventService {
+       Organizer actor = organizer(organizerUserId);
+       Event event = ownedEvent(actor, eventId);
+       LocalDateTime now = LocalDateTime.now(clock);
+-      if (event.getEventTime() != null && !event.getEventTime().isAfter(now)) {
+-        throw new ValidationException("eventTime must be strictly in the future on submission");
+-      }
+       event.submitForReview(db.settlementRepository().getCurrentRule());
++      assertFutureEventTime(event.getEventTime(), now);
+       return save(event, actor, AuditAction.EVENT_SUBMIT, now);
+     });
+   }
+ 
++  private static void assertFutureEventTime(LocalDateTime eventTime, LocalDateTime now) {
++    if (eventTime == null || !eventTime.isAfter(now)) {
++      throw new ValidationException("eventTime must be strictly in the future");
++    }
++  }
++
+   public Event auditEvent(String adminUserId, String eventId, boolean approved) {
+     return db.transactionManager().executeInTransaction(() -> {
+       var admin = auth.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
+diff --git a/app/src/main/java/com/courseproj/ticketing/service/TicketOrderService.java b/app/src/main/java/com/courseproj/ticketing/service/TicketOrderService.java
+index 7935f6e..04ad1e1 100644
+--- a/app/src/main/java/com/courseproj/ticketing/service/TicketOrderService.java
++++ b/app/src/main/java/com/courseproj/ticketing/service/TicketOrderService.java
+@@ -220,12 +220,22 @@ public class TicketOrderService {
+       refundEscrow(order, refundAmount);
+       order.markPaidOrderRefunded(refundAmount);
+       db.orderRepository().save(order);
+-      ticket.transitState(TicketStatus.REFUNDED);
++      ticket.recordRefund(refundAmount);
+       db.ticketRepository().save(ticket);
+       event.releaseOneSoldSeat();
+       db.eventRepository().save(event);
+       waitlists.triggerAutoFill(event.getEventId(), 1, now);
+-      audit(order, AuditAction.TICKET_REFUND, ticket.getTicketId(), now);
++      auditWithResult(
++          order,
++          AuditAction.TICKET_REFUND,
++          ticket.getTicketId(),
++          now,
++          "REFUNDED: paid="
++              + ticket.getPaidAmount()
++              + ", fee="
++              + fee
++              + ", refunded="
++              + refundAmount);
+       return ticket;
+     });
+   }
+@@ -259,8 +269,13 @@ public class TicketOrderService {
+   }
+ 
+   private void audit(Order order, AuditAction action, String target, LocalDateTime now) {
++    auditWithResult(order, action, target, now, order.getStatus().name());
++  }
++
++  private void auditWithResult(
++      Order order, AuditAction action, String target, LocalDateTime now, String result) {
+     db.auditLogRepository().append(new AuditLog(DomainConstants.AUDIT_LOG_ID_PREFIX
+         + UUID.randomUUID(), order.getUserId(), UserRole.PARTICIPANT, action, target,
+-        now, order.getStatus().name()));
++        now, result));
+   }
+ }
+diff --git a/app/src/main/java/com/courseproj/ticketing/service/WaitlistService.java b/app/src/main/java/com/courseproj/ticketing/service/WaitlistService.java
+index b551fa4..0b2db10 100644
+--- a/app/src/main/java/com/courseproj/ticketing/service/WaitlistService.java
++++ b/app/src/main/java/com/courseproj/ticketing/service/WaitlistService.java
+@@ -157,7 +157,15 @@ public class WaitlistService {
+           ? TicketStatus.REFUNDED : TicketStatus.WAITLIST_REFUNDED);
+       entry.transitTo(target);
+       db.waitlistRepository().save(entry);
+-      appendWaitlistAudit(entry.getUserId(), entry.getOrderId(), now, target.name());
++      appendWaitlistAudit(
++          entry.getUserId(),
++          entry.getOrderId(),
++          now,
++          target.name()
++              + ": paid="
++              + ticket.getPaidAmount()
++              + ", fee=0.00, refunded="
++              + ticket.getRefundedAmount());
+     }
+     return queue.size();
+   }
+@@ -170,6 +178,17 @@ public class WaitlistService {
+       if (ticket.getStatus() == TicketStatus.UNUSED) {
+         refund(ticket, TicketStatus.REFUNDED);
+         event.releaseOneSoldSeat();
++        db.auditLogRepository().append(new AuditLog(
++            DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
++            ticket.getUserId(),
++            UserRole.PARTICIPANT,
++            AuditAction.TICKET_REFUND,
++            ticket.getTicketId(),
++            now,
++            "CANCELED_REFUND: paid="
++                + ticket.getPaidAmount()
++                + ", fee=0.00, refunded="
++                + ticket.getRefundedAmount()));
+       } else if (ticket.getStatus() == TicketStatus.CHECKED_IN
+           || ticket.getStatus() == TicketStatus.EXPIRED) {
+         throw new RuleViolationException("Cannot cancel an event with used or expired tickets");
+diff --git a/app/src/main/java/com/courseproj/ticketing/ui/admin/AdminConsoleActivity.java b/app/src/main/java/com/courseproj/ticketing/ui/admin/AdminConsoleActivity.java
+index c0fbee3..89263d6 100644
+--- a/app/src/main/java/com/courseproj/ticketing/ui/admin/AdminConsoleActivity.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/admin/AdminConsoleActivity.java
+@@ -18,7 +18,6 @@ import com.courseproj.ticketing.model.PlatformRule;
+ import com.courseproj.ticketing.model.Ticket;
+ import com.courseproj.ticketing.ui.common.UiForms;
+ import com.courseproj.ticketing.ui.common.UiKit;
+-import java.time.Duration;
+ import java.time.LocalDateTime;
+ import java.util.ArrayList;
+ import java.util.List;
+@@ -80,29 +79,26 @@ public class AdminConsoleActivity extends AppCompatActivity {
+                 + rule.getTieredRefundRatesSpec()));
+     ruleCard.addView(UiKit.button(this, "修改全局费率与退票阶梯", v -> showEditRuleDialog(rule)));
+     ruleCard.addView(UiKit.button(this, "多条件检索不可篡改审计日志", v -> showAuditFilterDialog()));
+-    ruleCard.addView(
+-        UiKit.button(
+-            this,
+-            "按当前时钟清扫超时待支付订单",
+-            v -> {
+-              int closed = c.ticketOrderService().sweepExpiredOrders(c.now());
+-              UiKit.toast(this, "已关单数量: " + closed + "（可先点上方 +16分 触发超时）");
+-              refresh();
+-            }));
+     root.addView(ruleCard);
+ 
+     renderPendingReviews(c);
+     renderEventSection(c, EventStatus.FINISHED, "已完结活动（可执行结算）");
+     renderEventSection(c, EventStatus.CANCELED, "已取消活动（可结算违约）");
+-    renderEventSection(c, EventStatus.PUBLISHED, "已发布活动（到期清理 / 敏感查询）");
++    renderEventSection(c, EventStatus.PUBLISHED, "已发布活动（敏感统计与查票留痕）");
+   }
+ 
+   private void renderPendingReviews(AppContainer c) {
+     List<Event> pending =
+         c.eventService().listEventsByStatusForAdmin(userId, EventStatus.PENDING_REVIEW);
+     root.addView(UiKit.heading(this, "待审核活动 (" + pending.size() + ")"));
++    LocalDateTime now = c.now();
+     for (Event ev : pending) {
+       LinearLayout card = UiKit.card(this);
++      boolean expired = ev.getEventTime() == null || !ev.getEventTime().isAfter(now);
++      if (expired) {
++        card.addView(
++            UiKit.warningBanner(this, "已过开演时间：该场次无法审核通过发布，请执行驳回或等待组织方撤回"));
++      }
+       card.addView(
+           UiKit.body(
+               this,
+@@ -112,12 +108,23 @@ public class AdminConsoleActivity extends AppCompatActivity {
+                   + ev.getPrice()
+                   + " / 容量 "
+                   + ev.getMaxCapacity()
++                  + "\n开售: "
++                  + UiKit.formatTime(ev.getSaleStartTime())
+                   + " | 开演: "
+                   + UiKit.formatTime(ev.getEventTime())
+                   + "\n快照: 佣金="
+                   + ev.getCommissionRateSnapshot()
++                  + " 推迟违约="
++                  + ev.getDelayPenaltyRateSnapshot()
+                   + " 取消违约="
+                   + ev.getCancelPenaltyRateSnapshot()));
++      card.addView(
++          UiKit.button(
++              this,
++              "查看活动完整详情",
++              v ->
++                  UiKit.alert(
++                      this, "待审详情 - " + ev.getTitle(), UiForms.formatFullEventDetail(ev))));
+       card.addView(
+           UiKit.button(
+               this,
+@@ -157,13 +164,11 @@ public class AdminConsoleActivity extends AppCompatActivity {
+                   + ev.getReservedCount()
+                   + "/"
+                   + ev.getMaxCapacity()));
+-      if (status == EventStatus.PUBLISHED || status == EventStatus.FINISHED) {
+-        card.addView(
+-            UiKit.button(
+-                this,
+-                "推进至次日并执行到期批处理",
+-                v -> confirmAndRunCleanup(c, ev)));
+-      }
++      card.addView(
++          UiKit.button(
++              this,
++              "查看活动完整详情",
++              v -> UiKit.alert(this, ev.getTitle(), UiForms.formatFullEventDetail(ev))));
+       if (status == EventStatus.FINISHED || status == EventStatus.CANCELED) {
+         card.addView(UiKit.button(this, "执行场次资金结算", v -> settleEvent(ev.getEventId())));
+       }
+@@ -176,46 +181,20 @@ public class AdminConsoleActivity extends AppCompatActivity {
+     }
+   }
+ 
+-  private void confirmAndRunCleanup(AppContainer c, Event ev) {
+-    LocalDateTime target = ev.getEventTime().plusDays(1).toLocalDate().atTime(10, 0);
+-    new AlertDialog.Builder(this)
+-        .setTitle("执行到期批处理")
+-        .setMessage(
+-            "将共享业务时钟推进至 "
+-                + UiKit.formatTime(target)
+-                + " 并协调完成所有已到期场次的超时关单、候补全退与缺席票过期完结？")
+-        .setPositiveButton(
+-            "确认执行",
+-            (d, w) ->
+-                runAdminAction(
+-                    () -> {
+-                      if (c.now().isBefore(target)) {
+-                        c.clock().advance(Duration.between(c.now(), target));
+-                      }
+-                      String summary = c.runAllDueDeadlineCleanups(c.now());
+-                      UiKit.alert(this, "到期批处理完成", summary);
+-                    },
+-                    "到期批处理完成"))
+-        .setNegativeButton("取消", null)
+-        .show();
+-  }
+-
+   private void showEditRuleDialog(PlatformRule current) {
+     LinearLayout box = UiForms.dialogBox(this);
+     EditText commEt =
+-        UiForms.signedDecimalInput(
+-            this, "佣金比例（如 0.085）", current.getCommissionRate().toPlainString());
++        UiForms.signedDecimalInput(this, "如 0.085", current.getCommissionRate().toPlainString());
+     EditText delayEt =
+-        UiForms.signedDecimalInput(
+-            this, "推迟违约比例（如 0.05）", current.getDelayPenaltyRate().toPlainString());
++        UiForms.signedDecimalInput(this, "如 0.05", current.getDelayPenaltyRate().toPlainString());
+     EditText cancelEt =
+-        UiForms.signedDecimalInput(
+-            this, "取消违约比例（须大于推迟比例）", current.getCancelPenaltyRate().toPlainString());
+-    EditText tierEt = UiKit.input(this, "阶梯退票配置", current.getTieredRefundRatesSpec());
+-    box.addView(commEt);
+-    box.addView(delayEt);
+-    box.addView(cancelEt);
+-    box.addView(tierEt);
++        UiForms.signedDecimalInput(this, "如 0.15", current.getCancelPenaltyRate().toPlainString());
++    EditText tierEt =
++        UiKit.input(this, "如 168:0.05,72:0.10,48:0.20", current.getTieredRefundRatesSpec());
++    UiForms.addField(box, "平台佣金比例 [0, 1)", commEt);
++    UiForms.addField(box, "活动推迟违约比例 [0, 1)", delayEt);
++    UiForms.addField(box, "活动取消违约比例（须大于推迟比例）", cancelEt);
++    UiForms.addField(box, "阶梯退票费率配置（小时:比例）", tierEt);
+ 
+     new AlertDialog.Builder(this)
+         .setTitle("配置全局规则")
+@@ -318,18 +297,15 @@ public class AdminConsoleActivity extends AppCompatActivity {
+       actionLabels.add(action.name());
+     }
+     Spinner actionSpinner = UiForms.spinner(this, actionLabels);
+-    EditText operatorEt = UiKit.input(this, "按操作人 userId 筛选（留空不限）", "");
+-    EditText fromEt =
+-        UiKit.input(this, "起始时间（选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）", "");
+-    EditText toEt =
+-        UiKit.input(this, "截止时间（选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）", "");
++    EditText operatorEt = UiKit.input(this, "留空不限", "");
++    EditText fromEt = UiKit.input(this, "选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd", "");
++    EditText toEt = UiKit.input(this, "选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd", "");
+ 
+-    box.addView(UiKit.body(this, "组合条件检索（操作类型 + 操作人ID + 时间范围）："));
+-    box.addView(actionSpinner);
+-    box.addView(operatorEt);
++    UiForms.addField(box, "操作类型", actionSpinner);
++    UiForms.addField(box, "操作人 userId", operatorEt);
+     box.addView(UiKit.button(this, "快捷填入当前管理员 userId", v -> operatorEt.setText(userId)));
+-    box.addView(fromEt);
+-    box.addView(toEt);
++    UiForms.addField(box, "起始时间", fromEt);
++    UiForms.addField(box, "截止时间", toEt);
+ 
+     new AlertDialog.Builder(this)
+         .setTitle("审计日志多条件筛选")
+@@ -341,11 +317,10 @@ public class AdminConsoleActivity extends AppCompatActivity {
+                 int idx = actionSpinner.getSelectedItemPosition();
+                 AuditAction action = idx == 0 ? null : AuditAction.values()[idx - 1];
+                 String op = UiKit.textOf(operatorEt);
+-                LocalDateTime from = UiForms.parseOptionalDateTime(UiKit.textOf(fromEt), "起始时间",
+-                    false);
++                LocalDateTime from =
++                    UiForms.parseOptionalDateTime(UiKit.textOf(fromEt), "起始时间", false);
+                 LocalDateTime to = UiForms.parseOptionalDateTime(UiKit.textOf(toEt), "截止时间", true);
+-                showAuditLogs(
+-                    new AuditLogFilter(from, to, op.isEmpty() ? null : op, action));
++                showAuditLogs(new AuditLogFilter(from, to, op.isEmpty() ? null : op, action));
+               } catch (RuntimeException ex) {
+                 UiKit.alert(this, "筛选参数错误", ex.getMessage());
+               }
+diff --git a/app/src/main/java/com/courseproj/ticketing/ui/auth/MainActivity.java b/app/src/main/java/com/courseproj/ticketing/ui/auth/MainActivity.java
+index 18a1f23..bb88e1a 100644
+--- a/app/src/main/java/com/courseproj/ticketing/ui/auth/MainActivity.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/auth/MainActivity.java
+@@ -50,10 +50,10 @@ public class MainActivity extends AppCompatActivity {
+ 
+     LinearLayout loginCard = UiKit.card(this);
+     loginCard.addView(UiKit.heading(this, "账号登录"));
+-    usernameInput = UiKit.input(this, "用户名", usernameDraft);
+-    passwordInput = UiKit.passwordInput(this, "密码", passwordDraft);
+-    loginCard.addView(usernameInput);
+-    loginCard.addView(passwordInput);
++    usernameInput = UiKit.input(this, "请输入用户名", usernameDraft);
++    passwordInput = UiKit.passwordInput(this, "请输入密码", passwordDraft);
++    UiForms.addField(loginCard, "用户名", usernameInput);
++    UiForms.addField(loginCard, "登录密码", passwordInput);
+     loginCard.addView(UiKit.button(this, "登录", v -> performLogin()));
+     loginCard.addView(UiKit.button(this, "新用户注册（公安实名模拟）", v -> showRegisterDialog()));
+     root.addView(loginCard);
+@@ -127,18 +127,18 @@ public class MainActivity extends AppCompatActivity {
+ 
+   private void showRegisterDialog() {
+     LinearLayout box = UiForms.dialogBox(this);
+-    EditText userEt = UiKit.input(this, "用户名", "");
+-    EditText phoneEt = UiKit.input(this, "手机号", "13800009999");
+-    EditText passEt = UiKit.passwordInput(this, "密码", "Pass123!");
++    EditText userEt = UiKit.input(this, "请输入唯一用户名", "");
++    EditText phoneEt = UiKit.input(this, "请输入手机号", "13800009999");
++    EditText passEt = UiKit.passwordInput(this, "请输入登录密码", "Pass123!");
+     Spinner roleSpinner = UiForms.spinner(this, UserRole.values());
+-    EditText tokenEt = UiKit.input(this, "公安实名令牌（填 INVALID/TIMEOUT 测拦截）", "PASS-NEW");
++    EditText tokenEt = UiKit.input(this, "填 INVALID/TIMEOUT 可测拦截", "PASS-NEW");
+ 
+-    box.addView(UiKit.body(this, "选择注册角色并通过公安实名核验（平台本地零姓名/身份证留存）："));
+-    box.addView(userEt);
+-    box.addView(phoneEt);
+-    box.addView(passEt);
+-    box.addView(roleSpinner);
+-    box.addView(tokenEt);
++    box.addView(UiKit.body(this, "通过公安实名接口核验注册（平台本地零姓名/身份证留存）："));
++    UiForms.addField(box, "用户名", userEt);
++    UiForms.addField(box, "手机号码", phoneEt);
++    UiForms.addField(box, "登录密码", passEt);
++    UiForms.addField(box, "账号角色", roleSpinner);
++    UiForms.addField(box, "公安实名核验令牌", tokenEt);
+ 
+     new AlertDialog.Builder(this)
+         .setTitle("实名注册")
+diff --git a/app/src/main/java/com/courseproj/ticketing/ui/client/ClientDashboardActivity.java b/app/src/main/java/com/courseproj/ticketing/ui/client/ClientDashboardActivity.java
+index d584b0d..d3f4b1d 100644
+--- a/app/src/main/java/com/courseproj/ticketing/ui/client/ClientDashboardActivity.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/client/ClientDashboardActivity.java
+@@ -91,18 +91,16 @@ public class ClientDashboardActivity extends AppCompatActivity {
+   private void renderSearchCard() {
+     LinearLayout searchCard = UiKit.card(this);
+     searchCard.addView(UiKit.heading(this, "活动多条件搜索（余票脱敏）"));
+-    EditText kwEt = UiKit.input(this, "输入关键词搜索标题或简介", searchKeyword);
+-    EditText fromEt =
+-        UiKit.input(this, "开演起始时间（选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）", startFromText);
+-    EditText toEt =
+-        UiKit.input(this, "开演截止时间（选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）", startToText);
++    EditText kwEt = UiKit.input(this, "留空不限，匹配标题或简介", searchKeyword);
++    EditText fromEt = UiKit.input(this, "选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd", startFromText);
++    EditText toEt = UiKit.input(this, "选填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd", startToText);
+     Spinner statusSpinner = UiForms.spinner(this, STATUS_LABELS);
+     statusSpinner.setSelection(selectedStatusIndex);
+     CheckBox upcomingCb = UiForms.checkBox(this, "包含即将开售活动", includeUpcoming);
+-    searchCard.addView(kwEt);
+-    searchCard.addView(fromEt);
+-    searchCard.addView(toEt);
+-    searchCard.addView(statusSpinner);
++    UiForms.addField(searchCard, "搜索关键词", kwEt);
++    UiForms.addField(searchCard, "开演起始时间", fromEt);
++    UiForms.addField(searchCard, "开演截止时间", toEt);
++    UiForms.addField(searchCard, "余票状态筛选", statusSpinner);
+     searchCard.addView(upcomingCb);
+     searchCard.addView(
+         UiKit.button(
+@@ -217,14 +215,7 @@ public class ClientDashboardActivity extends AppCompatActivity {
+     for (Ticket t : myTickets) {
+       LinearLayout card = UiKit.card(this);
+       String eventTitle = c.eventService().findEventTitle(t.getEventId()).orElse(t.getEventId());
+-      String extraLine = "";
+-      if (t.getStatus() == TicketStatus.WAITLISTING) {
+-        Optional<WaitlistEntry> wl =
+-            c.ticketOrderService().findParticipantActiveWaitlist(userId, t.getEventId());
+-        extraLine =
+-            wl.map(e -> "\n候补排队序号: #" + e.getQueueNumber() + "（有退票/扩容将自动递补，到期未成全额退费）")
+-                .orElse("\n候补队列等待中");
+-      }
++      String extraLine = formatTicketExtraLine(c, t);
+       card.addView(
+           UiKit.body(
+               this,
+@@ -234,7 +225,7 @@ public class ClientDashboardActivity extends AppCompatActivity {
+                   + t.getStatus()
+                   + " | 座位: "
+                   + (t.getSeatNumber() == null ? "待分配" : t.getSeatNumber())
+-                  + " | 实付: ¥"
++                  + " | 原付: ¥"
+                   + t.getPaidAmount()
+                   + extraLine));
+       if (t.getQrCode() != null && t.getStatus() == TicketStatus.UNUSED) {
+@@ -256,6 +247,25 @@ public class ClientDashboardActivity extends AppCompatActivity {
+     }
+   }
+ 
++  private String formatTicketExtraLine(AppContainer c, Ticket t) {
++    if (t.getStatus() == TicketStatus.WAITLISTING) {
++      Optional<WaitlistEntry> wl =
++          c.ticketOrderService().findParticipantActiveWaitlist(userId, t.getEventId());
++      return wl.map(e -> "\n候补排队序号: #" + e.getQueueNumber() + "（有退票/扩容将自动递补，到期未成全额退费）")
++          .orElse("\n候补队列等待中");
++    }
++    if (t.getStatus() == TicketStatus.REFUNDED
++        || t.getStatus() == TicketStatus.WAITLIST_REFUNDED) {
++      return "\n退票明细: 原付 ¥"
++          + t.getPaidAmount()
++          + " | 扣除手续费 ¥"
++          + t.getRefundFee()
++          + " | 实际原路退回 ¥"
++          + t.getRefundedAmount();
++    }
++    return "";
++  }
++
+   private void renderFinishedEventsForComments(AppContainer c) {
+     List<ParticipantEventView> finished = c.eventService().listFinishedEventsForParticipant();
+     if (finished.isEmpty()) {
+@@ -314,9 +324,9 @@ public class ClientDashboardActivity extends AppCompatActivity {
+     CheckBox consentCb = UiForms.checkBox(this, "我已阅读并同意以上条款（不勾选可测拦截）", true);
+     box.addView(consentCb);
+ 
+-    EditText tokenEt = UiKit.input(this, "活动实名令牌（填 INVALID/TIMEOUT 测拦截）", "PASS-EVENT");
++    EditText tokenEt = UiKit.input(this, "填 INVALID/TIMEOUT 可测拦截", "PASS-EVENT");
+     if (ev.isRequireRealName()) {
+-      box.addView(tokenEt);
++      UiForms.addField(box, "活动第三方实名核验令牌", tokenEt);
+     }
+ 
+     new AlertDialog.Builder(this)
+@@ -380,8 +390,16 @@ public class ClientDashboardActivity extends AppCompatActivity {
+     try {
+       AppContainer c = UiKit.container(this);
+       Ticket refunded = c.ticketOrderService().refundTicket(userId, ticketId, c.now());
+-      UiKit.toast(this, "退票成功，状态：" + refunded.getStatus());
+       refresh();
++      UiKit.alert(
++          this,
++          "退票成功（款项原路退回）",
++          "原付票款: ¥"
++              + refunded.getPaidAmount()
++              + "\n扣除手续费: ¥"
++              + refunded.getRefundFee()
++              + "\n实际原路退回: ¥"
++              + refunded.getRefundedAmount());
+     } catch (RuntimeException ex) {
+       UiKit.alert(this, "退票被拦截", ex.getMessage());
+     }
+@@ -401,8 +419,8 @@ public class ClientDashboardActivity extends AppCompatActivity {
+     }
+     LinearLayout box = UiForms.dialogBox(this);
+     box.addView(UiKit.body(this, sb.toString()));
+-    EditText contentEt = UiKit.input(this, "输入评价内容（需活动完结且持有效票）", "");
+-    box.addView(contentEt);
++    EditText contentEt = UiKit.input(this, "需活动已完结且持有有效门票", "");
++    UiForms.addField(box, "发表新评价", contentEt);
+ 
+     new AlertDialog.Builder(this)
+         .setTitle("评论区 - " + title)
+diff --git a/app/src/main/java/com/courseproj/ticketing/ui/client/OrganizerViewRenderer.java b/app/src/main/java/com/courseproj/ticketing/ui/client/OrganizerViewRenderer.java
+index 3ee2bd2..14effb7 100644
+--- a/app/src/main/java/com/courseproj/ticketing/ui/client/OrganizerViewRenderer.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/client/OrganizerViewRenderer.java
+@@ -16,7 +16,6 @@ import com.courseproj.ticketing.model.Money;
+ import com.courseproj.ticketing.model.PlatformRule;
+ import com.courseproj.ticketing.ui.common.UiForms;
+ import com.courseproj.ticketing.ui.common.UiKit;
+-import java.time.Duration;
+ import java.time.LocalDateTime;
+ import java.util.ArrayList;
+ import java.util.List;
+@@ -64,6 +63,12 @@ final class OrganizerViewRenderer {
+   private void renderEventCard(AppContainer c, Event ev) {
+     LinearLayout card = UiKit.card(activity);
+     card.addView(UiKit.body(activity, "【" + ev.getTitle() + "】 (" + ev.getStatus() + ")"));
++    if (ev.getStatus() == EventStatus.PENDING_REVIEW
++        && ev.getEventTime() != null
++        && !ev.getEventTime().isAfter(c.now())) {
++      card.addView(
++          UiKit.warningBanner(activity, "已过开演时间：该待审申请已无法通过发布，建议主动撤回取消"));
++    }
+     card.addView(
+         UiKit.body(
+             activity,
+@@ -79,6 +84,11 @@ final class OrganizerViewRenderer {
+                 + UiKit.formatTime(ev.getEventTime())
+                 + " | 推迟次数: "
+                 + ev.getEventDelayCount()));
++    card.addView(
++        UiKit.button(
++            activity,
++            "查看活动完整详情",
++            v -> UiKit.alert(activity, ev.getTitle(), UiForms.formatFullEventDetail(ev))));
+ 
+     if (ev.getStatus() == EventStatus.DRAFT || ev.getStatus() == EventStatus.REJECTED) {
+       card.addView(UiKit.button(activity, "修改草稿 / 驳回重改", v -> showDraftDialog(ev)));
+@@ -98,6 +108,15 @@ final class OrganizerViewRenderer {
+                   runAction(
+                       () -> c.eventService().cancelEvent(userId, ev.getEventId(), c.now()),
+                       "已撤回取消")));
++    } else if (ev.getStatus() == EventStatus.PENDING_REVIEW) {
++      card.addView(
++          UiKit.button(
++              activity,
++              "撤回待审申请（取消活动）",
++              v ->
++                  runAction(
++                      () -> c.eventService().cancelEvent(userId, ev.getEventId(), c.now()),
++                      "已撤回待审活动")));
+     } else if (ev.getStatus() == EventStatus.PUBLISHED) {
+       renderPublishedActions(c, card, ev);
+     }
+@@ -116,7 +135,7 @@ final class OrganizerViewRenderer {
+ 
+   private void renderPublishedActions(AppContainer c, LinearLayout card, Event ev) {
+     card.addView(UiKit.button(activity, "免费扩容（可自定义座位数）", v -> showExpandDialog(ev)));
+-    card.addView(UiKit.button(activity, "推迟活动（可自定义小时数）", v -> showDelayDialog(ev)));
++    card.addView(UiKit.button(activity, "推迟活动（修改举办时间）", v -> showDelayDialog(ev)));
+     card.addView(UiKit.button(activity, "测试违规修改已发布草稿/改价", v -> showDraftDialog(ev)));
+     card.addView(
+         UiKit.button(
+@@ -127,9 +146,6 @@ final class OrganizerViewRenderer {
+                     () -> c.eventService().cancelEvent(userId, ev.getEventId(), c.now()),
+                     "活动已取消并执行全额退款")));
+     card.addView(UiKit.button(activity, "授权检票员账号", v -> showAssignInspectorDialog(ev)));
+-    card.addView(
+-        UiKit.button(
+-            activity, "推进至次日并执行到期批处理", v -> confirmAndRunNextDayCleanup(c, ev)));
+   }
+ 
+   private void showDraftDialog(Event existing) {
+@@ -148,84 +164,88 @@ final class OrganizerViewRenderer {
+       Event existing, LocalDateTime now, LinearLayout box) {
+     ScheduleInputs sched = buildScheduleInputs(existing, now);
+     ContentInputs content = buildContentInputs(existing);
+-    for (android.view.View v :
+-        List.of(
+-            sched.title(),
+-            sched.price(),
+-            sched.cap(),
+-            sched.startHrs(),
+-            sched.saleHrs(),
+-            content.desc(),
+-            content.images(),
+-            content.video(),
+-            content.seat(),
+-            content.consent(),
+-            content.realName(),
+-            content.api())) {
+-      box.addView(v);
+-    }
++    UiForms.addField(box, "活动标题", sched.title());
++    UiForms.addField(box, "门票单价（元）", sched.price());
++    UiForms.addField(box, "总票量上限", sched.cap());
++    UiForms.addField(box, "开演/举办时间（yyyy-MM-dd HH:mm）", sched.eventTime());
++    UiForms.addField(box, "正式开售时间（须早于开演时间）", sched.saleStartTime());
++    UiForms.addField(box, "活动文字详情介绍", content.desc());
++    UiForms.addField(box, "宣传图片列表（逗号分隔，可留空）", content.images());
++    UiForms.addField(box, "宣传视频 URL（选填）", content.video());
++    UiForms.addField(box, "座位分配说明", content.seat());
++    UiForms.addField(box, "购票须知 / 知情同意书", content.consent());
++    box.addView(content.realName());
++    UiForms.addField(box, "第三方实名 HTTPS 端点（勾选实名时必填）", content.api());
+     return new DraftFormFields(sched, content);
+   }
+ 
+   private ScheduleInputs buildScheduleInputs(Event existing, LocalDateTime now) {
+-    long initStartHrs =
+-        existing != null && existing.getEventTime() != null
+-            ? Duration.between(now, existing.getEventTime()).toHours()
+-            : 120L;
+-    long initSaleHrs =
+-        existing != null && existing.getSaleStartTime() != null
+-            ? Duration.between(now, existing.getSaleStartTime()).toHours()
+-            : -1L;
++    LocalDateTime baseMinute = now.withSecond(0).withNano(0);
++    String eventTimeInit =
++        existing == null
++            ? UiForms.formatEditableDateTime(baseMinute.plusDays(5))
++            : UiForms.formatEditableDateTime(existing.getEventTime());
++    String saleTimeInit =
++        existing == null
++            ? UiForms.formatEditableDateTime(baseMinute)
++            : UiForms.formatEditableDateTime(existing.getSaleStartTime());
+     EditText titleEt =
+-        UiKit.input(activity, "活动标题", existing == null ? "春季摇滚夜" : existing.getTitle());
++        UiKit.input(activity, "请输入活动名称", existing == null ? "春季摇滚夜" : existing.getTitle());
+     EditText priceEt =
+         UiForms.signedDecimalInput(
+             activity,
+-            "票价（元，可填 0/-10 测拦截）",
++            "正数金额（可填 0/-10 测拦截）",
+             existing == null ? "150.00" : existing.getPrice().toString());
+     EditText capEt =
+         UiForms.signedIntInput(
+             activity,
+-            "总容量（可填 0 测拦截）",
++            "正整数（可填 0 测拦截）",
+             existing == null ? "20" : String.valueOf(existing.getMaxCapacity()));
+-    EditText startHrsEt =
+-        UiForms.signedIntInput(activity, "距今多少小时后开演（如 120）", String.valueOf(initStartHrs));
+-    EditText saleHrsEt =
+-        UiForms.signedIntInput(
+-            activity, "距今多少小时后开售（如 -1 或 24）", String.valueOf(initSaleHrs));
+-    return new ScheduleInputs(titleEt, priceEt, capEt, startHrsEt, saleHrsEt);
++    EditText eventTimeEt = UiKit.input(activity, "yyyy-MM-dd HH:mm", eventTimeInit);
++    EditText saleTimeEt = UiKit.input(activity, "yyyy-MM-dd HH:mm", saleTimeInit);
++    return new ScheduleInputs(titleEt, priceEt, capEt, eventTimeEt, saleTimeEt);
+   }
+ 
+   private ContentInputs buildContentInputs(Event existing) {
+     EventDetail det = existing == null ? null : existing.getDetail();
+     EditText descEt =
+-        UiKit.input(activity, "活动文字详情介绍", det == null ? "现场演出图文视频详情介绍" : det.getDescription());
++        UiKit.input(
++            activity,
++            "请输入节目/出演介绍",
++            existing == null ? "现场演出图文视频详情介绍" : (det == null ? "" : det.getDescription()));
+     String imgInit =
+-        det == null || det.getImageUrls().isEmpty()
++        existing == null
+             ? "poster1.png,poster2.png"
+-            : String.join(",", det.getImageUrls());
+-    EditText imagesEt = UiKit.input(activity, "宣传图片（逗号分隔）", imgInit);
++            : (det == null ? "" : String.join(",", det.getImageUrls()));
++    EditText imagesEt = UiKit.input(activity, "如 poster1.png,poster2.png（可留空）", imgInit);
+     EditText videoEt =
+-        UiKit.input(activity, "宣传视频 URL（选填）", det == null ? "" : det.getVideoUrl());
++        UiKit.input(activity, "选填视频链接", det == null ? "" : det.getVideoUrl());
+     EditText seatEt =
+-        UiKit.input(activity, "座位分配说明", det == null ? "主会场分区座位" : det.getSeatLayoutInfo());
++        UiKit.input(
++            activity,
++            "请输入座位区域规则",
++            existing == null ? "主会场分区座位" : (det == null ? "" : det.getSeatLayoutInfo()));
+     EditText consentEt =
+         UiKit.input(
+             activity,
+-            "购票知情同意书（清空可测拦截）",
+-            det == null ? "本人同意退票手续费与入场检票规则" : det.getInformedConsentText());
++            "必填风险提示与退票须知（清空可测拦截）",
++            existing == null
++                ? "本人同意退票手续费与入场检票规则"
++                : (det == null ? "" : det.getInformedConsentText()));
+     CheckBox realNameCb =
+-        UiForms.checkBox(activity, "要求活动实名购票", existing != null && existing.isRequireRealName());
+-    String apiInit =
+-        existing == null || existing.getThirdPartyAuthApi().isEmpty()
+-            ? "https://org-auth.mock/verify"
+-            : existing.getThirdPartyAuthApi();
+-    EditText apiEt = UiKit.input(activity, "第三方实名 HTTPS 端点", apiInit);
++        UiForms.checkBox(
++            activity, "要求活动额外第三方实名认证", existing != null && existing.isRequireRealName());
++    String apiInit = existing == null ? "" : existing.getThirdPartyAuthApi();
++    EditText apiEt = UiKit.input(activity, "如 https://org-auth.mock/verify", apiInit);
+     return new ContentInputs(descEt, imagesEt, videoEt, seatEt, consentEt, realNameCb, apiEt);
+   }
+ 
+   private record ScheduleInputs(
+-      EditText title, EditText price, EditText cap, EditText startHrs, EditText saleHrs) {}
++      EditText title,
++      EditText price,
++      EditText cap,
++      EditText eventTime,
++      EditText saleStartTime) {}
+ 
+   private record ContentInputs(
+       EditText desc,
+@@ -241,23 +261,23 @@ final class OrganizerViewRenderer {
+   private void saveDraftFromDialog(Event existing, DraftFormFields f) {
+     try {
+       AppContainer c = UiKit.container(activity);
+-      LocalDateTime now = c.now();
+       ScheduleInputs s = f.schedule();
+       ContentInputs ct = f.content();
+-      long eventHrs = UiForms.parseLong(s.startHrs(), "开演小时偏移");
+-      long saleHrs = UiForms.parseLong(s.saleHrs(), "开售小时偏移");
+-      int cap = UiForms.parseInt(s.cap(), "总容量");
+-      boolean requireRealName = ct.realName().isChecked();
++      LocalDateTime eventTime =
++          UiForms.parseRequiredDateTime(UiKit.textOf(s.eventTime()), "开演时间");
++      LocalDateTime saleStart =
++          UiForms.parseRequiredDateTime(UiKit.textOf(s.saleStartTime()), "开售时间");
++      int cap = UiForms.parseInt(s.cap(), "总票量上限");
+       List<String> imgs = parseCommaList(UiKit.textOf(ct.images()));
+       EventDraftCommand cmd =
+           new EventDraftCommand(
+               UiKit.textOf(s.title()),
+-              UiForms.plusHoursSafe(now, eventHrs, "开演时间"),
+-              UiForms.plusHoursSafe(now, saleHrs, "开售时间"),
+-              Money.of(UiForms.parseDecimal(s.price(), "票价").toPlainString()),
++              eventTime,
++              saleStart,
++              Money.of(UiForms.parseDecimal(s.price(), "门票单价").toPlainString()),
+               cap,
+-              requireRealName,
+-              requireRealName ? UiKit.textOf(ct.api()) : "",
++              ct.realName().isChecked(),
++              UiKit.textOf(ct.api()),
+               new EventDetail(
+                   UiKit.textOf(ct.desc()),
+                   imgs,
+@@ -293,8 +313,8 @@ final class OrganizerViewRenderer {
+ 
+   private void showExpandDialog(Event ev) {
+     LinearLayout box = UiForms.dialogBox(activity);
+-    EditText seatsEt = UiForms.signedIntInput(activity, "追加座位数（可填 0/-5 测拦截）", "5");
+-    box.addView(seatsEt);
++    EditText seatsEt = UiForms.signedIntInput(activity, "可填 0/-5 测拦截", "5");
++    UiForms.addField(box, "追加放票座位数", seatsEt);
+     new AlertDialog.Builder(activity)
+         .setTitle("免费扩容 - " + ev.getTitle())
+         .setView(box)
+@@ -314,9 +334,13 @@ final class OrganizerViewRenderer {
+ 
+   private void showDelayDialog(Event ev) {
+     LinearLayout box = UiForms.dialogBox(activity);
+-    EditText hoursEt =
+-        UiForms.signedIntInput(activity, "推迟小时数（正数如 168，填负数测拦截）", "168");
+-    box.addView(hoursEt);
++    box.addView(UiKit.body(activity, "原定开演: " + UiForms.formatEditableDateTime(ev.getEventTime())));
++    EditText newTimeEt =
++        UiKit.input(
++            activity,
++            "yyyy-MM-dd HH:mm（须晚于原开演且晚于当前时间）",
++            UiForms.formatEditableDateTime(ev.getEventTime().plusDays(7)));
++    UiForms.addField(box, "推迟后新开演时间", newTimeEt);
+     new AlertDialog.Builder(activity)
+         .setTitle("推迟活动 - " + ev.getTitle())
+         .setView(box)
+@@ -325,10 +349,9 @@ final class OrganizerViewRenderer {
+             (d, w) ->
+                 runAction(
+                     () -> {
+-                      long hours = UiForms.parseLong(hoursEt, "推迟小时数");
+-                      AppContainer c = UiKit.container(activity);
+                       LocalDateTime nextTime =
+-                          UiForms.plusHoursSafe(ev.getEventTime(), hours, "推迟后举办时间");
++                          UiForms.parseRequiredDateTime(UiKit.textOf(newTimeEt), "推迟后开演时间");
++                      AppContainer c = UiKit.container(activity);
+                       c.eventService().delayEvent(userId, ev.getEventId(), nextTime, c.now());
+                     },
+                     "活动已推迟，已开启参与者免责全退通道"))
+@@ -338,8 +361,8 @@ final class OrganizerViewRenderer {
+ 
+   private void showAssignInspectorDialog(Event ev) {
+     LinearLayout box = UiForms.dialogBox(activity);
+-    EditText nameEt = UiKit.input(activity, "检票员用户名", AppContainer.DEMO_SCANNER_USER);
+-    box.addView(nameEt);
++    EditText nameEt = UiKit.input(activity, "请输入已注册检票员用户名", AppContainer.DEMO_SCANNER_USER);
++    UiForms.addField(box, "检票员用户名", nameEt);
+     new AlertDialog.Builder(activity)
+         .setTitle("授权检票员 - " + ev.getTitle())
+         .setView(box)
+@@ -357,30 +380,6 @@ final class OrganizerViewRenderer {
+         .show();
+   }
+ 
+-  private void confirmAndRunNextDayCleanup(AppContainer c, Event ev) {
+-    LocalDateTime target = ev.getEventTime().plusDays(1).toLocalDate().atTime(10, 0);
+-    new AlertDialog.Builder(activity)
+-        .setTitle("推进共享时钟并执行到期批处理")
+-        .setMessage(
+-            "将共享业务时钟推进至 "
+-                + UiKit.formatTime(target)
+-                + "，并对所有已过检票日的场次统一执行超时关单、候补全退与缺席票过期完结？")
+-        .setPositiveButton(
+-            "确认执行",
+-            (d, w) ->
+-                runAction(
+-                    () -> {
+-                      if (c.now().isBefore(target)) {
+-                        c.clock().advance(Duration.between(c.now(), target));
+-                      }
+-                      String summary = c.runAllDueDeadlineCleanups(c.now());
+-                      UiKit.alert(activity, "到期批处理完成", summary);
+-                    },
+-                    "已完成到期场次批处理"))
+-        .setNegativeButton("取消", null)
+-        .show();
+-  }
+-
+   private void showReadOnlyComments(String eventId, String title) {
+     List<Comment> list = UiKit.container(activity).commentService().listComments(eventId);
+     StringBuilder sb = new StringBuilder();
+diff --git a/app/src/main/java/com/courseproj/ticketing/ui/common/UiForms.java b/app/src/main/java/com/courseproj/ticketing/ui/common/UiForms.java
+index 17ede4d..38dbc04 100644
+--- a/app/src/main/java/com/courseproj/ticketing/ui/common/UiForms.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/common/UiForms.java
+@@ -3,6 +3,7 @@ package com.courseproj.ticketing.ui.common;
+ import android.content.Context;
+ import android.content.res.ColorStateList;
+ import android.graphics.Color;
++import android.graphics.Typeface;
+ import android.graphics.drawable.GradientDrawable;
+ import android.text.InputType;
+ import android.view.View;
+@@ -18,22 +19,29 @@ import androidx.annotation.NonNull;
+ import androidx.annotation.Nullable;
+ import androidx.core.widget.CompoundButtonCompat;
+ import com.courseproj.ticketing.exception.ValidationException;
++import com.courseproj.ticketing.model.Event;
++import com.courseproj.ticketing.model.EventDetail;
+ import java.math.BigDecimal;
+-import java.time.DateTimeException;
+ import java.time.LocalDate;
+ import java.time.LocalDateTime;
+ import java.time.format.DateTimeFormatter;
+ import java.time.format.DateTimeParseException;
++import java.time.format.ResolverStyle;
+ import java.util.Arrays;
+ import java.util.List;
+ 
+ /**
+- * High-contrast form widgets (numeric inputs, checkboxes, spinners, scrollable dialog containers)
+- * and user-friendly input parsers translating malformed text into {@link ValidationException}.
++ * High-contrast form widgets, permanent visible field labels, lossless date-time round-trip
++ * formatters, and full event detail renderers.
+  */
+ public final class UiForms {
+   private static final DateTimeFormatter MINUTE_FMT =
+-      DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm");
++      DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm").withResolverStyle(ResolverStyle.STRICT);
++  private static final DateTimeFormatter SECOND_FMT =
++      DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss").withResolverStyle(ResolverStyle.STRICT);
++  private static final DateTimeFormatter NANO_FMT =
++      DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSSSSS")
++          .withResolverStyle(ResolverStyle.STRICT);
+ 
+   private UiForms() {
+     throw new UnsupportedOperationException("Utility class");
+@@ -59,6 +67,24 @@ public final class UiForms {
+     return sv;
+   }
+ 
++  /** Appends a permanent visible field label directly above an input or spinner control. */
++  public static void addField(LinearLayout parent, String labelText, View control) {
++    Context ctx = parent.getContext();
++    TextView label = new TextView(ctx);
++    label.setText(labelText);
++    label.setTextSize(12.5f);
++    label.setTypeface(Typeface.DEFAULT_BOLD);
++    label.setTextColor(Color.parseColor("#475569"));
++    LinearLayout.LayoutParams lp =
++        new LinearLayout.LayoutParams(
++            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
++    lp.topMargin = UiKit.dp(ctx, 6);
++    lp.bottomMargin = UiKit.dp(ctx, 1);
++    label.setLayoutParams(lp);
++    parent.addView(label);
++    parent.addView(control);
++  }
++
+   public static EditText signedIntInput(Context ctx, String hint, String initial) {
+     EditText et = UiKit.input(ctx, hint, initial);
+     et.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+@@ -108,7 +134,7 @@ public final class UiForms {
+     LinearLayout.LayoutParams lp =
+         new LinearLayout.LayoutParams(
+             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+-    lp.topMargin = UiKit.dp(ctx, 4);
++    lp.topMargin = UiKit.dp(ctx, 2);
+     lp.bottomMargin = UiKit.dp(ctx, 4);
+     sp.setLayoutParams(lp);
+ 
+@@ -157,57 +183,124 @@ public final class UiForms {
+     }
+   }
+ 
+-  public static long parseLong(EditText et, String fieldLabel) {
++  public static BigDecimal parseDecimal(EditText et, String fieldLabel) {
+     String raw = UiKit.textOf(et);
+     if (raw.isEmpty()) {
+       throw new ValidationException(fieldLabel + " 不能为空");
+     }
+     try {
+-      return Long.parseLong(raw);
++      return new BigDecimal(raw);
+     } catch (NumberFormatException ex) {
+-      throw new ValidationException(fieldLabel + " 必须为有效整数: " + raw);
++      throw new ValidationException(fieldLabel + " 必须为有效小数: " + raw);
+     }
+   }
+ 
+-  public static BigDecimal parseDecimal(EditText et, String fieldLabel) {
+-    String raw = UiKit.textOf(et);
+-    if (raw.isEmpty()) {
+-      throw new ValidationException(fieldLabel + " 不能为空");
++  /** Formats a timestamp without truncating non-zero seconds or nanoseconds on edit round-trips. */
++  public static String formatEditableDateTime(LocalDateTime time) {
++    if (time == null) {
++      return "";
+     }
+-    try {
+-      return new BigDecimal(raw);
+-    } catch (NumberFormatException ex) {
+-      throw new ValidationException(fieldLabel + " 必须为有效小数: " + raw);
++    if (time.getNano() != 0) {
++      return time.format(NANO_FMT);
+     }
++    if (time.getSecond() != 0) {
++      return time.format(SECOND_FMT);
++    }
++    return time.format(MINUTE_FMT);
+   }
+ 
+-  public static LocalDateTime plusHoursSafe(LocalDateTime base, long hours, String fieldLabel) {
++  /** Parses a required timestamp formatted as {@code yyyy-MM-dd HH:mm[:ss[.SSSSSSSSS]]}. */
++  public static LocalDateTime parseRequiredDateTime(String rawInput, String fieldLabel) {
++    String raw = rawInput == null ? "" : rawInput.trim();
++    if (raw.isEmpty()) {
++      throw new ValidationException(fieldLabel + " 不能为空");
++    }
+     try {
+-      return base.plusHours(hours);
+-    } catch (DateTimeException | ArithmeticException ex) {
+-      throw new ValidationException(fieldLabel + " 超出合法日期范围: " + hours);
++      if (raw.contains("T")) {
++        return LocalDateTime.parse(raw);
++      }
++      if (raw.length() == 16) {
++        return LocalDateTime.parse(raw, MINUTE_FMT);
++      }
++      if (raw.length() == 19 && raw.charAt(10) == ' ') {
++        return LocalDateTime.parse(raw, SECOND_FMT);
++      }
++      if (raw.length() > 19 && raw.charAt(10) == ' ' && !raw.substring(11).contains(" ")) {
++        return LocalDateTime.parse(raw.substring(0, 10) + "T" + raw.substring(11));
++      }
++      throw new ValidationException(
++          fieldLabel + " 格式错误（请填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd HH:mm:ss）: " + raw);
++    } catch (DateTimeParseException ex) {
++      throw new ValidationException(
++          fieldLabel + " 格式错误（请填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd HH:mm:ss）: " + raw);
+     }
+   }
+ 
+-  /**
+-   * Parses an optional timestamp formatted as {@code yyyy-MM-dd HH:mm} or {@code yyyy-MM-dd}
+-   * (expanding date-only bounds to {@code 00:00} for start or {@code 23:59:59} for end).
+-   */
+   public static LocalDateTime parseOptionalDateTime(
+       String rawInput, String fieldLabel, boolean endOfDayWhenDateOnly) {
+     String raw = rawInput == null ? "" : rawInput.trim();
+     if (raw.isEmpty()) {
+       return null;
+     }
+-    try {
+-      if (raw.length() == 10) {
++    if (raw.length() == 10) {
++      try {
+         LocalDate d = LocalDate.parse(raw);
+         return endOfDayWhenDateOnly ? d.atTime(23, 59, 59) : d.atStartOfDay();
++      } catch (DateTimeParseException ex) {
++        throw new ValidationException(fieldLabel + " 日期格式错误（请填 yyyy-MM-dd）: " + raw);
+       }
+-      return LocalDateTime.parse(raw, MINUTE_FMT);
+-    } catch (DateTimeParseException ex) {
+-      throw new ValidationException(
+-          fieldLabel + " 格式错误（请填 yyyy-MM-dd HH:mm 或 yyyy-MM-dd）: " + raw);
+     }
++    return parseRequiredDateTime(raw, fieldLabel);
++  }
++
++  /** Formats complete event configuration, detail media, consent, and rate snapshots for review. */
++  public static String formatFullEventDetail(Event ev) {
++    EventDetail d = ev.getDetail();
++    String detailBlock =
++        d == null
++            ? "\n详情配置: （未填写）"
++            : "\n文字介绍: "
++                + d.getDescription()
++                + "\n宣传图片: "
++                + (d.getImageUrls().isEmpty() ? "无" : d.getImageUrls())
++                + "\n宣传视频: "
++                + (d.getVideoUrl().isEmpty() ? "无" : d.getVideoUrl())
++                + "\n座位分配说明: "
++                + d.getSeatLayoutInfo()
++                + "\n购票知情同意书: "
++                + d.getInformedConsentText();
++    return "活动ID: "
++        + ev.getEventId()
++        + "\n组织方ID: "
++        + ev.getOrganizerId()
++        + "\n状态: "
++        + ev.getStatus()
++        + "\n票价: ¥"
++        + ev.getPrice()
++        + " | 已售/预占/容量: "
++        + ev.getSoldCount()
++        + "/"
++        + ev.getReservedCount()
++        + "/"
++        + ev.getMaxCapacity()
++        + "\n开售时间: "
++        + formatEditableDateTime(ev.getSaleStartTime())
++        + "\n开演时间: "
++        + formatEditableDateTime(ev.getEventTime())
++        + "\n推迟次数: "
++        + ev.getEventDelayCount()
++        + " | 已计违约金: ¥"
++        + ev.calculateTriggeredPenalty()
++        + "\n要求活动实名: "
++        + (ev.isRequireRealName() ? "是" : "否")
++        + "\n第三方实名API: "
++        + (ev.getThirdPartyAuthApi().isEmpty() ? "无" : ev.getThirdPartyAuthApi())
++        + "\n费率快照: 佣金="
++        + ev.getCommissionRateSnapshot()
++        + " / 推迟违约="
++        + ev.getDelayPenaltyRateSnapshot()
++        + " / 取消违约="
++        + ev.getCancelPenaltyRateSnapshot()
++        + detailBlock;
+   }
+ }
+diff --git a/app/src/main/java/com/courseproj/ticketing/ui/common/UiKit.java b/app/src/main/java/com/courseproj/ticketing/ui/common/UiKit.java
+index b789105..8a5a63e 100644
+--- a/app/src/main/java/com/courseproj/ticketing/ui/common/UiKit.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/common/UiKit.java
+@@ -201,6 +201,29 @@ public final class UiKit {
+     return tv;
+   }
+ 
++  public static TextView warningBanner(Context ctx, String text) {
++    TextView tv = new TextView(ctx);
++    tv.setText(text);
++    tv.setTextSize(13.5f);
++    tv.setTypeface(Typeface.DEFAULT_BOLD);
++    tv.setTextColor(Color.parseColor("#B91C1C"));
++    GradientDrawable bg = new GradientDrawable();
++    bg.setColor(Color.parseColor("#FEF2F2"));
++    bg.setCornerRadius(dp(ctx, 6));
++    bg.setStroke(dp(ctx, 1), Color.parseColor("#FCA5A5"));
++    tv.setBackground(bg);
++    int padH = dp(ctx, 10);
++    int padV = dp(ctx, 6);
++    tv.setPadding(padH, padV, padH, padV);
++    LinearLayout.LayoutParams lp =
++        new LinearLayout.LayoutParams(
++            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
++    lp.topMargin = dp(ctx, 4);
++    lp.bottomMargin = dp(ctx, 4);
++    tv.setLayoutParams(lp);
++    return tv;
++  }
++
+   public static LinearLayout card(Context ctx) {
+     LinearLayout box = new LinearLayout(ctx);
+     box.setOrientation(LinearLayout.VERTICAL);
+@@ -290,50 +313,43 @@ public final class UiKit {
+     return btn;
+   }
+ 
+-  /** Renders a monotonic forward time-control banner shared across screens. */
++  /**
++   * Synchronizes due deadlines on render and provides forward clock-advance buttons that
++   * automatically sweep expired orders, refund unfilled waitlists, and finish due events.
++   */
+   public static void addClockBanner(Activity activity, LinearLayout parent, Runnable onChanged) {
+     AppContainer c = container(activity);
++    c.syncDueDeadlines();
+     LinearLayout box = card(activity);
+     String mode = c.clock().isSimulated() ? " [模拟推进中]" : " [系统时间]";
+     box.addView(body(activity, "业务时钟: " + formatTime(c.now()) + mode));
+     LinearLayout row = row(activity);
+     row.addView(
+         compactButton(
+-            activity,
+-            "+16分",
+-            v -> {
+-              c.clock().advance(Duration.ofMinutes(16));
+-              onChanged.run();
+-            }));
++            activity, "+16分", v -> stepClock(activity, c, Duration.ofMinutes(16), onChanged)));
+     row.addView(
+         compactButton(
+-            activity,
+-            "+1天",
+-            v -> {
+-              c.clock().advance(Duration.ofDays(1));
+-              onChanged.run();
+-            }));
++            activity, "+1天", v -> stepClock(activity, c, Duration.ofDays(1), onChanged)));
+     row.addView(
+         compactButton(
+-            activity,
+-            "+3天",
+-            v -> {
+-              c.clock().advance(Duration.ofDays(3));
+-              onChanged.run();
+-            }));
++            activity, "+3天", v -> stepClock(activity, c, Duration.ofDays(3), onChanged)));
+     row.addView(
+         compactButton(
+-            activity,
+-            "+7天",
+-            v -> {
+-              c.clock().advance(Duration.ofDays(7));
+-              onChanged.run();
+-            }));
++            activity, "+7天", v -> stepClock(activity, c, Duration.ofDays(7), onChanged)));
+     box.addView(row);
+-    box.addView(body(activity, "提示: 时钟仅单向推进以保证订单/门票因果一致；如需回初始状态请在登录页重置演示数据。"));
++    box.addView(body(activity, "推进时钟会自动清扫超时订单、完结跨日场次、退回未成候补并标记缺席票过期。"));
+     parent.addView(box);
+   }
+ 
++  private static void stepClock(
++      Activity activity, AppContainer c, Duration delta, Runnable onChanged) {
++    String notice = c.advanceClockAndSync(delta);
++    if (!notice.isEmpty()) {
++      toast(activity, "自动到期同步：" + notice);
++    }
++    onChanged.run();
++  }
++
+   public static String formatTime(LocalDateTime time) {
+     return time == null ? "-" : time.format(TIME_FMT);
+   }
+diff --git a/app/src/main/java/com/courseproj/ticketing/ui/scanner/ScannerTerminalActivity.java b/app/src/main/java/com/courseproj/ticketing/ui/scanner/ScannerTerminalActivity.java
+index 027b60e..349d5e8 100644
+--- a/app/src/main/java/com/courseproj/ticketing/ui/scanner/ScannerTerminalActivity.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/scanner/ScannerTerminalActivity.java
+@@ -57,17 +57,15 @@ public class ScannerTerminalActivity extends AppCompatActivity {
+     UiKit.addClockBanner(this, root, this::render);
+ 
+     LinearLayout card = UiKit.card(this);
+-    card.addView(UiKit.heading(this, "选择已授权场次"));
++    card.addView(UiKit.heading(this, "现场扫码单次核验"));
+     List<String> labels = loadAuthorizedEventLabels();
+     eventSpinner = UiForms.spinner(this, labels);
+     if (prevIdx >= 0 && prevIdx < labels.size()) {
+       eventSpinner.setSelection(prevIdx);
+     }
+-    card.addView(eventSpinner);
+-
+-    card.addView(UiKit.heading(this, "输入或粘贴门票二维码"));
+-    qrInput = UiKit.input(this, "粘贴二维码字符串", prevQr);
+-    card.addView(qrInput);
++    qrInput = UiKit.input(this, "粘贴或输入门票二维码字符串", prevQr);
++    UiForms.addField(card, "已授权核验场次", eventSpinner);
++    UiForms.addField(card, "待核验门票二维码", qrInput);
+     card.addView(UiKit.button(this, "核验入场（单次有效，零隐私返回）", v -> performScan()));
+     card.addView(UiKit.button(this, "填入本场待核验票码（授权范围内快捷测试）", v -> fillQr(false)));
+     card.addView(UiKit.button(this, "填入另一已授权场次票码（测跨场隔离）", v -> fillQr(true)));
+diff --git a/app/src/test/java/com/courseproj/ticketing/service/M4ToM7RoundTwoAuditRegressionTest.java b/app/src/test/java/com/courseproj/ticketing/service/M4ToM7RoundTwoAuditRegressionTest.java
+index 9c268e8..86ea621 100644
+--- a/app/src/test/java/com/courseproj/ticketing/service/M4ToM7RoundTwoAuditRegressionTest.java
++++ b/app/src/test/java/com/courseproj/ticketing/service/M4ToM7RoundTwoAuditRegressionTest.java
+@@ -2,12 +2,15 @@ package com.courseproj.ticketing.service;
+ 
+ import static org.junit.Assert.assertEquals;
+ import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertNull;
+ import static org.junit.Assert.assertThrows;
+ import static org.junit.Assert.assertTrue;
+ 
+ import com.courseproj.ticketing.di.AppContainer;
+ import com.courseproj.ticketing.di.MutableAppClock;
++import com.courseproj.ticketing.dto.AuditLogFilter;
+ import com.courseproj.ticketing.dto.EventDraftCommand;
++import com.courseproj.ticketing.exception.InvalidStateTransitionException;
+ import com.courseproj.ticketing.exception.PermissionDeniedException;
+ import com.courseproj.ticketing.exception.RuleViolationException;
+ import com.courseproj.ticketing.exception.ValidationException;
+@@ -15,15 +18,22 @@ import com.courseproj.ticketing.gateway.MockEscrowPaymentGateway;
+ import com.courseproj.ticketing.gateway.MockThirdPartyAuthGateway;
+ import com.courseproj.ticketing.infra.db.EntityMappers;
+ import com.courseproj.ticketing.infra.db.InMemoryTicketDatabase;
++import com.courseproj.ticketing.model.AuditAction;
++import com.courseproj.ticketing.model.AuditLog;
+ import com.courseproj.ticketing.model.Event;
+ import com.courseproj.ticketing.model.EventDetail;
+ import com.courseproj.ticketing.model.EventStatus;
+ import com.courseproj.ticketing.model.Money;
+ import com.courseproj.ticketing.model.Order;
++import com.courseproj.ticketing.model.OrderStatus;
+ import com.courseproj.ticketing.model.Participant;
+ import com.courseproj.ticketing.model.Ticket;
++import com.courseproj.ticketing.model.TicketStatus;
+ import com.courseproj.ticketing.model.UserRole;
++import com.courseproj.ticketing.model.WaitlistEntry;
++import com.courseproj.ticketing.model.WaitlistStatus;
+ import com.courseproj.ticketing.ui.common.QrCodeRenderer;
++import com.courseproj.ticketing.ui.common.UiForms;
+ import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Files;
+@@ -68,8 +78,49 @@ public class M4ToM7RoundTwoAuditRegressionTest {
+         first.ticketOrderService().submitOrder(buyerId, tour.getEventId(), true, null, first.now());
+     first.ticketOrderService().onPaymentSuccess(order.getOrderId(), "TXN-PARTIAL-1", first.now());
+     Ticket ticket = sharedDb.ticketRepository().findByOrderId(order.getOrderId()).orElseThrow();
++    assertNull(ticket.getRefundedAmount());
++    assertEquals(Money.ZERO, ticket.getRefundFee());
++
++    Ticket refunded =
++        first.ticketOrderService().refundTicket(buyerId, ticket.getTicketId(), first.now());
++    assertEquals(Money.of("100.00"), refunded.getPaidAmount());
++    assertEquals(Money.of("5.00"), refunded.getRefundFee());
++    assertEquals(Money.of("95.00"), refunded.getRefundedAmount());
++    Ticket roundTrippedTicket = EntityMappers.toDomain(EntityMappers.toEntity(refunded));
++    assertEquals(Money.of("95.00"), roundTrippedTicket.getRefundedAmount());
++    assertEquals(Money.of("5.00"), roundTrippedTicket.getRefundFee());
++
++    Ticket forgedRefund =
++        Ticket.rehydrate(
++            Ticket.PersistedState.builder()
++                .ticketId(refunded.getTicketId())
++                .orderId(refunded.getOrderId())
++                .eventId(refunded.getEventId())
++                .userId(refunded.getUserId())
++                .seatNumber(refunded.getSeatNumber())
++                .qrCode(refunded.getQrCode())
++                .purchaseTime(refunded.getPurchaseTime())
++                .paidAmount(refunded.getPaidAmount())
++                .refundedAmount(Money.of("80.00"))
++                .status(TicketStatus.REFUNDED)
++                .build());
++    assertThrows(
++        RuleViolationException.class, () -> sharedDb.ticketRepository().save(forgedRefund));
++    assertEquals(
++        Money.of("95.00"),
++        sharedDb
++            .ticketRepository()
++            .findById(refunded.getTicketId())
++            .orElseThrow()
++            .getRefundedAmount());
++
++    List<AuditLog> refundLogs =
++        sharedDb
++            .auditLogRepository()
++            .query(new AuditLogFilter(null, null, null, AuditAction.TICKET_REFUND));
++    assertEquals(1, refundLogs.size());
++    assertTrue(refundLogs.get(0).getResult().contains("paid=100.00, fee=5.00, refunded=95.00"));
+ 
+-    first.ticketOrderService().refundTicket(buyerId, ticket.getTicketId(), first.now());
+     Money expectedBalance = first.paymentGateway().getEscrowBalance();
+     Money expectedRefund =
+         first.paymentGateway().findSession(order.getOrderId()).orElseThrow().getRefundedAmount();
+@@ -106,16 +157,53 @@ public class M4ToM7RoundTwoAuditRegressionTest {
+     LocalDateTime now = clock.now();
+     EventDetail detail = new EventDetail("Desc", List.of("a.png"), "", "Consent", "Hall");
+ 
+-    Event pastDraft =
++    assertThrows(
++        ValidationException.class,
++        () ->
++            events.createDraft(
++                orgId,
++                EventDraftCommand.standard(
++                    "Past Draft",
++                    now.minusDays(3),
++                    now.minusDays(5),
++                    Money.of("100"),
++                    10,
++                    detail)));
++    assertTrue(events.listOrganizerEvents(orgId).isEmpty());
++
++    Event editableDraft =
+         events.createDraft(
+             orgId,
+             EventDraftCommand.standard(
+-                "Past Draft", now.minusDays(3), now.minusDays(5), Money.of("100"), 10, detail));
++                "Editable Draft", now.plusHours(2), now, Money.of("100"), 10, detail));
+     assertThrows(
+-        ValidationException.class, () -> events.submitForAudit(orgId, pastDraft.getEventId()));
++        ValidationException.class,
++        () ->
++            events.updateDraft(
++                orgId,
++                editableDraft.getEventId(),
++                EventDraftCommand.standard(
++                    "Editable Draft",
++                    now.minusHours(1),
++                    now.minusHours(2),
++                    Money.of("100"),
++                    10,
++                    detail)));
+     assertEquals(
+-        EventStatus.DRAFT,
+-        db.eventRepository().findById(pastDraft.getEventId()).orElseThrow().getStatus());
++        now.plusHours(2),
++        db.eventRepository().findById(editableDraft.getEventId()).orElseThrow().getEventTime());
++
++    Event withdrawablePending =
++        events.createDraft(
++            orgId,
++            EventDraftCommand.standard(
++                "Pending Withdraw", now.plusDays(4), now, Money.of("100"), 10, detail));
++    events.submitForAudit(orgId, withdrawablePending.getEventId());
++    Event canceledPending =
++        events.cancelEvent(orgId, withdrawablePending.getEventId(), clock.now());
++    assertEquals(EventStatus.CANCELED, canceledPending.getStatus());
++    assertFalse(canceledPending.isCanceledFromPublished());
++    assertEquals(Money.ZERO, canceledPending.calculateTriggeredPenalty());
+ 
+     Event soonDraft =
+         events.createDraft(
+@@ -125,6 +213,15 @@ public class M4ToM7RoundTwoAuditRegressionTest {
+     events.submitForAudit(orgId, soonDraft.getEventId());
+ 
+     clock.advance(Duration.ofHours(3));
++    assertThrows(
++        ValidationException.class, () -> events.submitForAudit(orgId, editableDraft.getEventId()));
++    assertEquals(
++        EventStatus.DRAFT,
++        db.eventRepository().findById(editableDraft.getEventId()).orElseThrow().getStatus());
++    assertThrows(
++        InvalidStateTransitionException.class,
++        () -> events.submitForAudit(orgId, canceledPending.getEventId()));
++
+     assertThrows(
+         RuleViolationException.class,
+         () -> events.auditEvent(adminId, soonDraft.getEventId(), true));
+@@ -145,25 +242,64 @@ public class M4ToM7RoundTwoAuditRegressionTest {
+     AppContainer c = new AppContainer(db, clock, NO_OP);
+     c.seedDemoDataIfEmpty();
+ 
++    String buyer1 =
++        db.userRepository().findByUsername(AppContainer.DEMO_BUYER_USER).orElseThrow().getUserId();
+     String buyer2 =
+         db.userRepository().findByUsername(AppContainer.DEMO_BUYER2_USER).orElseThrow().getUserId();
++    String buyer3 =
++        c.authService()
++            .register("buyer3_auto", "13800000099", "Buyer123!", UserRole.PARTICIPANT, "OK")
++            .getUserId();
++    Event symphony =
++        db.eventRepository().findByStatus(EventStatus.PUBLISHED).stream()
++            .filter(e -> e.getTitle().contains("交响乐"))
++            .findFirst()
++            .orElseThrow();
++    Order s1 =
++        c.ticketOrderService().submitOrder(buyer1, symphony.getEventId(), true, "OK", c.now());
++    c.ticketOrderService().onPaymentSuccess(s1.getOrderId(), "TXN-S1", c.now());
++    Order s2 =
++        c.ticketOrderService().submitOrder(buyer2, symphony.getEventId(), true, "OK", c.now());
++    c.ticketOrderService().onPaymentSuccess(s2.getOrderId(), "TXN-S2", c.now());
++    Order wlOrder =
++        c.ticketOrderService().submitOrder(buyer3, symphony.getEventId(), true, "OK", c.now());
++    c.ticketOrderService().onPaymentSuccess(wlOrder.getOrderId(), "TXN-WL", c.now());
++    WaitlistEntry wlEntry =
++        db.waitlistRepository().findByOrderId(wlOrder.getOrderId()).orElseThrow();
++
+     Event todayShow =
+         db.eventRepository().findByStatus(EventStatus.PUBLISHED).stream()
+             .filter(e -> e.getTitle().contains("校园草坪"))
+             .findFirst()
+             .orElseThrow();
+-    c.ticketOrderService().submitOrder(buyer2, todayShow.getEventId(), true, null, c.now());
++    Order pendingToday =
++        c.ticketOrderService().submitOrder(buyer2, todayShow.getEventId(), true, null, c.now());
+ 
+     // Even if only expireUncheckedTickets transitions event to FINISHED, pending order stays listed
+     c.checkInService()
+         .expireUncheckedTickets(todayShow.getEventId(), todayShow.getEventTime().plusDays(1));
+     assertEquals(1, c.ticketOrderService().listParticipantPendingOrders(buyer2).size());
+ 
+-    // Advancing +11 days and running coordinated due cleanups finishes ALL earlier published shows
++    // Advancing +16 minutes automatically sweeps expired pending orders via clock listener
++    clock.advance(Duration.ofMinutes(16));
++    assertEquals(
++        OrderStatus.CLOSED,
++        db.orderRepository().findById(pendingToday.getOrderId()).orElseThrow().getStatus());
++    assertTrue(c.ticketOrderService().listParticipantPendingOrders(buyer2).isEmpty());
++
++    // Advancing +11 days automatically finishes due shows, refunds waitlists, and expires tickets
+     clock.advance(Duration.ofDays(11));
+-    c.runAllDueDeadlineCleanups(c.now());
+     assertTrue(db.eventRepository().findByStatus(EventStatus.PUBLISHED).isEmpty());
+-    assertTrue(c.ticketOrderService().listParticipantPendingOrders(buyer2).isEmpty());
++    assertEquals(
++        TicketStatus.EXPIRED,
++        db.ticketRepository().findByOrderId(s1.getOrderId()).orElseThrow().getStatus());
++    assertEquals(
++        WaitlistStatus.REFUNDED_UNFILLED,
++        db.waitlistRepository().findByOrderId(wlEntry.getOrderId()).orElseThrow().getStatus());
++    Ticket wlTicket = db.ticketRepository().findByOrderId(wlOrder.getOrderId()).orElseThrow();
++    assertEquals(TicketStatus.WAITLIST_REFUNDED, wlTicket.getStatus());
++    assertEquals(Money.of("200.00"), wlTicket.getRefundedAmount());
++    assertEquals(Money.ZERO, wlTicket.getRefundFee());
+   }
+ 
+   @Test
+@@ -263,7 +399,61 @@ public class M4ToM7RoundTwoAuditRegressionTest {
+         assertFalse(
+             "UI must not import repository package in " + file,
+             source.contains("com.courseproj.ticketing.repository"));
++        assertFalse(
++            "UI must not expose obsolete next-day advance in " + file,
++            source.contains("推进至次日"));
++        assertFalse(
++            "UI must not truncate timestamps to integer hours in " + file,
++            source.contains(".toHours()"));
+       }
++      Path orgRenderer = uiRoot.resolve("client/OrganizerViewRenderer.java");
++      String orgSource = new String(Files.readAllBytes(orgRenderer), StandardCharsets.UTF_8);
++      assertTrue(orgSource.contains("撤回待审申请"));
++      assertTrue(orgSource.contains("UiForms.addField"));
++      assertFalse(
++          orgSource.contains(
++              "? \"https://org-auth.mock/verify\" : existing.getThirdPartyAuthApi()"));
+     }
+   }
++
++  @Test
++  public void losslessDateTimeRoundTripAndFullEventDetailFormatting_manualReview_3_4() {
++    LocalDateTime saleAt = LocalDateTime.of(2026, 12, 5, 19, 0);
++    LocalDateTime showAt = LocalDateTime.of(2026, 12, 5, 19, 30);
++    LocalDateTime withSeconds = LocalDateTime.of(2026, 12, 5, 19, 5, 37);
++    LocalDateTime withNanos = LocalDateTime.of(2026, 12, 5, 19, 5, 37, 123_456_789);
++
++    assertEquals(
++        saleAt, UiForms.parseRequiredDateTime(UiForms.formatEditableDateTime(saleAt), "开售时间"));
++    assertEquals(
++        showAt, UiForms.parseRequiredDateTime(UiForms.formatEditableDateTime(showAt), "开演时间"));
++    assertEquals(
++        withSeconds,
++        UiForms.parseRequiredDateTime(UiForms.formatEditableDateTime(withSeconds), "秒级时间"));
++    assertEquals(
++        withNanos,
++        UiForms.parseRequiredDateTime(UiForms.formatEditableDateTime(withNanos), "纳秒时间"));
++    assertThrows(
++        ValidationException.class,
++        () -> UiForms.parseRequiredDateTime("2026-02-31 12:00", "非法日期"));
++
++    Event ev = new Event("EVT-DET-1", "ORG-1", "Detail Check");
++    ev.applyDraft(
++        EventDraftCommand.withRealName(
++            "Detail Check",
++            showAt,
++            saleAt,
++            Money.of("180.00"),
++            30,
++            "https://org-auth.mock/verify",
++            new EventDetail(
++                "Full intro", List.of("p1.png"), "https://v.mock/1.mp4", "Consent text", "VIP-A")));
++    String rendered = UiForms.formatFullEventDetail(ev);
++    assertTrue(rendered.contains("Full intro"));
++    assertTrue(rendered.contains("p1.png"));
++    assertTrue(rendered.contains("https://v.mock/1.mp4"));
++    assertTrue(rendered.contains("Consent text"));
++    assertTrue(rendered.contains("VIP-A"));
++    assertTrue(rendered.contains("https://org-auth.mock/verify"));
++  }
+ }
+diff --git a/scripts/audit_cycle.py b/scripts/audit_cycle.py
+index 6b2e4ca..87e95c6 100755
+--- a/scripts/audit_cycle.py
++++ b/scripts/audit_cycle.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Two recorded review/fix rounds, with fallback self-review and scoped Git checkpoints."""
++"""Two-round post-development issue review and concise fix cycle with Git checkpoints."""
+ import argparse
+ import datetime as dt
+ import difflib
+@@ -28,13 +28,14 @@ INPUTS = [".agents", ".github", "app/src", "UML", "docs", "scripts", "config", "
+           ":(exclude)local.properties"]
+ TEXT = {".java", ".xml", ".md", ".gradle", ".properties", ".puml", ".py", ".sh",
+         ".json", ".sql", ".kt", ".kts", ".toml", ".yaml", ".yml", ".txt", ".csv"}
+-RUBRIC = f"""你是本轮只读审计者。请先阅读 `{SKILL_PATH}` 与根目录 `AGENTS.md`，严格执行审计六步法：
+-1. 记录提交基线并核对 `evidence/changes.patch`；
+-2. 对照 `docs/audits/` 对应模块旧报告及 `evidence/` 内前序报告逐条复验；
++RUBRIC = f"""你是本轮只读审计者（项目 M1~M7 已全部开发完毕，当前为“精简修改 -> 双 Agent 审核仍存在的问题 -> 再精简修改”两轮收口流程）。
++请先阅读 `{SKILL_PATH}` 与根目录 `AGENTS.md`，严格执行审计六步法：
++1. 记录提交基线，核对 `evidence/changes.patch` 是否彻底解决目标问题且保持代码精简紧凑；
++2. 对照 `docs/audits/` 历史报告及 `evidence/` 内前序报告逐条复验，并排查全仓仍存留的缺陷（含前后端/草稿保存与提审校验一致性、表单无损回显防时间截断与防空值被默认值覆盖、可见字段标签、业务时钟自动同步到期清理、退票明细与审计留痕明示）；
+ 3. 穷举同一业务不变式的所有公开入口（构造器、工厂、状态流转、rehydrate）；
+ 4. 验证失败后的对象状态原子性（异常 + 原字段未变）及合法状态持久化往返恢复；
+ 5. 对比新旧测试实际执行的断言，排查测试遮蔽（每个反例仅引入一个非法条件）与断言退化；
+-6. 严格区分 `已复现`、`源码核对`、`规则待确认` 三类证据（静态推演严禁标为已复现/实测；未敲定的业务口径标为规则待确认）。
++6. 严格区分 `已复现`、`源码核对`、`规则待确认` 三类证据（静态推演严禁标为已复现/实测；未敲定的业务口径标为规则待确认），修复建议须保持最小精简改动。
+ 看不到源码须明确报错。以中文 Markdown 输出；无新增问题也须列出已核对范围。
+ 你只负责返回报告，父 coding agent 负责修改、执行门禁和推进工作流。不要递归调用 `scripts/audit_cycle.py`。
+ 完成有效审计后最后一行单独写 AUDIT_COMPLETE。"""
+@@ -275,7 +276,7 @@ def fix(root, run, state, paths):
+     (record / "fixes.md").write_text(notes + "\n")
+     current = snapshot(root, record / "source.zip")
+     (record / "fix.patch").write_text(difference(unzip_data(attempt / "source.zip"), current))
+-    cmd = ["./gradlew", "checkstyle", "testDebugUnitTest", "--rerun-tasks"]
++    cmd = ["./gradlew", "checkstyle", "testDebugUnitTest", "lintDebug", "--rerun-tasks"]
+     event(run, "gate_started", attempt=str(record.relative_to(run)), command=cmd)
+     with (record / "gate.log").open("wb") as log:
+         result = subprocess.run(cmd, cwd=root, stdout=log, stderr=subprocess.STDOUT)
+@@ -287,18 +288,18 @@ def fix(root, run, state, paths):
+         (attempt / name).write_bytes((record / name).read_bytes())
+     if state["round"] == 1:
+         state.update(phase="review", round=2)
+-        print("第一轮处置已归档。继续执行 review，然后处理第二轮。")
++        print("第一轮精简修改与门禁已归档。继续执行 review 进入第二轮问题审核。")
+     else:
+         state["phase"] = "complete"
+-        print("两轮审计及修复已归档。继续下一项已授权的开发任务。")
++        print("两轮问题审核与精简修复已全部归档完成。")
+ 
+ 
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     commands = parser.add_subparsers(dest="command", required=True)
+     start = commands.add_parser("start")
+-    start.add_argument("scope", help="模块及本批开发目标")
+-    start.add_argument("--base", default="HEAD", help="本批开发前的 Git 提交")
++    start.add_argument("scope", help="本轮修复说明及仍存留问题审查重点")
++    start.add_argument("--base", default="HEAD", help="本轮初始修改前的 Git 基线提交")
+     for name in ["review", "self-review", "fix", "status"]:
+         cmd = commands.add_parser(name)
+         cmd.add_argument("run_id")
