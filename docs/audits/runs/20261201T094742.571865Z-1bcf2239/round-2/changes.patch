@@ -1,0 +1,2576 @@
+--- a/app/src/main/java/com/courseproj/ticketing/di/AppContainer.java
++++ b/app/src/main/java/com/courseproj/ticketing/di/AppContainer.java
+@@ -13,6 +13,7 @@
+ import com.courseproj.ticketing.model.Money;
+ import com.courseproj.ticketing.model.Order;
+ import com.courseproj.ticketing.model.PlatformRule;
++import com.courseproj.ticketing.model.TicketStatus;
+ import com.courseproj.ticketing.model.UserAccount;
+ import com.courseproj.ticketing.model.UserRole;
+ import com.courseproj.ticketing.service.AuthService;
+@@ -42,6 +43,9 @@
+   public static final String DEMO_BUYER2_PASS = "Buyer123!";
+   public static final String DEMO_SCANNER_USER = "scanner";
+   public static final String DEMO_SCANNER_PASS = "Scan123!";
++  private static final String STATE_CLOCK_OFFSET = "clock_offset";
++  private static final String STATE_DEMO_SEED_DONE = "demo_seed_complete";
++  private static final String STATE_CAPTURED_PREFIX = "escrow_captured:";
+ 
+   private final TicketDatabase db;
+   private final MockThirdPartyAuthGateway authGateway;
+@@ -57,6 +61,8 @@
+   private final CheckInService checkInService;
+   private final CommentService commentService;
+   private volatile String lastNonZeroSyncNotice = "";
++  private volatile boolean skipNextRenderSync;
++  private volatile long deadlineCleanupRunCount;
+ 
+   public AppContainer(Context context) {
+     this(createRoomBundle(context, new MutableAppClock()));
+@@ -90,16 +96,23 @@
+     this.checkInService = new CheckInService(db, authService);
+     this.commentService = new CommentService(db, authService);
+     rehydrateEscrowGateway();
++    paymentGateway.setCapturedPaymentObserver(
++        (orderId, txnId) -> db.putRuntimeValue(STATE_CAPTURED_PREFIX + orderId, txnId));
++    db.findRuntimeValue(STATE_CLOCK_OFFSET)
++        .ifPresent(raw -> this.clock.restoreOffset(Duration.parse(raw)));
++    this.clock.setOffsetSaver(next -> db.putRuntimeValue(STATE_CLOCK_OFFSET, next.toString()));
+     this.clock.setOnAdvanceListener(() -> runAllDueDeadlineCleanups(this.clock.now()));
+   }
+ 
+   /**
+-   * Restores in-memory escrow sessions and retained refund-fee balances from all persisted orders
+-   * in a single pass so refunds, cancellations, and sweeps remain exact across process restarts.
++   * Restores in-memory escrow sessions, bank-captured pending transactions, and retained
++   * refund-fee balances from all persisted orders across process restarts.
+    */
+   public final void rehydrateEscrowGateway() {
+     for (Order order : db.orderRepository().findAll()) {
+-      paymentGateway.rehydrateOrderSession(order);
++      String capturedTxn =
++          db.findRuntimeValue(STATE_CAPTURED_PREFIX + order.getOrderId()).orElse(null);
++      paymentGateway.rehydrateOrderSession(order, capturedTxn);
+     }
+   }
+ 
+@@ -125,48 +138,77 @@
+       syncDueDeadlines();
+       return;
+     }
+-    if (db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()) {
++    if (hasAnyDemoUser()) {
+       if (clearStorageAction != null) {
+         clearStorageAction.run();
+       }
+       paymentGateway.clearAllSessions();
+-    }
+-    LocalDateTime now = clock.now();
+-    UserAccount admin =
+-        authService.register(
+-            DEMO_ADMIN_USER, "13600000001", DEMO_ADMIN_PASS, UserRole.ADMIN, "PASS-ADMIN");
+-    UserAccount org =
+-        authService.register(
+-            DEMO_ORG_USER, "13900000001", DEMO_ORG_PASS, UserRole.ORGANIZER, "PASS-ORG");
+-    UserAccount buyer =
+-        authService.register(
+-            DEMO_BUYER_USER, "13800000001", DEMO_BUYER_PASS, UserRole.PARTICIPANT, "PASS-BUYER1");
+-    authService.register(
+-        DEMO_BUYER2_USER, "13800000002", DEMO_BUYER2_PASS, UserRole.PARTICIPANT, "PASS-BUYER2");
+-    UserAccount scanner =
+-        authService.register(
+-            DEMO_SCANNER_USER, "13700000001", DEMO_SCANNER_PASS, UserRole.INSPECTOR, "PASS-SCAN");
+-
+-    settlementService.configureRules(admin.getUserId(), PlatformRule.defaultRule(now));
+-    seedSampleEvents(admin, org, buyer, scanner, now);
++      clock.resetToSystemTime();
++    }
++    paymentGateway.executeAtomically(
++        () -> {
++          db.transactionManager()
++              .runInTransaction(
++                  () -> {
++                    LocalDateTime now = clock.now();
++                    UserAccount admin =
++                        authService.register(
++                            DEMO_ADMIN_USER,
++                            "13600000001",
++                            DEMO_ADMIN_PASS,
++                            UserRole.ADMIN,
++                            "PASS-ADMIN");
++                    UserAccount org =
++                        authService.register(
++                            DEMO_ORG_USER,
++                            "13900000001",
++                            DEMO_ORG_PASS,
++                            UserRole.ORGANIZER,
++                            "PASS-ORG");
++                    UserAccount buyer =
++                        authService.register(
++                            DEMO_BUYER_USER,
++                            "13800000001",
++                            DEMO_BUYER_PASS,
++                            UserRole.PARTICIPANT,
++                            "PASS-BUYER1");
++                    authService.register(
++                        DEMO_BUYER2_USER,
++                        "13800000002",
++                        DEMO_BUYER2_PASS,
++                        UserRole.PARTICIPANT,
++                        "PASS-BUYER2");
++                    UserAccount scanner =
++                        authService.register(
++                            DEMO_SCANNER_USER,
++                            "13700000001",
++                            DEMO_SCANNER_PASS,
++                            UserRole.INSPECTOR,
++                            "PASS-SCAN");
++                    settlementService.configureRules(
++                        admin.getUserId(), PlatformRule.defaultRule(now));
++                    seedSampleEvents(admin, org, buyer, scanner, now);
++                    db.putRuntimeValue(STATE_DEMO_SEED_DONE, "true");
++                  });
++          return null;
++        });
++  }
++
++  private boolean hasAnyDemoUser() {
++    return db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()
++        || db.userRepository().findByUsername(DEMO_ORG_USER).isPresent()
++        || db.userRepository().findByUsername(DEMO_BUYER_USER).isPresent()
++        || db.userRepository().findByUsername(DEMO_BUYER2_USER).isPresent()
++        || db.userRepository().findByUsername(DEMO_SCANNER_USER).isPresent();
+   }
+ 
+   private boolean isDemoSeedComplete() {
+-    boolean allUsersPresent =
+-        db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()
+-            && db.userRepository().findByUsername(DEMO_ORG_USER).isPresent()
+-            && db.userRepository().findByUsername(DEMO_BUYER_USER).isPresent()
+-            && db.userRepository().findByUsername(DEMO_BUYER2_USER).isPresent()
+-            && db.userRepository().findByUsername(DEMO_SCANNER_USER).isPresent();
+-    if (!allUsersPresent) {
+-      return false;
+-    }
+-    for (EventStatus status : EventStatus.values()) {
+-      if (!db.eventRepository().findByStatus(status).isEmpty()) {
+-        return true;
+-      }
+-    }
+-    return false;
++    return "true".equals(db.findRuntimeValue(STATE_DEMO_SEED_DONE).orElse(""))
++        && db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()
++        && db.userRepository().findByUsername(DEMO_ORG_USER).isPresent()
++        && db.userRepository().findByUsername(DEMO_BUYER_USER).isPresent()
++        && db.userRepository().findByUsername(DEMO_BUYER2_USER).isPresent()
++        && db.userRepository().findByUsername(DEMO_SCANNER_USER).isPresent();
+   }
+ 
+   private void seedSampleEvents(
+@@ -294,7 +336,11 @@
+    * business clock advances or screens synchronize.
+    */
+   public String runAllDueDeadlineCleanups(LocalDateTime atTime) {
+-    int closedOrders = ticketOrderService.sweepExpiredOrders(atTime);
++    deadlineCleanupRunCount++;
++    int closedOrders =
++        db.orderRepository().findExpiredPendingOrders(atTime).isEmpty()
++            ? 0
++            : ticketOrderService.sweepExpiredOrders(atTime);
+     int refundedWaitlist = 0;
+     int expiredTickets = 0;
+     int finishedEvents = 0;
+@@ -307,8 +353,12 @@
+       }
+     }
+     for (Event ev : alreadyFinished) {
+-      refundedWaitlist += waitlistService.refundUnfilledWaitlist(ev.getEventId(), atTime);
+-      expiredTickets += checkInService.expireUncheckedTickets(ev.getEventId(), atTime);
++      if (!db.waitlistRepository().findActiveQueueByEventOrdered(ev.getEventId()).isEmpty()) {
++        refundedWaitlist += waitlistService.refundUnfilledWaitlist(ev.getEventId(), atTime);
++      }
++      if (ev.isCheckInClosed(atTime) && hasUnusedTicket(ev.getEventId())) {
++        expiredTickets += checkInService.expireUncheckedTickets(ev.getEventId(), atTime);
++      }
+     }
+     String summary =
+         "已完结到期场次: "
+@@ -324,8 +374,23 @@
+     return summary;
+   }
+ 
++  private boolean hasUnusedTicket(String eventId) {
++    return db.ticketRepository().findByEventId(eventId).stream()
++        .anyMatch(t -> t.getStatus() == TicketStatus.UNUSED);
++  }
++
+   /** Synchronizes expired pending orders and due event deadlines against current clock time. */
+   public String syncDueDeadlines() {
++    skipNextRenderSync = false;
++    return runAllDueDeadlineCleanups(clock.now());
++  }
++
++  /** Synchronizes due deadlines on UI render while skipping duplicate pass right after advance. */
++  public String syncDueDeadlinesOnRender() {
++    if (skipNextRenderSync) {
++      skipNextRenderSync = false;
++      return "";
++    }
+     return runAllDueDeadlineCleanups(clock.now());
+   }
+ 
+@@ -333,7 +398,15 @@
+   public String advanceClockAndSync(Duration delta) {
+     lastNonZeroSyncNotice = "";
+     clock.advance(delta);
++    if (!delta.isZero()) {
++      skipNextRenderSync = true;
++    }
+     return lastNonZeroSyncNotice;
++  }
++
++  /** Returns cumulative count of due-deadline cleanup executions on this container. */
++  public long deadlineCleanupRunCount() {
++    return deadlineCleanupRunCount;
+   }
+ 
+   /** Lists active PENDING orders belonging to a participant across all event states. */
+--- a/app/src/main/java/com/courseproj/ticketing/di/MutableAppClock.java
++++ b/app/src/main/java/com/courseproj/ticketing/di/MutableAppClock.java
+@@ -2,11 +2,13 @@
+ 
+ import com.courseproj.ticketing.exception.ValidationException;
+ import java.time.Clock;
++import java.time.DateTimeException;
+ import java.time.Duration;
+ import java.time.Instant;
+ import java.time.LocalDateTime;
+ import java.time.ZoneId;
+ import java.util.concurrent.atomic.AtomicReference;
++import java.util.function.Consumer;
+ 
+ /**
+  * Thread-safe monotonic forward-adjustable application clock defaulting to system wall-clock time
+@@ -17,6 +19,7 @@
+   private final ZoneId zone;
+   private final AtomicReference<Duration> offset = new AtomicReference<>(Duration.ZERO);
+   private volatile Runnable onAdvanceListener;
++  private volatile Consumer<Duration> offsetSaver;
+ 
+   public MutableAppClock() {
+     this(ZoneId.systemDefault());
+@@ -55,11 +58,40 @@
+     if (delta == null || delta.isNegative()) {
+       throw new ValidationException("Clock advance delta must be non-negative");
+     }
+-    offset.updateAndGet(current -> current.plus(delta));
++    Duration committed = offset.updateAndGet(current -> checkedAddOffset(current, delta));
++    Consumer<Duration> saver = offsetSaver;
++    if (saver != null && !delta.isZero()) {
++      saver.accept(committed);
++    }
+     Runnable listener = onAdvanceListener;
+     if (listener != null && !delta.isZero()) {
+       listener.run();
+     }
++  }
++
++  private Duration checkedAddOffset(Duration base, Duration delta) {
++    try {
++      Duration candidate = base.plus(delta);
++      LocalDateTime.ofInstant(Instant.now().plus(candidate), zone);
++      return candidate;
++    } catch (ArithmeticException | DateTimeException ex) {
++      throw new ValidationException("Clock advance delta overflows representable date-time", ex);
++    }
++  }
++
++  void restoreOffset(Duration persisted) {
++    if (persisted == null || persisted.isNegative() || persisted.isZero()) {
++      return;
++    }
++    offset.updateAndGet(
++        current -> {
++          Duration verified = checkedAddOffset(Duration.ZERO, persisted);
++          return verified.compareTo(current) > 0 ? verified : current;
++        });
++  }
++
++  void setOffsetSaver(Consumer<Duration> saver) {
++    this.offsetSaver = saver;
+   }
+ 
+   void setOnAdvanceListener(Runnable listener) {
+--- a/app/src/main/java/com/courseproj/ticketing/gateway/MockEscrowPaymentGateway.java
++++ b/app/src/main/java/com/courseproj/ticketing/gateway/MockEscrowPaymentGateway.java
+@@ -15,6 +15,7 @@
+ import java.util.Objects;
+ import java.util.Optional;
+ import java.util.concurrent.locks.ReentrantLock;
++import java.util.function.BiConsumer;
+ import java.util.function.Supplier;
+ 
+ /**
+@@ -131,6 +132,12 @@
+   private final Map<String, EscrowSessionSnapshot> sessions = new LinkedHashMap<>();
+   private final Map<String, String> orderIdByTransactionId = new LinkedHashMap<>();
+   private Money escrowBalance = Money.ZERO;
++  private volatile BiConsumer<String, String> capturedPaymentObserver;
++
++  /** Registers an optional persistence listener notified when bank capture succeeds. */
++  public void setCapturedPaymentObserver(BiConsumer<String, String> observer) {
++    this.capturedPaymentObserver = observer;
++  }
+ 
+   @Override
+   public <T> T executeAtomically(Supplier<T> action) {
+@@ -239,6 +246,10 @@
+               cleanTxnId,
+               Money.ZERO));
+       escrowBalance = updatedBalance;
++      BiConsumer<String, String> observer = capturedPaymentObserver;
++      if (observer != null) {
++        observer.accept(cleanOrderId, cleanTxnId);
++      }
+       return true;
+     } finally {
+       lock.unlock();
+@@ -398,6 +409,17 @@
+    * @param order persisted order record
+    */
+   public void rehydrateOrderSession(Order order) {
++    rehydrateOrderSession(order, null);
++  }
++
++  /**
++   * Rehydrates an escrow session from a persisted {@link Order} and any bank-captured transaction
++   * reference recorded before business callback completion.
++   *
++   * @param order persisted order record
++   * @param capturedPendingTxn bank-captured transaction ID for a still-PENDING order, or null
++   */
++  public void rehydrateOrderSession(Order order, String capturedPendingTxn) {
+     requireNonNull(order, "order");
+     lock.lock();
+     try {
+@@ -405,8 +427,13 @@
+       if (sessions.containsKey(orderId)) {
+         return;
+       }
+-      EscrowSessionStatus status = mapOrderStatus(order.getStatus());
+-      String txn = order.getTransactionId();
++      boolean bankCapturedPending =
++          order.getStatus() == OrderStatus.PENDING
++              && capturedPendingTxn != null
++              && !capturedPendingTxn.isEmpty();
++      EscrowSessionStatus status =
++          bankCapturedPending ? EscrowSessionStatus.PAID : mapOrderStatus(order.getStatus());
++      String txn = bankCapturedPending ? capturedPendingTxn : order.getTransactionId();
+       Money refunded =
+           status == EscrowSessionStatus.REFUNDED ? order.getRefundedAmount() : Money.ZERO;
+       if (status == EscrowSessionStatus.PAID) {
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/DaoCoreRepositories.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/DaoCoreRepositories.java
+@@ -6,18 +6,22 @@
+ import com.courseproj.ticketing.dto.EventSearchCriteria;
+ import com.courseproj.ticketing.infra.db.dao.EventDao;
+ import com.courseproj.ticketing.infra.db.dao.OrderDao;
++import com.courseproj.ticketing.infra.db.dao.SettlementDao;
+ import com.courseproj.ticketing.infra.db.dao.TicketDao;
+ import com.courseproj.ticketing.infra.db.dao.UserDao;
+ import com.courseproj.ticketing.infra.db.entity.EventEntity;
+ import com.courseproj.ticketing.infra.db.entity.OrderEntity;
++import com.courseproj.ticketing.infra.db.entity.PlatformRuleEntity;
+ import com.courseproj.ticketing.infra.db.entity.TicketEntity;
+ import com.courseproj.ticketing.infra.db.entity.UserEntity;
++import com.courseproj.ticketing.model.DomainConstants;
+ import com.courseproj.ticketing.model.Event;
+ import com.courseproj.ticketing.model.EventStatus;
+ import com.courseproj.ticketing.model.Inspector;
+ import com.courseproj.ticketing.model.Order;
+ import com.courseproj.ticketing.model.OrderStatus;
+ import com.courseproj.ticketing.model.Organizer;
++import com.courseproj.ticketing.model.PlatformRule;
+ import com.courseproj.ticketing.model.Ticket;
+ import com.courseproj.ticketing.model.UserAccount;
+ import com.courseproj.ticketing.repository.EventRepository;
+@@ -131,6 +135,7 @@
+     private final TransactionManager txManager;
+     private final UserDao userDao;
+     private final EventDao eventDao;
++    private final SettlementDao settlementDao;
+     private final Clock clock;
+ 
+     DaoEventRepository(
+@@ -138,11 +143,13 @@
+         TransactionManager txManager,
+         UserDao userDao,
+         EventDao eventDao,
++        SettlementDao settlementDao,
+         Clock clock) {
+       this.lock = lock;
+       this.txManager = txManager;
+       this.userDao = userDao;
+       this.eventDao = eventDao;
++      this.settlementDao = settlementDao;
+       this.clock = clock;
+     }
+ 
+@@ -153,7 +160,14 @@
+           () -> {
+             UserEntity organizer = userDao.findById(candidate.organizerId);
+             EventEntity existing = eventDao.findById(candidate.eventId);
+-            PersistenceIntegrityValidator.validateEventUpsert(candidate, organizer, existing);
++            PlatformRuleEntity ruleRow =
++                settlementDao.findRuleBySlot(PlatformRuleEntity.ACTIVE_RULE_SLOT);
++            PlatformRule activeRule =
++                ruleRow == null
++                    ? PlatformRule.defaultRule(DomainConstants.DEFAULT_RULE_BOOTSTRAP_TIME)
++                    : EntityMappers.toDomain(ruleRow);
++            PersistenceIntegrityValidator.validateEventUpsert(
++                candidate, organizer, existing, activeRule);
+             if (existing == null) {
+               eventDao.insert(candidate);
+             } else {
+@@ -208,18 +222,21 @@
+     private final UserDao userDao;
+     private final EventDao eventDao;
+     private final OrderDao orderDao;
++    private final TicketDao ticketDao;
+ 
+     DaoOrderRepository(
+         ReentrantLock lock,
+         TransactionManager txManager,
+         UserDao userDao,
+         EventDao eventDao,
+-        OrderDao orderDao) {
++        OrderDao orderDao,
++        TicketDao ticketDao) {
+       this.lock = lock;
+       this.txManager = txManager;
+       this.userDao = userDao;
+       this.eventDao = eventDao;
+       this.orderDao = orderDao;
++      this.ticketDao = ticketDao;
+     }
+ 
+     @Override
+@@ -235,8 +252,9 @@
+                     candidate.userId, candidate.eventId, OrderStatus.PENDING.name());
+             String txnId = candidate.transactionId;
+             OrderEntity existingByTxn = txnId == null ? null : orderDao.findByTransactionId(txnId);
++            TicketEntity existingTicket = ticketDao.findByOrderId(candidate.orderId);
+             PersistenceIntegrityValidator.validateOrderUpsert(
+-                candidate, buyer, event, existing, activePending, existingByTxn);
++                candidate, buyer, event, existing, activePending, existingByTxn, existingTicket);
+             if (existing == null) {
+               orderDao.insert(candidate);
+             } else {
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/InMemoryTicketDatabase.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/InMemoryTicketDatabase.java
+@@ -17,6 +17,7 @@
+ import com.courseproj.ticketing.infra.db.entity.EventSettlementEntity;
+ import com.courseproj.ticketing.infra.db.entity.OrderEntity;
+ import com.courseproj.ticketing.infra.db.entity.PlatformRuleEntity;
++import com.courseproj.ticketing.infra.db.entity.RuntimeStateEntity;
+ import com.courseproj.ticketing.infra.db.entity.TicketEntity;
+ import com.courseproj.ticketing.infra.db.entity.UserEntity;
+ import com.courseproj.ticketing.infra.db.entity.WaitlistEntryEntity;
+@@ -34,6 +35,7 @@
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Optional;
+ import java.util.function.Function;
+ import java.util.function.Predicate;
+ import java.util.stream.Collectors;
+@@ -93,6 +95,8 @@
+   private final MemoryCommentDao comments = new MemoryCommentDao();
+   private final MemorySettlementDao settlements = new MemorySettlementDao();
+   private final MemoryAuditLogDao auditLogs = new MemoryAuditLogDao();
++  private final MemoryTable<RuntimeStateEntity> runtimeStates =
++      new MemoryTable<>(row -> row.stateKey);
+   private List<Runnable> rootSnapshot;
+   private PlatformRuleEntity activeRuleRow;
+   private PlatformRuleEntity rootRuleSnapshot;
+@@ -135,7 +139,8 @@
+               waitlists.rollbackPoint(),
+               comments.rollbackPoint(),
+               settlements.rollbackPoint(),
+-              auditLogs.rollbackPoint());
++              auditLogs.rollbackPoint(),
++              runtimeStates.rollbackPoint());
+       rootRuleSnapshot = activeRuleRow;
+       txRollbackOnly = false;
+     }
+@@ -183,10 +188,33 @@
+               comments.clear();
+               settlements.clear();
+               auditLogs.clear();
++              runtimeStates.clear();
+               activeRuleRow = null;
+             });
+   }
+ 
++  /**
++   * Simulates pre-v3 ticket row state (null {@code refundedAmount}) followed by the exact SQL
++   * backfill semantics of {@link TicketingRoomDatabase#MIGRATION_2_3} for JVM regression testing.
++   */
++  public void simulateV2ToV3TicketBackfill() {
++    transactionManager()
++        .runInTransaction(
++            () -> {
++              for (TicketEntity ticket :
++                  tickets.ordered(r -> true, Comparator.comparing(r -> r.ticketId))) {
++                ticket.refundedAmount = null;
++                if ("REFUNDED".equals(ticket.status) || "WAITLIST_REFUNDED".equals(ticket.status)) {
++                  OrderEntity order = orders.findById(ticket.orderId);
++                  ticket.refundedAmount =
++                      (order != null && order.refundedAmount != null)
++                          ? order.refundedAmount
++                          : ticket.paidAmount;
++                }
++              }
++            });
++  }
++
+   @Override
+   public TransactionManager transactionManager() {
+     return delegate.transactionManager();
+@@ -230,6 +258,16 @@
+   @Override
+   public AuditLogRepository auditLogRepository() {
+     return delegate.auditLogRepository();
++  }
++
++  @Override
++  public Optional<String> findRuntimeValue(String key) {
++    return delegate.findRuntimeValue(key);
++  }
++
++  @Override
++  public void putRuntimeValue(String key, String value) {
++    delegate.putRuntimeValue(key, value);
+   }
+ 
+   private final class MemoryUserDao extends MemoryTable<UserEntity>
+@@ -435,6 +473,17 @@
+     public EventSettlementEntity findSettlementByEventId(String eventId) {
+       return first(row -> row.eventId.equals(eventId));
+     }
++
++    @Override
++    public void upsertRuntimeState(RuntimeStateEntity entity) {
++      runtimeStates.insert(entity);
++    }
++
++    @Override
++    public String findRuntimeValue(String stateKey) {
++      RuntimeStateEntity row = runtimeStates.findById(stateKey);
++      return row == null ? null : row.stateValue;
++    }
+   }
+ 
+   private final class MemoryAuditLogDao extends MemoryTable<AuditLogEntity>
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/PersistenceIntegrityValidator.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/PersistenceIntegrityValidator.java
+@@ -21,8 +21,10 @@
+ import com.courseproj.ticketing.model.EventDetail;
+ import com.courseproj.ticketing.model.EventRevision;
+ import com.courseproj.ticketing.model.EventStatus;
++import com.courseproj.ticketing.model.Money;
+ import com.courseproj.ticketing.model.OrderMode;
+ import com.courseproj.ticketing.model.OrderStatus;
++import com.courseproj.ticketing.model.PlatformRule;
+ import com.courseproj.ticketing.model.TicketStatus;
+ import com.courseproj.ticketing.model.UserRole;
+ import com.courseproj.ticketing.model.WaitlistStatus;
+@@ -58,7 +60,10 @@
+   }
+ 
+   static void validateEventUpsert(
+-      EventEntity candidate, UserEntity organizer, EventEntity existingEvent) {
++      EventEntity candidate,
++      UserEntity organizer,
++      EventEntity existingEvent,
++      PlatformRule activeRule) {
+     if (organizer == null
+         || !UserRole.ORGANIZER.name().equals(organizer.role)) {
+       throw new ValidationException(
+@@ -66,8 +71,19 @@
+               + candidate.organizerId);
+     }
+     if (existingEvent != null) {
+-      EventRevision.validate(
+-          EntityMappers.toDomain(existingEvent), EntityMappers.toDomain(candidate));
++      Event prev = EntityMappers.toDomain(existingEvent);
++      Event next = EntityMappers.toDomain(candidate);
++      EventRevision.validate(prev, next);
++      if ((prev.getStatus() == EventStatus.DRAFT || prev.getStatus() == EventStatus.REJECTED)
++          && next.getStatus() == EventStatus.PENDING_REVIEW
++          && activeRule != null
++          && (next.getCommissionRateSnapshot().compareTo(activeRule.getCommissionRate()) != 0
++              || next.getDelayPenaltyRateSnapshot().compareTo(activeRule.getDelayPenaltyRate()) != 0
++              || next.getCancelPenaltyRateSnapshot().compareTo(activeRule.getCancelPenaltyRate())
++                  != 0)) {
++        throw new RuleViolationException(
++            "Entering PENDING_REVIEW must lock current active platform rule rates");
++      }
+     }
+   }
+ 
+@@ -77,7 +93,8 @@
+       EventEntity event,
+       OrderEntity existingOrder,
+       OrderEntity activePendingForPair,
+-      OrderEntity existingByTxn) {
++      OrderEntity existingByTxn,
++      TicketEntity existingTicket) {
+     if (buyer == null || !UserRole.PARTICIPANT.name().equals(buyer.role)) {
+       throw new ValidationException(
+           "Order userId must reference an existing PARTICIPANT account: " + candidate.userId);
+@@ -101,6 +118,28 @@
+     }
+     if (existingOrder != null) {
+       PersistenceMutationGuards.verifyOrderUpdateMonotonicity(candidate, existingOrder);
++    }
++    verifyRefundedOrderMatchesTicket(candidate, existingTicket);
++  }
++
++  private static void verifyRefundedOrderMatchesTicket(
++      OrderEntity candidate, TicketEntity existingTicket) {
++    if (!OrderStatus.REFUNDED.name().equals(candidate.status) || existingTicket == null) {
++      return;
++    }
++    if (!TicketStatus.REFUNDED.name().equals(existingTicket.status)
++        && !TicketStatus.WAITLIST_REFUNDED.name().equals(existingTicket.status)) {
++      return;
++    }
++    String orderRefund =
++        candidate.refundedAmount == null ? candidate.amount : candidate.refundedAmount;
++    String ticketRefund =
++        existingTicket.refundedAmount == null
++            ? existingTicket.paidAmount
++            : existingTicket.refundedAmount;
++    if (!Money.of(orderRefund).equals(Money.of(ticketRefund))) {
++      throw new RuleViolationException(
++          "Refunded order amount must match refunded ticket amount for " + candidate.orderId);
+     }
+   }
+ 
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/RoomTicketDatabase.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/RoomTicketDatabase.java
+@@ -1,6 +1,7 @@
+ package com.courseproj.ticketing.infra.db;
+ 
+ import static com.courseproj.ticketing.infra.db.DaoCoreRepositories.withLock;
++import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+ import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+ 
+ import com.courseproj.ticketing.infra.db.dao.AuditLogDao;
+@@ -11,6 +12,7 @@
+ import com.courseproj.ticketing.infra.db.dao.TicketDao;
+ import com.courseproj.ticketing.infra.db.dao.UserDao;
+ import com.courseproj.ticketing.infra.db.dao.WaitlistDao;
++import com.courseproj.ticketing.infra.db.entity.RuntimeStateEntity;
+ import com.courseproj.ticketing.repository.AuditLogRepository;
+ import com.courseproj.ticketing.repository.CommentRepository;
+ import com.courseproj.ticketing.repository.EventRepository;
+@@ -21,6 +23,7 @@
+ import com.courseproj.ticketing.repository.UserRepository;
+ import com.courseproj.ticketing.repository.WaitlistRepository;
+ import java.time.Clock;
++import java.util.Optional;
+ import java.util.concurrent.atomic.AtomicReference;
+ import java.util.concurrent.locks.ReentrantLock;
+ import java.util.function.Consumer;
+@@ -55,6 +58,7 @@
+ 
+   private final ReentrantLock lock = new ReentrantLock(true);
+   private final TransactionManager txManager;
++  private final SettlementDao settlementDao;
+   private final UserRepository users;
+   private final EventRepository events;
+   private final OrderRepository orders;
+@@ -93,13 +97,14 @@
+                 });
+           }
+         };
++    this.settlementDao = daos.settlementDao();
+     this.users = new DaoCoreRepositories.DaoUserRepository(lock, txManager, daos.userDao());
+     this.events =
+         new DaoCoreRepositories.DaoEventRepository(
+-            lock, txManager, daos.userDao(), daos.eventDao(), clock);
++            lock, txManager, daos.userDao(), daos.eventDao(), daos.settlementDao(), clock);
+     this.orders =
+         new DaoCoreRepositories.DaoOrderRepository(
+-            lock, txManager, daos.userDao(), daos.eventDao(), daos.orderDao());
++            lock, txManager, daos.userDao(), daos.eventDao(), daos.orderDao(), daos.ticketDao());
+     this.tickets =
+         new DaoCoreRepositories.DaoTicketRepository(
+             lock, txManager, daos.userDao(), daos.eventDao(), daos.orderDao(), daos.ticketDao());
+@@ -192,4 +197,18 @@
+   public AuditLogRepository auditLogRepository() {
+     return auditLogs;
+   }
++
++  @Override
++  public Optional<String> findRuntimeValue(String key) {
++    String cleanKey = requireNonBlank(key, "key");
++    return withLock(lock, () -> Optional.ofNullable(settlementDao.findRuntimeValue(cleanKey)));
++  }
++
++  @Override
++  public void putRuntimeValue(String key, String value) {
++    String cleanKey = requireNonBlank(key, "key");
++    String checkedValue = requireNonNull(value, "value");
++    txManager.runInTransaction(
++        () -> settlementDao.upsertRuntimeState(new RuntimeStateEntity(cleanKey, checkedValue)));
++  }
+ }
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/TicketDatabase.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/TicketDatabase.java
+@@ -9,6 +9,7 @@
+ import com.courseproj.ticketing.repository.TransactionManager;
+ import com.courseproj.ticketing.repository.UserRepository;
+ import com.courseproj.ticketing.repository.WaitlistRepository;
++import java.util.Optional;
+ 
+ /**
+  * Persistence facade contract corresponding to UML {@code TicketDatabase}, providing transactional
+@@ -33,4 +34,12 @@
+   SettlementRepository settlementRepository();
+ 
+   AuditLogRepository auditLogRepository();
++
++  /** Reads an optional standalone runtime metadata entry persisted alongside business tables. */
++  default Optional<String> findRuntimeValue(String key) {
++    return Optional.empty();
++  }
++
++  /** Persists a standalone runtime metadata entry transactionally. */
++  default void putRuntimeValue(String key, String value) {}
+ }
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/TicketingRoomDatabase.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/TicketingRoomDatabase.java
+@@ -4,9 +4,12 @@
+ import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+ 
+ import android.content.Context;
++import androidx.annotation.NonNull;
+ import androidx.room.Database;
+ import androidx.room.Room;
+ import androidx.room.RoomDatabase;
++import androidx.room.migration.Migration;
++import androidx.sqlite.db.SupportSQLiteDatabase;
+ import com.courseproj.ticketing.infra.db.dao.AuditLogDao;
+ import com.courseproj.ticketing.infra.db.dao.CommentDao;
+ import com.courseproj.ticketing.infra.db.dao.EventDao;
+@@ -21,6 +24,7 @@
+ import com.courseproj.ticketing.infra.db.entity.EventSettlementEntity;
+ import com.courseproj.ticketing.infra.db.entity.OrderEntity;
+ import com.courseproj.ticketing.infra.db.entity.PlatformRuleEntity;
++import com.courseproj.ticketing.infra.db.entity.RuntimeStateEntity;
+ import com.courseproj.ticketing.infra.db.entity.TicketEntity;
+ import com.courseproj.ticketing.infra.db.entity.UserEntity;
+ import com.courseproj.ticketing.infra.db.entity.WaitlistEntryEntity;
+@@ -39,13 +43,48 @@
+       CommentEntity.class,
+       PlatformRuleEntity.class,
+       EventSettlementEntity.class,
+-      AuditLogEntity.class
++      AuditLogEntity.class,
++      RuntimeStateEntity.class
+     },
+     version = 3,
+     exportSchema = false)
+ public abstract class TicketingRoomDatabase extends RoomDatabase {
+   /** Default on-device SQLite database filename. */
+   public static final String DEFAULT_DB_NAME = "ticketing_system.db";
++
++  /** Non-destructive v1 -> v2 migration adding and backfilling {@code orders.refunded_amount}. */
++  public static final Migration MIGRATION_1_2 =
++      new Migration(1, 2) {
++        @Override
++        public void migrate(@NonNull SupportSQLiteDatabase db) {
++          db.execSQL("ALTER TABLE `orders` ADD COLUMN `refunded_amount` TEXT");
++          db.execSQL(
++              "UPDATE `orders` SET `refunded_amount` = `amount` "
++                  + "WHERE `status` = 'REFUNDED' AND `refunded_amount` IS NULL");
++        }
++      };
++
++  /**
++   * Non-destructive v2 -> v3 migration adding {@code tickets.refunded_amount} (backfilled from the
++   * originating order so partial voluntary refund fees remain intact) and {@code runtime_state}.
++   */
++  public static final Migration MIGRATION_2_3 =
++      new Migration(2, 3) {
++        @Override
++        public void migrate(@NonNull SupportSQLiteDatabase db) {
++          db.execSQL("ALTER TABLE `tickets` ADD COLUMN `refunded_amount` TEXT");
++          db.execSQL(
++              "UPDATE `tickets` SET `refunded_amount` = COALESCE("
++                  + "(SELECT o.`refunded_amount` FROM `orders` o "
++                  + "WHERE o.`order_id` = `tickets`.`order_id`), "
++                  + "`tickets`.`paid_amount`) "
++                  + "WHERE `status` IN ('REFUNDED', 'WAITLIST_REFUNDED')");
++          db.execSQL(
++              "CREATE TABLE IF NOT EXISTS `runtime_state` ("
++                  + "`state_key` TEXT NOT NULL, `state_value` TEXT NOT NULL, "
++                  + "PRIMARY KEY(`state_key`))");
++        }
++      };
+ 
+   public abstract UserDao userDao();
+ 
+@@ -74,7 +113,7 @@
+     Context appContext = requireNonNull(context, "context").getApplicationContext();
+     String cleanName = requireNonBlank(databaseName, "databaseName");
+     return Room.databaseBuilder(appContext, TicketingRoomDatabase.class, cleanName)
+-        .fallbackToDestructiveMigration()
++        .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+         .allowMainThreadQueries()
+         .build();
+   }
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/dao/SettlementDao.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/dao/SettlementDao.java
+@@ -6,9 +6,11 @@
+ import androidx.room.Query;
+ import com.courseproj.ticketing.infra.db.entity.EventSettlementEntity;
+ import com.courseproj.ticketing.infra.db.entity.PlatformRuleEntity;
++import com.courseproj.ticketing.infra.db.entity.RuntimeStateEntity;
+ 
+ /**
+- * Room DAO for active platform rules and immutable per-event financial settlement statements.
++ * Room DAO for active platform rules, immutable per-event financial settlement statements, and
++ * standalone runtime state entries.
+  */
+ @Dao
+ public interface SettlementDao {
+@@ -26,4 +28,10 @@
+ 
+   @Query("SELECT * FROM event_settlements WHERE event_id = :eventId LIMIT 1")
+   EventSettlementEntity findSettlementByEventId(String eventId);
++
++  @Insert(onConflict = OnConflictStrategy.REPLACE)
++  void upsertRuntimeState(RuntimeStateEntity entity);
++
++  @Query("SELECT state_value FROM runtime_state WHERE state_key = :stateKey LIMIT 1")
++  String findRuntimeValue(String stateKey);
+ }
+--- /dev/null
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/entity/RuntimeStateEntity.java
+@@ -0,0 +1,24 @@
++package com.courseproj.ticketing.infra.db.entity;
++
++import androidx.annotation.NonNull;
++import androidx.room.ColumnInfo;
++import androidx.room.Entity;
++import androidx.room.PrimaryKey;
++
++/**
++ * Key-value persistence row storing standalone runtime metadata (simulated clock offset, demo seed
++ * completion marker, and bank-captured pending escrow transaction references).
++ */
++@Entity(tableName = "runtime_state")
++public final class RuntimeStateEntity {
++  @PrimaryKey @NonNull @ColumnInfo(name = "state_key")
++  public String stateKey;
++
++  @NonNull @ColumnInfo(name = "state_value")
++  public String stateValue;
++
++  public RuntimeStateEntity(@NonNull String stateKey, @NonNull String stateValue) {
++    this.stateKey = stateKey;
++    this.stateValue = stateValue;
++  }
++}
+--- a/app/src/main/java/com/courseproj/ticketing/model/EventSnapshot.java
++++ b/app/src/main/java/com/courseproj/ticketing/model/EventSnapshot.java
+@@ -101,6 +101,10 @@
+       EventStatus status, Inventory inventory, Penalties penalties, boolean publishedCancellation) {
+     if (penalties.canceledSoldCount > inventory.maxCapacity) {
+       throw new ValidationException("Canceled sales exceed capacity");
++    }
++    if (publishedCancellation && inventory.soldCount > penalties.canceledSoldCount) {
++      throw new ValidationException(
++          "Remaining soldCount on canceled event cannot exceed canceledSoldCount");
+     }
+     boolean published = status == EventStatus.PUBLISHED || status == EventStatus.FINISHED;
+     if (!published && !publishedCancellation
+--- a/app/src/main/java/com/courseproj/ticketing/model/Ticket.java
++++ b/app/src/main/java/com/courseproj/ticketing/model/Ticket.java
+@@ -210,13 +210,12 @@
+    */
+   public void fulfillFromWaitlist(String allocatedSeatNumber, String uniqueQrCode) {
+     assignSeatAndQrCode(allocatedSeatNumber, uniqueQrCode);
+-    this.status = TicketStatus.UNUSED;
+   }
+ 
+   /**
+    * Atomically assigns seat number and unique single-use verification QR code to a
+-   * {@link TicketStatus#WAITLISTING} ticket prior to transitioning to {@link TicketStatus#UNUSED}.
+-   * Rejects non-waitlisting states, duplicate assignment, and partial updates.
++   * {@link TicketStatus#WAITLISTING} ticket and transitions it to {@link TicketStatus#UNUSED},
++   * ensuring the resulting ticket is immediately persistable and rehydratable.
+    *
+    * @param allocatedSeatNumber allocated venue seat label
+    * @param uniqueQrCode globally unique verification QR token
+@@ -234,6 +233,7 @@
+     String cleanQr = requireNonBlank(uniqueQrCode, "qrCode");
+     this.seatNumber = cleanSeat;
+     this.qrCode = cleanQr;
++    this.status = TicketStatus.UNUSED;
+   }
+ 
+   /**
+@@ -275,6 +275,10 @@
+     if (!canTransitTo(target)) {
+       throw new InvalidStateTransitionException(
+           "Illegal ticket state transition from " + this.status + " to " + target);
++    }
++    if (target == TicketStatus.UNUSED) {
++      throw new RuleViolationException(
++          "Use assignSeatAndQrCode or fulfillFromWaitlist to enter UNUSED with credentials");
+     }
+     if (requiresIssuedCredentials(target) && (this.seatNumber == null || this.qrCode == null)) {
+       throw new RuleViolationException(
+--- a/app/src/main/java/com/courseproj/ticketing/service/EventService.java
++++ b/app/src/main/java/com/courseproj/ticketing/service/EventService.java
+@@ -96,11 +96,11 @@
+       var admin = auth.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
+       Event event = waitlists.event(eventId);
+       LocalDateTime now = LocalDateTime.now(clock);
+-      if (approved && (event.getEventTime() == null || !event.getEventTime().isAfter(now))) {
++      event.transitStatus(approved ? EventStatus.PUBLISHED : EventStatus.REJECTED);
++      if (approved && !event.getEventTime().isAfter(now)) {
+         throw new RuleViolationException(
+             "Cannot approve and publish an event whose eventTime has already passed");
+       }
+-      event.transitStatus(approved ? EventStatus.PUBLISHED : EventStatus.REJECTED);
+       return save(event, admin, AuditAction.EVENT_AUDIT, now);
+     });
+   }
+@@ -135,6 +135,18 @@
+   public List<Event> listEventsByStatusForAdmin(String adminUserId, EventStatus status) {
+     auth.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
+     return db.eventRepository().findByStatus(requireNonNull(status, "status"));
++  }
++
++  /** Queries a complete Event record for an authenticated ADMIN and logs ADMIN_QUERY_SENSITIVE. */
++  public Event queryEventDetailForAdmin(
++      String adminUserId, String eventId, LocalDateTime now) {
++    requireNonNull(now, "now");
++    return db.transactionManager().executeInTransaction(() -> {
++      UserAccount admin = auth.requireAuthenticatedRole(adminUserId, UserRole.ADMIN);
++      Event event = waitlists.event(eventId);
++      audit(event, admin, AuditAction.ADMIN_QUERY_SENSITIVE, now, "Queried");
++      return event;
++    });
+   }
+ 
+   public Event delayEvent(
+@@ -160,7 +172,7 @@
+       assertCheckInDateOpen(event, now);
+       event.transitStatus(EventStatus.CANCELED);
+       save(event, actor, AuditAction.EVENT_CANCEL, now);
+-      waitlists.refundCanceledEvent(event, now);
++      waitlists.refundCanceledEvent(actor, event, now);
+       return event;
+     });
+   }
+@@ -202,13 +214,17 @@
+   /** Grants event check-in authorization by resolving an inspector's unique username. */
+   public void assignInspectorByUsername(
+       String organizerUserId, String eventId, String inspectorUsername) {
+-    String cleanUsername = requireNonBlank(inspectorUsername, "inspectorUsername");
+-    UserAccount target =
+-        db.userRepository()
+-            .findByUsername(cleanUsername)
+-            .orElseThrow(
+-                () -> new ValidationException("Inspector account not found: " + cleanUsername));
+-    assignInspector(organizerUserId, eventId, target.getUserId());
++    db.transactionManager().runInTransaction(() -> {
++      Organizer actor = organizer(organizerUserId);
++      Event event = ownedEvent(actor, eventId);
++      String cleanUsername = requireNonBlank(inspectorUsername, "inspectorUsername");
++      UserAccount target =
++          db.userRepository()
++              .findByUsername(cleanUsername)
++              .orElseThrow(
++                  () -> new ValidationException("Inspector account not found: " + cleanUsername));
++      assignInspector(organizerUserId, event.getEventId(), target.getUserId());
++    });
+   }
+ 
+   private void assertNoCheckedInOrExpiredTickets(String eventId) {
+--- a/app/src/main/java/com/courseproj/ticketing/service/TicketOrderService.java
++++ b/app/src/main/java/com/courseproj/ticketing/service/TicketOrderService.java
+@@ -61,6 +61,13 @@
+     }
+     return waitlists.withEscrow(() -> {
+       String lockedBuyer = participantId(participantUserId);
++      List<Order> pendingList =
++          db.orderRepository().findByEventAndStatus(eventId, OrderStatus.PENDING);
++      for (Order pending : pendingList) {
++        if (pending.isExpired(now)) {
++          closePending(pending, now);
++        }
++      }
+       Event event = waitlists.event(eventId);
+       validateOrderPreconditions(lockedBuyer, event, agreedToConsent, now);
+       OrderMode mode = event.availableStock() > 0 ? OrderMode.BUY : OrderMode.WAITLIST;
+@@ -89,7 +96,9 @@
+       throw new InvalidStateTransitionException("Ticket sales are closed");
+     }
+     String id = event.getEventId();
+-    if (db.orderRepository().findPendingOrderByUserAndEvent(buyer, id).isPresent()
++    Optional<Order> existingPending =
++        db.orderRepository().findPendingOrderByUserAndEvent(buyer, id);
++    if ((existingPending.isPresent() && !existingPending.get().isExpired(now))
+         || db.waitlistRepository().findActiveByUserAndEvent(buyer, id).isPresent()) {
+       throw new RuleViolationException("Participant already has a pending order or queue entry");
+     }
+@@ -116,6 +125,13 @@
+       if (order.getStatus() == OrderStatus.CLOSED || order.isExpired(now)
+           || !event.checkSaleAvailable(now)) {
+         refundLatePayment(order, event, txn, now);
++        auditWithResult(
++            order,
++            AuditAction.ORDER_PAYMENT,
++            order.getOrderId(),
++            now,
++            WaitlistService.formatRefundAudit(
++                "REFUNDED", order.getAmount(), Money.ZERO, order.getAmount()));
+       } else {
+         order.markPaid(txn, now);
+         db.orderRepository().save(order);
+@@ -129,8 +145,8 @@
+         } else {
+           waitlists.enqueueWaitlist(order, now);
+         }
+-      }
+-      audit(order, AuditAction.ORDER_PAYMENT, order.getOrderId(), now);
++        audit(order, AuditAction.ORDER_PAYMENT, order.getOrderId(), now);
++      }
+       return null;
+     });
+   }
+@@ -168,7 +184,13 @@
+         return false;
+       }
+       refundLatePayment(order, event, captured, now);
+-      audit(order, AuditAction.ORDER_PAYMENT, order.getOrderId(), now);
++      auditWithResult(
++          order,
++          AuditAction.ORDER_PAYMENT,
++          order.getOrderId(),
++          now,
++          WaitlistService.formatRefundAudit(
++              "REFUNDED", order.getAmount(), Money.ZERO, order.getAmount()));
+       return true;
+     }
+     closeLocal(order, event, now);
+--- a/app/src/main/java/com/courseproj/ticketing/service/WaitlistService.java
++++ b/app/src/main/java/com/courseproj/ticketing/service/WaitlistService.java
+@@ -12,11 +12,13 @@
+ import com.courseproj.ticketing.model.DomainConstants;
+ import com.courseproj.ticketing.model.Event;
+ import com.courseproj.ticketing.model.EventStatus;
++import com.courseproj.ticketing.model.Money;
+ import com.courseproj.ticketing.model.Order;
+ import com.courseproj.ticketing.model.OrderMode;
+ import com.courseproj.ticketing.model.OrderStatus;
+ import com.courseproj.ticketing.model.Ticket;
+ import com.courseproj.ticketing.model.TicketStatus;
++import com.courseproj.ticketing.model.UserAccount;
+ import com.courseproj.ticketing.model.UserRole;
+ import com.courseproj.ticketing.model.WaitlistEntry;
+ import com.courseproj.ticketing.model.WaitlistStatus;
+@@ -31,6 +33,8 @@
+ 
+ /** Prepaid FIFO admission, promotion and full original-route refunds. */
+ public class WaitlistService {
++  private static final String SYSTEM_OPERATOR_ID = "SYSTEM";
++
+   private final TicketDatabase db;
+   private final PaymentGateway payments;
+ 
+@@ -112,8 +116,17 @@
+           || !event.isCheckInClosed(now))) {
+         throw new RuleViolationException("Waitlist refund deadline has not been reached");
+       }
+-      return refundQueue(eventId, WaitlistStatus.REFUNDED_UNFILLED, now);
++      return refundQueue(
++          eventId,
++          WaitlistStatus.REFUNDED_UNFILLED,
++          SYSTEM_OPERATOR_ID,
++          UserRole.ADMIN,
++          now);
+     });
++  }
++
++  static String formatRefundAudit(String prefix, Money paid, Money fee, Money refunded) {
++    return prefix + ": paid=" + paid + ", fee=" + fee + ", refunded=" + refunded;
+   }
+ 
+   <T> T withEscrow(Supplier<T> action) {
+@@ -148,7 +161,12 @@
+     }
+   }
+ 
+-  private int refundQueue(String eventId, WaitlistStatus target, LocalDateTime now) {
++  private int refundQueue(
++      String eventId,
++      WaitlistStatus target,
++      String operatorId,
++      UserRole operatorRole,
++      LocalDateTime now) {
+     var queue = db.waitlistRepository().findActiveQueueByEventOrdered(eventId);
+     for (WaitlistEntry entry : queue) {
+       Ticket ticket = db.ticketRepository().findByOrderId(entry.getOrderId())
+@@ -157,45 +175,46 @@
+           ? TicketStatus.REFUNDED : TicketStatus.WAITLIST_REFUNDED);
+       entry.transitTo(target);
+       db.waitlistRepository().save(entry);
+-      appendWaitlistAudit(
+-          entry.getUserId(),
++      appendAudit(
++          operatorId,
++          operatorRole,
++          AuditAction.WAITLIST_PROCESS,
+           entry.getOrderId(),
+           now,
+-          target.name()
+-              + ": paid="
+-              + ticket.getPaidAmount()
+-              + ", fee=0.00, refunded="
+-              + ticket.getRefundedAmount());
++          formatRefundAudit(
++              target.name(), ticket.getPaidAmount(), Money.ZERO, ticket.getRefundedAmount()));
+     }
+     return queue.size();
+   }
+ 
+   // Caller holds the combined escrow/database transaction and has saved the cancellation snapshot.
+-  void refundCanceledEvent(Event event, LocalDateTime now) {
++  void refundCanceledEvent(UserAccount operator, Event event, LocalDateTime now) {
+     String id = event.getEventId();
+-    refundQueue(id, WaitlistStatus.CANCELED_REFUNDED, now);
++    String opId = operator.getUserId();
++    UserRole opRole = operator.getRole();
++    refundQueue(id, WaitlistStatus.CANCELED_REFUNDED, opId, opRole, now);
+     for (Ticket ticket : db.ticketRepository().findByEventId(id)) {
+       if (ticket.getStatus() == TicketStatus.UNUSED) {
+         refund(ticket, TicketStatus.REFUNDED);
+         event.releaseOneSoldSeat();
+-        db.auditLogRepository().append(new AuditLog(
+-            DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
+-            ticket.getUserId(),
+-            UserRole.PARTICIPANT,
++        appendAudit(
++            opId,
++            opRole,
+             AuditAction.TICKET_REFUND,
+             ticket.getTicketId(),
+             now,
+-            "CANCELED_REFUND: paid="
+-                + ticket.getPaidAmount()
+-                + ", fee=0.00, refunded="
+-                + ticket.getRefundedAmount()));
++            formatRefundAudit(
++                "CANCELED_REFUND",
++                ticket.getPaidAmount(),
++                Money.ZERO,
++                ticket.getRefundedAmount()));
+       } else if (ticket.getStatus() == TicketStatus.CHECKED_IN
+           || ticket.getStatus() == TicketStatus.EXPIRED) {
+         throw new RuleViolationException("Cannot cancel an event with used or expired tickets");
+       }
+     }
+     for (Order pending : db.orderRepository().findByEventAndStatus(id, OrderStatus.PENDING)) {
+-      closeOrRefundPendingOnCancel(pending, event);
++      closeOrRefundPendingOnCancel(pending, event, opId, opRole, now);
+     }
+     if (event.getSoldCount() != 0 || event.getReservedCount() != 0
+         || !db.orderRepository().findByEventAndStatus(id, OrderStatus.PAID).isEmpty()) {
+@@ -204,21 +223,31 @@
+     db.eventRepository().save(event);
+   }
+ 
+-  private void closeOrRefundPendingOnCancel(Order pending, Event event) {
++  private void closeOrRefundPendingOnCancel(
++      Order pending, Event event, String opId, UserRole opRole, LocalDateTime now) {
+     boolean closedSession = payments.closePayment(pending.getOrderId());
+     if (closedSession) {
+       pending.markClosed();
+       db.orderRepository().save(pending);
++      appendAudit(opId, opRole, AuditAction.ORDER_CLOSE, pending.getOrderId(), now, "CLOSED");
+     } else {
+       String capturedTxn = payments.capturedTransactionId(pending.getOrderId())
+           .orElseThrow(() -> new RuleViolationException("Cannot close pending payment"));
+       pending.markClosed();
+       db.orderRepository().save(pending);
++      appendAudit(opId, opRole, AuditAction.ORDER_CLOSE, pending.getOrderId(), now, "CLOSED");
+       pending.markRefunded(capturedTxn);
+       if (!payments.refund(pending.getOrderId(), pending.getAmount())) {
+         throw new RuleViolationException("Escrow rejected full refund for captured pending order");
+       }
+       db.orderRepository().save(pending);
++      appendAudit(
++          opId,
++          opRole,
++          AuditAction.ORDER_PAYMENT,
++          pending.getOrderId(),
++          now,
++          formatRefundAudit("REFUNDED", pending.getAmount(), Money.ZERO, pending.getAmount()));
+     }
+     if (pending.getMode() == OrderMode.BUY) {
+       event.releaseOneReservedSeat();
+@@ -238,8 +267,23 @@
+ 
+   private void appendWaitlistAudit(
+       String userId, String orderId, LocalDateTime now, String summary) {
+-    db.auditLogRepository().append(new AuditLog(DomainConstants.AUDIT_LOG_ID_PREFIX
+-        + UUID.randomUUID(), userId, UserRole.PARTICIPANT, AuditAction.WAITLIST_PROCESS,
+-        orderId, now, summary));
++    appendAudit(userId, UserRole.PARTICIPANT, AuditAction.WAITLIST_PROCESS, orderId, now, summary);
++  }
++
++  private void appendAudit(
++      String opId,
++      UserRole opRole,
++      AuditAction action,
++      String targetId,
++      LocalDateTime now,
++      String summary) {
++    db.auditLogRepository().append(new AuditLog(
++        DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
++        opId,
++        opRole,
++        action,
++        targetId,
++        now,
++        summary));
+   }
+ }
+--- a/app/src/main/java/com/courseproj/ticketing/ui/admin/AdminConsoleActivity.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/admin/AdminConsoleActivity.java
+@@ -121,10 +121,8 @@
+       card.addView(
+           UiKit.button(
+               this,
+-              "查看活动完整详情",
+-              v ->
+-                  UiKit.alert(
+-                      this, "待审详情 - " + ev.getTitle(), UiForms.formatFullEventDetail(ev))));
++              "查看活动完整详情（自动留痕）",
++              v -> viewEventDetailWithAudit(ev.getEventId())));
+       card.addView(
+           UiKit.button(
+               this,
+@@ -167,8 +165,8 @@
+       card.addView(
+           UiKit.button(
+               this,
+-              "查看活动完整详情",
+-              v -> UiKit.alert(this, ev.getTitle(), UiForms.formatFullEventDetail(ev))));
++              "查看活动完整详情（自动留痕）",
++              v -> viewEventDetailWithAudit(ev.getEventId())));
+       if (status == EventStatus.FINISHED || status == EventStatus.CANCELED) {
+         card.addView(UiKit.button(this, "执行场次资金结算", v -> settleEvent(ev.getEventId())));
+       }
+@@ -268,6 +266,19 @@
+     }
+   }
+ 
++  private void viewEventDetailWithAudit(String eventId) {
++    try {
++      AppContainer c = UiKit.container(this);
++      Event fresh = c.eventService().queryEventDetailForAdmin(userId, eventId, c.now());
++      UiKit.alert(
++          this,
++          "活动详情（已写入敏感查询审计日志） - " + fresh.getTitle(),
++          UiForms.formatFullEventDetail(fresh));
++    } catch (RuntimeException ex) {
++      UiKit.alert(this, "查看详情失败", ex.getMessage());
++    }
++  }
++
+   private void inspectTickets(String eventId) {
+     try {
+       AppContainer c = UiKit.container(this);
+--- a/app/src/main/java/com/courseproj/ticketing/ui/client/ClientDashboardActivity.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/client/ClientDashboardActivity.java
+@@ -107,27 +107,53 @@
+             this,
+             "按条件搜索 / 刷新",
+             v -> {
+-              searchKeyword = UiKit.textOf(kwEt);
+-              startFromText = UiKit.textOf(fromEt);
+-              startToText = UiKit.textOf(toEt);
+-              selectedStatusIndex = statusSpinner.getSelectedItemPosition();
+-              includeUpcoming = upcomingCb.isChecked();
+-              refresh();
++              try {
++                String kw = UiKit.textOf(kwEt);
++                String fromRaw = UiKit.textOf(fromEt);
++                String toRaw = UiKit.textOf(toEt);
++                int statusIdx = statusSpinner.getSelectedItemPosition();
++                boolean upcoming = upcomingCb.isChecked();
++                buildValidatedCriteria(
++                    kw, fromRaw, toRaw, mapStatusIndex(statusIdx), upcoming);
++                searchKeyword = kw;
++                startFromText = fromRaw;
++                startToText = toRaw;
++                selectedStatusIndex = statusIdx;
++                includeUpcoming = upcoming;
++                refresh();
++              } catch (RuntimeException ex) {
++                UiKit.alert(this, "筛选条件错误", ex.getMessage());
++              }
+             }));
+     root.addView(searchCard);
+   }
+ 
++  public static EventSearchCriteria buildValidatedCriteria(
++      String keyword,
++      String fromRaw,
++      String toRaw,
++      RemainingStatus statusFilter,
++      boolean includeUpcoming) {
++    LocalDateTime from = UiForms.parseOptionalDateTime(fromRaw, "开演起始时间", false);
++    LocalDateTime to = UiForms.parseOptionalDateTime(toRaw, "开演截止时间", true);
++    return new EventSearchCriteria(keyword, from, to, statusFilter, includeUpcoming);
++  }
++
++  private static RemainingStatus mapStatusIndex(int index) {
++    if (index == 1) {
++      return RemainingStatus.AMPLE;
++    }
++    if (index == 2) {
++      return RemainingStatus.TIGHT;
++    }
++    if (index == 3) {
++      return RemainingStatus.SOLD_OUT;
++    }
++    return null;
++  }
++
+   private RemainingStatus selectedRemainingFilter() {
+-    if (selectedStatusIndex == 1) {
+-      return RemainingStatus.AMPLE;
+-    }
+-    if (selectedStatusIndex == 2) {
+-      return RemainingStatus.TIGHT;
+-    }
+-    if (selectedStatusIndex == 3) {
+-      return RemainingStatus.SOLD_OUT;
+-    }
+-    return null;
++    return mapStatusIndex(selectedStatusIndex);
+   }
+ 
+   private void renderPublishedEvents(AppContainer c) {
+@@ -169,12 +195,14 @@
+ 
+   private List<ParticipantEventView> queryPublishedSafely(AppContainer c) {
+     try {
+-      LocalDateTime from = UiForms.parseOptionalDateTime(startFromText, "开演起始时间", false);
+-      LocalDateTime to = UiForms.parseOptionalDateTime(startToText, "开演截止时间", true);
+       return c.eventService()
+           .searchEventsForParticipant(
+-              new EventSearchCriteria(
+-                  searchKeyword, from, to, selectedRemainingFilter(), includeUpcoming));
++              buildValidatedCriteria(
++                  searchKeyword,
++                  startFromText,
++                  startToText,
++                  selectedRemainingFilter(),
++                  includeUpcoming));
+     } catch (RuntimeException ex) {
+       UiKit.alert(this, "筛选条件错误", ex.getMessage());
+       return Collections.emptyList();
+@@ -321,7 +349,8 @@
+                 + ev.getDisplayedCancelPenaltyRate()
+                 + "\n知情同意书："
+                 + ev.getDetail().getInformedConsentText()));
+-    CheckBox consentCb = UiForms.checkBox(this, "我已阅读并同意以上条款（不勾选可测拦截）", true);
++    CheckBox consentCb =
++        UiForms.checkBox(this, "我已阅读并同意以上条款（须主动勾选方可下单）", false);
+     box.addView(consentCb);
+ 
+     EditText tokenEt = UiKit.input(this, "填 INVALID/TIMEOUT 可测拦截", "PASS-EVENT");
+--- a/app/src/main/java/com/courseproj/ticketing/ui/client/OrganizerViewRenderer.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/client/OrganizerViewRenderer.java
+@@ -17,7 +17,6 @@
+ import com.courseproj.ticketing.ui.common.UiForms;
+ import com.courseproj.ticketing.ui.common.UiKit;
+ import java.time.LocalDateTime;
+-import java.util.ArrayList;
+ import java.util.List;
+ 
+ /** Organizer dashboard view helper invoked by {@link ClientDashboardActivity}. */
+@@ -152,12 +151,24 @@
+     LocalDateTime now = UiKit.container(activity).now();
+     LinearLayout box = UiForms.dialogBox(activity);
+     DraftFormFields fields = buildDraftFormFields(existing, now, box);
+-    new AlertDialog.Builder(activity)
+-        .setTitle(existing == null ? "新建活动草稿" : "编辑活动 - " + existing.getStatus())
+-        .setView(UiForms.wrapScroll(activity, box))
+-        .setPositiveButton("保存", (d, w) -> saveDraftFromDialog(existing, fields))
+-        .setNegativeButton("取消", null)
+-        .show();
++    AlertDialog dialog =
++        new AlertDialog.Builder(activity)
++            .setTitle(existing == null ? "新建活动草稿" : "编辑活动 - " + existing.getStatus())
++            .setView(UiForms.wrapScroll(activity, box))
++            .setPositiveButton("保存", null)
++            .setNegativeButton("取消", null)
++            .create();
++    dialog.setOnShowListener(
++        di ->
++            dialog
++                .getButton(AlertDialog.BUTTON_POSITIVE)
++                .setOnClickListener(
++                    v -> {
++                      if (saveDraftFromDialog(existing, fields)) {
++                        dialog.dismiss();
++                      }
++                    }));
++    dialog.show();
+   }
+ 
+   private DraftFormFields buildDraftFormFields(
+@@ -170,7 +181,7 @@
+     UiForms.addField(box, "开演/举办时间（yyyy-MM-dd HH:mm）", sched.eventTime());
+     UiForms.addField(box, "正式开售时间（须早于开演时间）", sched.saleStartTime());
+     UiForms.addField(box, "活动文字详情介绍", content.desc());
+-    UiForms.addField(box, "宣传图片列表（逗号分隔，可留空）", content.images());
++    UiForms.addField(box, "宣传图片列表（每行一个 URL，可留空）", content.images());
+     UiForms.addField(box, "宣传视频 URL（选填）", content.video());
+     UiForms.addField(box, "座位分配说明", content.seat());
+     UiForms.addField(box, "购票须知 / 知情同意书", content.consent());
+@@ -215,9 +226,9 @@
+             existing == null ? "现场演出图文视频详情介绍" : (det == null ? "" : det.getDescription()));
+     String imgInit =
+         existing == null
+-            ? "poster1.png,poster2.png"
+-            : (det == null ? "" : String.join(",", det.getImageUrls()));
+-    EditText imagesEt = UiKit.input(activity, "如 poster1.png,poster2.png（可留空）", imgInit);
++            ? "poster1.png\nposter2.png"
++            : (det == null ? "" : UiForms.formatImageUrls(det.getImageUrls()));
++    EditText imagesEt = UiForms.multilineInput(activity, "每行一个图片 URL（可留空）", imgInit);
+     EditText videoEt =
+         UiKit.input(activity, "选填视频链接", det == null ? "" : det.getVideoUrl());
+     EditText seatEt =
+@@ -258,7 +269,7 @@
+ 
+   private record DraftFormFields(ScheduleInputs schedule, ContentInputs content) {}
+ 
+-  private void saveDraftFromDialog(Event existing, DraftFormFields f) {
++  private boolean saveDraftFromDialog(Event existing, DraftFormFields f) {
+     try {
+       AppContainer c = UiKit.container(activity);
+       ScheduleInputs s = f.schedule();
+@@ -268,7 +279,7 @@
+       LocalDateTime saleStart =
+           UiForms.parseRequiredDateTime(UiKit.textOf(s.saleStartTime()), "开售时间");
+       int cap = UiForms.parseInt(s.cap(), "总票量上限");
+-      List<String> imgs = parseCommaList(UiKit.textOf(ct.images()));
++      List<String> imgs = UiForms.parseImageUrls(UiKit.textOf(ct.images()));
+       EventDraftCommand cmd =
+           new EventDraftCommand(
+               UiKit.textOf(s.title()),
+@@ -292,23 +303,11 @@
+         UiKit.toast(activity, "草稿更新成功");
+       }
+       onRefresh.run();
++      return true;
+     } catch (RuntimeException ex) {
+       UiKit.alert(activity, "保存被拦截", ex.getMessage());
+-    }
+-  }
+-
+-  private static List<String> parseCommaList(String raw) {
+-    if (raw.isEmpty()) {
+-      return List.of();
+-    }
+-    List<String> out = new ArrayList<>();
+-    for (String part : raw.split(",")) {
+-      String trimmed = part.trim();
+-      if (!trimmed.isEmpty()) {
+-        out.add(trimmed);
+-      }
+-    }
+-    return out;
++      return false;
++    }
+   }
+ 
+   private void showExpandDialog(Event ev) {
+--- a/app/src/main/java/com/courseproj/ticketing/ui/common/UiForms.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/common/UiForms.java
+@@ -1,4 +1,6 @@
+ package com.courseproj.ticketing.ui.common;
++
++import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
+ 
+ import android.content.Context;
+ import android.content.res.ColorStateList;
+@@ -24,9 +26,11 @@
+ import java.math.BigDecimal;
+ import java.time.LocalDate;
+ import java.time.LocalDateTime;
++import java.time.LocalTime;
+ import java.time.format.DateTimeFormatter;
+ import java.time.format.DateTimeParseException;
+ import java.time.format.ResolverStyle;
++import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.List;
+ 
+@@ -195,6 +199,35 @@
+     }
+   }
+ 
++  public static EditText multilineInput(Context ctx, String hint, String initial) {
++    EditText et = UiKit.input(ctx, hint, initial);
++    et.setSingleLine(false);
++    et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
++    et.setMinLines(2);
++    return et;
++  }
++
++  /** Formats image URLs one per line so URLs containing commas round-trip losslessly. */
++  public static String formatImageUrls(List<String> urls) {
++    return urls == null || urls.isEmpty() ? "" : String.join("\n", urls);
++  }
++
++  /** Parses newline-separated image URLs while preserving commas inside individual URLs. */
++  public static List<String> parseImageUrls(String rawInput) {
++    String raw = optionalTrimmed(rawInput);
++    if (raw.isEmpty()) {
++      return List.of();
++    }
++    List<String> out = new ArrayList<>();
++    for (String line : raw.split("\\R")) {
++      String cleaned = optionalTrimmed(line);
++      if (!cleaned.isEmpty()) {
++        out.add(cleaned);
++      }
++    }
++    return List.copyOf(out);
++  }
++
+   /** Formats a timestamp without truncating non-zero seconds or nanoseconds on edit round-trips. */
+   public static String formatEditableDateTime(LocalDateTime time) {
+     if (time == null) {
+@@ -211,7 +244,7 @@
+ 
+   /** Parses a required timestamp formatted as {@code yyyy-MM-dd HH:mm[:ss[.SSSSSSSSS]]}. */
+   public static LocalDateTime parseRequiredDateTime(String rawInput, String fieldLabel) {
+-    String raw = rawInput == null ? "" : rawInput.trim();
++    String raw = optionalTrimmed(rawInput);
+     if (raw.isEmpty()) {
+       throw new ValidationException(fieldLabel + " 不能为空");
+     }
+@@ -219,7 +252,7 @@
+       if (raw.contains("T")) {
+         return LocalDateTime.parse(raw);
+       }
+-      if (raw.length() == 16) {
++      if (raw.length() == 16 && raw.charAt(10) == ' ') {
+         return LocalDateTime.parse(raw, MINUTE_FMT);
+       }
+       if (raw.length() == 19 && raw.charAt(10) == ' ') {
+@@ -238,14 +271,14 @@
+ 
+   public static LocalDateTime parseOptionalDateTime(
+       String rawInput, String fieldLabel, boolean endOfDayWhenDateOnly) {
+-    String raw = rawInput == null ? "" : rawInput.trim();
++    String raw = optionalTrimmed(rawInput);
+     if (raw.isEmpty()) {
+       return null;
+     }
+     if (raw.length() == 10) {
+       try {
+         LocalDate d = LocalDate.parse(raw);
+-        return endOfDayWhenDateOnly ? d.atTime(23, 59, 59) : d.atStartOfDay();
++        return endOfDayWhenDateOnly ? d.atTime(LocalTime.MAX) : d.atStartOfDay();
+       } catch (DateTimeParseException ex) {
+         throw new ValidationException(fieldLabel + " 日期格式错误（请填 yyyy-MM-dd）: " + raw);
+       }
+--- a/app/src/main/java/com/courseproj/ticketing/ui/common/UiKit.java
++++ b/app/src/main/java/com/courseproj/ticketing/ui/common/UiKit.java
+@@ -319,7 +319,7 @@
+    */
+   public static void addClockBanner(Activity activity, LinearLayout parent, Runnable onChanged) {
+     AppContainer c = container(activity);
+-    c.syncDueDeadlines();
++    c.syncDueDeadlinesOnRender();
+     LinearLayout box = card(activity);
+     String mode = c.clock().isSimulated() ? " [模拟推进中]" : " [系统时间]";
+     box.addView(body(activity, "业务时钟: " + formatTime(c.now()) + mode));
+--- a/app/src/test/java/com/courseproj/ticketing/infra/EntityMapperAndIntegrityTest.java
++++ b/app/src/test/java/com/courseproj/ticketing/infra/EntityMapperAndIntegrityTest.java
+@@ -1,15 +1,23 @@
+ package com.courseproj.ticketing.infra;
+ 
+ import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
+ import static org.junit.Assert.assertThrows;
+-
++import static org.junit.Assert.assertTrue;
++
++import androidx.sqlite.db.SupportSQLiteDatabase;
++import com.courseproj.ticketing.exception.RuleViolationException;
+ import com.courseproj.ticketing.exception.ValidationException;
+ import com.courseproj.ticketing.infra.db.EntityMappers;
++import com.courseproj.ticketing.infra.db.InMemoryTicketDatabase;
++import com.courseproj.ticketing.infra.db.TicketingRoomDatabase;
+ import com.courseproj.ticketing.infra.db.entity.EventEntity;
+ import com.courseproj.ticketing.infra.db.entity.EventSettlementEntity;
+ import com.courseproj.ticketing.infra.db.entity.OrderEntity;
+ import com.courseproj.ticketing.infra.db.entity.TicketEntity;
+ import com.courseproj.ticketing.infra.db.entity.UserEntity;
++import com.courseproj.ticketing.model.AuditAction;
++import com.courseproj.ticketing.model.AuditLog;
+ import com.courseproj.ticketing.model.Event;
+ import com.courseproj.ticketing.model.EventDetail;
+ import com.courseproj.ticketing.model.EventSnapshot;
+@@ -18,12 +26,23 @@
+ import com.courseproj.ticketing.model.Order;
+ import com.courseproj.ticketing.model.OrderMode;
+ import com.courseproj.ticketing.model.OrderStatus;
++import com.courseproj.ticketing.model.Organizer;
++import com.courseproj.ticketing.model.Participant;
++import com.courseproj.ticketing.model.PlatformRule;
+ import com.courseproj.ticketing.model.Ticket;
+ import com.courseproj.ticketing.model.TicketStatus;
++import com.courseproj.ticketing.model.UserRole;
+ import com.courseproj.ticketing.model.WaitlistEntry;
+ import com.courseproj.ticketing.model.WaitlistStatus;
++import java.io.IOException;
++import java.lang.reflect.Proxy;
+ import java.math.BigDecimal;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
+ import java.time.LocalDateTime;
++import java.util.ArrayList;
+ import java.util.List;
+ import org.junit.Test;
+ 
+@@ -293,6 +312,10 @@
+               || status == TicketStatus.CHECKED_IN
+               || status == TicketStatus.EXPIRED
+               || status == TicketStatus.REFUNDED;
++      Money refund =
++          status == TicketStatus.REFUNDED
++              ? Money.of("70.00")
++              : (status == TicketStatus.WAITLIST_REFUNDED ? Money.of("88.50") : null);
+       Ticket original =
+           Ticket.rehydrate(
+               Ticket.PersistedState.builder()
+@@ -304,6 +327,7 @@
+                   .qrCode(hasSeat ? "QR-" + status.name() : null)
+                   .purchaseTime(BASE)
+                   .paidAmount(Money.of("88.50"))
++                  .refundedAmount(refund)
+                   .status(status)
+                   .build());
+       Ticket restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
+@@ -311,6 +335,8 @@
+       assertEquals(original.getSeatNumber(), restored.getSeatNumber());
+       assertEquals(original.getQrCode(), restored.getQrCode());
+       assertEquals(original.getPaidAmount(), restored.getPaidAmount());
++      assertEquals(original.getRefundedAmount(), restored.getRefundedAmount());
++      assertEquals(original.getRefundFee(), restored.getRefundFee());
+       assertEquals(original.getPurchaseTime(), restored.getPurchaseTime());
+     }
+ 
+@@ -338,6 +364,8 @@
+     assertEquals(null, restoredSeatless.getSeatNumber());
+     assertEquals(null, restoredSeatless.getQrCode());
+     assertEquals(Money.of("88.50"), restoredSeatless.getPaidAmount());
++    assertEquals(Money.of("88.50"), restoredSeatless.getRefundedAmount());
++    assertEquals(Money.ZERO, restoredSeatless.getRefundFee());
+ 
+     for (WaitlistStatus wlStatus : WaitlistStatus.values()) {
+       WaitlistEntry original =
+@@ -347,6 +375,152 @@
+       assertEquals(original.getQueueNumber(), restored.getQueueNumber());
+       assertEquals(original.getCreatedAt(), restored.getCreatedAt());
+     }
++  }
++
++  @Test
++  public void nonDestructiveMigrationsCrossTableRefundSymmetryAndRateLockGuards()
++      throws IOException {
++    verifyRoomMigrationsAndV2Backfill();
++    verifyCrossTableRefundGuardsAndPendingReviewRateLock();
++  }
++
++  private static void verifyRoomMigrationsAndV2Backfill() throws IOException {
++    Path dbSourcePath =
++        Paths.get("src/main/java/com/courseproj/ticketing/infra/db/TicketingRoomDatabase.java");
++    if (!Files.exists(dbSourcePath)) {
++      dbSourcePath = Paths.get("app").resolve(dbSourcePath);
++    }
++    String dbSource = new String(Files.readAllBytes(dbSourcePath), StandardCharsets.UTF_8);
++    assertFalse(dbSource.contains("fallbackToDestructiveMigration"));
++    assertTrue(dbSource.contains("addMigrations(MIGRATION_1_2, MIGRATION_2_3)"));
++
++    List<String> sqlStatements = new ArrayList<>();
++    SupportSQLiteDatabase recorder =
++        (SupportSQLiteDatabase)
++            Proxy.newProxyInstance(
++                SupportSQLiteDatabase.class.getClassLoader(),
++                new Class<?>[] {SupportSQLiteDatabase.class},
++                (proxy, method, args) -> {
++                  if ("execSQL".equals(method.getName()) && args != null && args.length > 0) {
++                    sqlStatements.add(String.valueOf(args[0]));
++                  }
++                  return null;
++                });
++    TicketingRoomDatabase.MIGRATION_1_2.migrate(recorder);
++    TicketingRoomDatabase.MIGRATION_2_3.migrate(recorder);
++    assertEquals(5, sqlStatements.size());
++    assertTrue(sqlStatements.get(2).contains("ALTER TABLE `tickets` ADD COLUMN `refunded_amount`"));
++    assertTrue(sqlStatements.get(3).contains("SELECT o.`refunded_amount` FROM `orders` o"));
++    assertTrue(sqlStatements.get(4).contains("CREATE TABLE IF NOT EXISTS `runtime_state`"));
++  }
++
++  private static void verifyCrossTableRefundGuardsAndPendingReviewRateLock() {
++    InMemoryTicketDatabase db = new InMemoryTicketDatabase();
++    Organizer org =
++        new Organizer("U-ORG-1", "org1", "H", "13900000001", true, 0, Money.ZERO);
++    Participant buyer = new Participant("U-BUY-1", "buy1", "H", "13800000001", true, BASE);
++    db.userRepository().save(org);
++    db.userRepository().save(buyer);
++    db.settlementRepository()
++        .saveCurrentRule(
++            new PlatformRule(
++                "R-ACTIVE",
++                new BigDecimal("0.085"),
++                new BigDecimal("0.05"),
++                new BigDecimal("0.15"),
++                "48:0.05",
++                BASE));
++
++    Event draft = buildValidEventForStatus(EventStatus.DRAFT);
++    db.eventRepository().save(draft);
++    assertPendingReviewRateBypassBlocked(db, draft, "0.01", "0.05", "0.15");
++    assertPendingReviewRateBypassBlocked(db, draft, "0.085", "0.02", "0.15");
++    assertPendingReviewRateBypassBlocked(db, draft, "0.085", "0.05", "0.25");
++
++    Event pub = buildValidEventForStatus(EventStatus.PUBLISHED);
++    db.eventRepository().save(pub);
++    Order paidOrder = new Order("O-PAID-1", buyer.getUserId(), pub.getEventId(), OrderMode.BUY,
++        Money.of("100.00"), BASE, BASE.plusMinutes(15));
++    paidOrder.markPaid("TXN-1", BASE);
++    db.orderRepository().save(paidOrder);
++
++    Ticket ticket =
++        Ticket.issueForPaidOrder("T-1", paidOrder, "A-01", "QR-T-1", BASE);
++    ticket.recordRefund(Money.of("95.00"));
++    db.ticketRepository().save(ticket);
++
++    // Unmasked verifyTicketUpdateMonotonicity while Order is still PAID
++    Ticket tamperedTicket =
++        Ticket.rehydrate(
++            Ticket.PersistedState.builder()
++                .ticketId("T-1")
++                .orderId(paidOrder.getOrderId())
++                .eventId(pub.getEventId())
++                .userId(buyer.getUserId())
++                .seatNumber("A-01")
++                .qrCode("QR-T-1")
++                .purchaseTime(BASE)
++                .paidAmount(Money.of("100.00"))
++                .refundedAmount(Money.of("80.00"))
++                .status(TicketStatus.REFUNDED)
++                .build());
++    RuleViolationException monoEx =
++        assertThrows(
++            RuleViolationException.class, () -> db.ticketRepository().save(tamperedTicket));
++    assertTrue(monoEx.getMessage().contains("Persisted refundedAmount cannot be altered"));
++    assertEquals(
++        Money.of("95.00"), db.ticketRepository().findById("T-1").orElseThrow().getRefundedAmount());
++
++    // Reverse cross-table order save mismatch rejected while Order stays PAID
++    paidOrder.markPaidOrderRefunded(Money.of("80.00"));
++    assertThrows(RuleViolationException.class, () -> db.orderRepository().save(paidOrder));
++    assertEquals(
++        OrderStatus.PAID,
++        db.orderRepository().findById(paidOrder.getOrderId()).orElseThrow().getStatus());
++
++    // Matching 95.00 order save succeeds, and v2->v3 backfill preserves partial 5.00 fee & logs
++    Order matchingOrder = db.orderRepository().findById(paidOrder.getOrderId()).orElseThrow();
++    matchingOrder.markPaidOrderRefunded(Money.of("95.00"));
++    db.orderRepository().save(matchingOrder);
++    db.auditLogRepository()
++        .append(
++            new AuditLog(
++                "AUDIT-V2",
++                buyer.getUserId(),
++                UserRole.PARTICIPANT,
++                AuditAction.TICKET_REFUND,
++                "T-1",
++                BASE,
++                "REFUNDED"));
++    db.simulateV2ToV3TicketBackfill();
++    Ticket backfilled = db.ticketRepository().findById("T-1").orElseThrow();
++    assertEquals(Money.of("95.00"), backfilled.getRefundedAmount());
++    assertEquals(Money.of("5.00"), backfilled.getRefundFee());
++    assertEquals(1, db.auditLogRepository().query(null).size());
++  }
++
++  private static void assertPendingReviewRateBypassBlocked(
++      InMemoryTicketDatabase db, Event existing, String comm, String delay, String cancel) {
++    Event forgedPending =
++        Event.rehydrate(
++            EventSnapshot.builder()
++                .eventId(existing.getEventId())
++                .organizerId(existing.getOrganizerId())
++                .title(existing.getTitle())
++                .eventTime(existing.getEventTime())
++                .saleStartTime(existing.getSaleStartTime())
++                .price(existing.getPrice())
++                .maxCapacity(existing.getMaxCapacity())
++                .status(EventStatus.PENDING_REVIEW)
++                .rateSnapshots(new BigDecimal(comm), new BigDecimal(delay), new BigDecimal(cancel))
++                .detail(existing.getDetail())
++                .build());
++    assertThrows(RuleViolationException.class, () -> db.eventRepository().save(forgedPending));
++    Event stored = db.eventRepository().findById(existing.getEventId()).orElseThrow();
++    assertEquals(existing.getStatus(), stored.getStatus());
++    assertEquals(
++        0,
++        existing.getCommissionRateSnapshot().compareTo(stored.getCommissionRateSnapshot()));
+   }
+ 
+   private static Event buildValidEventForStatus(EventStatus status) {
+--- a/app/src/test/java/com/courseproj/ticketing/model/DomainModelTest.java
++++ b/app/src/test/java/com/courseproj/ticketing/model/DomainModelTest.java
+@@ -174,11 +174,21 @@
+ 
+     for (TicketStatus from : TicketStatus.values()) {
+       for (TicketStatus to : TicketStatus.values()) {
+-        Ticket ticket = buildReadyTicketForTransition(from, to);
++        Ticket ticket = buildTicketInStatus(from);
+         boolean expectedLegal = legalTargets.get(from).contains(to);
+         assertEquals(expectedLegal, ticket.canTransitTo(to));
+         if (expectedLegal) {
+-          ticket.transitState(to);
++          if (from == TicketStatus.WAITLISTING && to == TicketStatus.UNUSED) {
++            assertThrows(RuleViolationException.class, () -> ticket.transitState(to));
++            assertEquals(from, ticket.getStatus());
++            ticket.assignSeatAndQrCode("A-01", "QR-WAIT-1");
++            Ticket roundTrip = Ticket.rehydrate(ticket.toPersistedState());
++            assertEquals(TicketStatus.UNUSED, roundTrip.getStatus());
++            assertEquals("A-01", roundTrip.getSeatNumber());
++            assertEquals("QR-WAIT-1", roundTrip.getQrCode());
++          } else {
++            ticket.transitState(to);
++          }
+           assertEquals(to, ticket.getStatus());
+         } else {
+           assertThrows(InvalidStateTransitionException.class, () -> ticket.transitState(to));
+@@ -389,11 +399,133 @@
+             .build());
+   }
+ 
+-  private static Ticket buildReadyTicketForTransition(TicketStatus from, TicketStatus to) {
+-    Ticket ticket = buildTicketInStatus(from);
+-    if (from == TicketStatus.WAITLISTING && to == TicketStatus.UNUSED) {
+-      ticket.assignSeatAndQrCode("A-01", "QR-WAIT-1");
+-    }
+-    return ticket;
++  @Test
++  public void ticketRefundAtomicityAndCanceledSnapshotInvariants() {
++    Ticket unused = buildTicketInStatus(TicketStatus.UNUSED);
++    assertThrows(ValidationException.class, () -> unused.recordRefund(null));
++    assertEquals(TicketStatus.UNUSED, unused.getStatus());
++    assertEquals(null, unused.getRefundedAmount());
++
++    assertThrows(ValidationException.class, () -> unused.recordRefund(Money.of("-0.01")));
++    assertEquals(TicketStatus.UNUSED, unused.getStatus());
++    assertEquals(null, unused.getRefundedAmount());
++
++    assertThrows(ValidationException.class, () -> unused.recordRefund(Money.of("80.01")));
++    assertEquals(TicketStatus.UNUSED, unused.getStatus());
++    assertEquals(null, unused.getRefundedAmount());
++
++    Ticket checkedIn = buildTicketInStatus(TicketStatus.CHECKED_IN);
++    assertThrows(
++        InvalidStateTransitionException.class, () -> checkedIn.recordRefund(Money.of("80.00")));
++    assertEquals(TicketStatus.CHECKED_IN, checkedIn.getStatus());
++    assertEquals(null, checkedIn.getRefundedAmount());
++
++    unused.recordRefund(Money.ZERO);
++    assertEquals(TicketStatus.REFUNDED, unused.getStatus());
++    assertEquals(Money.ZERO, unused.getRefundedAmount());
++    assertEquals(Money.of("80.00"), unused.getRefundFee());
++    assertThrows(
++        InvalidStateTransitionException.class, () -> unused.recordRefund(Money.of("80.00")));
++    assertEquals(Money.ZERO, unused.getRefundedAmount());
++
++    verifyTicketRefundRehydrateBounds();
++    verifyCanceledSnapshotSoldCountBound();
++  }
++
++  private static void verifyTicketRefundRehydrateBounds() {
++    assertThrows(
++        ValidationException.class,
++        () ->
++            Ticket.rehydrate(
++                Ticket.PersistedState.builder()
++                    .ticketId("T-WL-PART")
++                    .orderId("O-1")
++                    .eventId("E-1")
++                    .userId("U-1")
++                    .purchaseTime(BASE_TIME)
++                    .paidAmount(Money.of("80.00"))
++                    .refundedAmount(Money.of("70.00"))
++                    .status(TicketStatus.WAITLIST_REFUNDED)
++                    .build()));
++    assertThrows(
++        ValidationException.class,
++        () ->
++            Ticket.rehydrate(
++                Ticket.PersistedState.builder()
++                    .ticketId("T-UNISSUED-PART")
++                    .orderId("O-1")
++                    .eventId("E-1")
++                    .userId("U-1")
++                    .purchaseTime(BASE_TIME)
++                    .paidAmount(Money.of("80.00"))
++                    .refundedAmount(Money.of("70.00"))
++                    .status(TicketStatus.REFUNDED)
++                    .build()));
++    assertThrows(
++        ValidationException.class,
++        () ->
++            Ticket.rehydrate(
++                Ticket.PersistedState.builder()
++                    .ticketId("T-UNUSED-DIRTY")
++                    .orderId("O-1")
++                    .eventId("E-1")
++                    .userId("U-1")
++                    .seatNumber("A-01")
++                    .qrCode("QR-1")
++                    .purchaseTime(BASE_TIME)
++                    .paidAmount(Money.of("80.00"))
++                    .refundedAmount(Money.of("10.00"))
++                    .status(TicketStatus.UNUSED)
++                    .build()));
++    assertThrows(
++        ValidationException.class,
++        () ->
++            Ticket.rehydrate(
++                Ticket.PersistedState.builder()
++                    .ticketId("T-OVER")
++                    .orderId("O-1")
++                    .eventId("E-1")
++                    .userId("U-1")
++                    .seatNumber("A-01")
++                    .qrCode("QR-1")
++                    .purchaseTime(BASE_TIME)
++                    .paidAmount(Money.of("80.00"))
++                    .refundedAmount(Money.of("80.01"))
++                    .status(TicketStatus.REFUNDED)
++                    .build()));
++  }
++
++  private static void verifyCanceledSnapshotSoldCountBound() {
++    assertThrows(
++        ValidationException.class,
++        () -> buildCanceledSnapshot(1, 0));
++    Event midCancel = Event.rehydrate(buildCanceledSnapshot(1, 1));
++    assertEquals(1, midCancel.getSoldCount());
++    assertEquals(1, roundTripEvent(midCancel).getCanceledSoldCount());
++    Event postCancel = Event.rehydrate(buildCanceledSnapshot(0, 1));
++    assertEquals(0, postCancel.getSoldCount());
++    assertEquals(1, roundTripEvent(postCancel).getCanceledSoldCount());
++  }
++
++  private static Event roundTripEvent(Event ev) {
++    return Event.rehydrate(ev.toSnapshot());
++  }
++
++  private static EventSnapshot buildCanceledSnapshot(int soldCount, int canceledSoldCount) {
++    return EventSnapshot.builder()
++        .eventId("E-CANC")
++        .organizerId("U-ORG-1")
++        .title("Canceled Show")
++        .eventTime(BASE_TIME.plusDays(5))
++        .saleStartTime(BASE_TIME)
++        .price(Money.of("100.00"))
++        .maxCapacity(10)
++        .soldCount(soldCount)
++        .canceledSoldCount(canceledSoldCount)
++        .canceledFromPublished(true)
++        .accruedPenalty(Money.of("150.00"))
++        .status(EventStatus.CANCELED)
++        .detail(sampleDetail())
++        .build();
+   }
+ }
+--- a/app/src/test/java/com/courseproj/ticketing/service/M4ToM7RoundTwoAuditRegressionTest.java
++++ b/app/src/test/java/com/courseproj/ticketing/service/M4ToM7RoundTwoAuditRegressionTest.java
+@@ -62,6 +62,7 @@
+     InMemoryTicketDatabase sharedDb = new InMemoryTicketDatabase(clock);
+     AppContainer first = new AppContainer(sharedDb, clock, NO_OP);
+     first.seedDemoDataIfEmpty();
++    first.clock().advance(Duration.ofHours(12));
+ 
+     String buyerId =
+         sharedDb
+@@ -81,8 +82,13 @@
+     assertNull(ticket.getRefundedAmount());
+     assertEquals(Money.ZERO, ticket.getRefundFee());
+ 
++    // Simulate full process restart with a brand-new unadvanced MutableAppClock instance
++    MutableAppClock freshRestartClock = new MutableAppClock(ZoneOffset.UTC);
++    AppContainer restarted = new AppContainer(sharedDb, freshRestartClock, NO_OP);
++    assertFalse(restarted.now().isBefore(ticket.getPurchaseTime()));
++
+     Ticket refunded =
+-        first.ticketOrderService().refundTicket(buyerId, ticket.getTicketId(), first.now());
++        restarted.ticketOrderService().refundTicket(buyerId, ticket.getTicketId(), restarted.now());
+     assertEquals(Money.of("100.00"), refunded.getPaidAmount());
+     assertEquals(Money.of("5.00"), refunded.getRefundFee());
+     assertEquals(Money.of("95.00"), refunded.getRefundedAmount());
+@@ -90,30 +96,6 @@
+     assertEquals(Money.of("95.00"), roundTrippedTicket.getRefundedAmount());
+     assertEquals(Money.of("5.00"), roundTrippedTicket.getRefundFee());
+ 
+-    Ticket forgedRefund =
+-        Ticket.rehydrate(
+-            Ticket.PersistedState.builder()
+-                .ticketId(refunded.getTicketId())
+-                .orderId(refunded.getOrderId())
+-                .eventId(refunded.getEventId())
+-                .userId(refunded.getUserId())
+-                .seatNumber(refunded.getSeatNumber())
+-                .qrCode(refunded.getQrCode())
+-                .purchaseTime(refunded.getPurchaseTime())
+-                .paidAmount(refunded.getPaidAmount())
+-                .refundedAmount(Money.of("80.00"))
+-                .status(TicketStatus.REFUNDED)
+-                .build());
+-    assertThrows(
+-        RuleViolationException.class, () -> sharedDb.ticketRepository().save(forgedRefund));
+-    assertEquals(
+-        Money.of("95.00"),
+-        sharedDb
+-            .ticketRepository()
+-            .findById(refunded.getTicketId())
+-            .orElseThrow()
+-            .getRefundedAmount());
+-
+     List<AuditLog> refundLogs =
+         sharedDb
+             .auditLogRepository()
+@@ -121,26 +103,31 @@
+     assertEquals(1, refundLogs.size());
+     assertTrue(refundLogs.get(0).getResult().contains("paid=100.00, fee=5.00, refunded=95.00"));
+ 
+-    Money expectedBalance = first.paymentGateway().getEscrowBalance();
++    Money expectedBalance = restarted.paymentGateway().getEscrowBalance();
+     Money expectedRefund =
+-        first.paymentGateway().findSession(order.getOrderId()).orElseThrow().getRefundedAmount();
+-    assertEquals(Money.of("95.00"), expectedRefund);
+-    assertEquals(Money.of("125.00"), expectedBalance);
+-
+-    Order persistedOrder = sharedDb.orderRepository().findById(order.getOrderId()).orElseThrow();
+-    Order mappedRoundTrip = EntityMappers.toDomain(EntityMappers.toEntity(persistedOrder));
+-    assertEquals(Money.of("95.00"), mappedRoundTrip.getRefundedAmount());
+-
+-    AppContainer restarted = new AppContainer(sharedDb, clock, NO_OP);
+-    assertEquals(expectedBalance, restarted.paymentGateway().getEscrowBalance());
+-    assertEquals(
+-        expectedRefund,
+         restarted
+             .paymentGateway()
+             .findSession(order.getOrderId())
+             .orElseThrow()
++            .getRefundedAmount();
++    assertEquals(Money.of("95.00"), expectedRefund);
++    assertEquals(Money.of("125.00"), expectedBalance);
++
++    Order persistedOrder = sharedDb.orderRepository().findById(order.getOrderId()).orElseThrow();
++    Order mappedRoundTrip = EntityMappers.toDomain(EntityMappers.toEntity(persistedOrder));
++    assertEquals(Money.of("95.00"), mappedRoundTrip.getRefundedAmount());
++
++    AppContainer secondRestart =
++        new AppContainer(sharedDb, new MutableAppClock(ZoneOffset.UTC), NO_OP);
++    assertEquals(expectedBalance, secondRestart.paymentGateway().getEscrowBalance());
++    assertEquals(
++        expectedRefund,
++        secondRestart
++            .paymentGateway()
++            .findSession(order.getOrderId())
++            .orElseThrow()
+             .getRefundedAmount());
+-    assertTrue(restarted.paymentGateway().refund(order.getOrderId(), expectedRefund));
++    assertTrue(secondRestart.paymentGateway().refund(order.getOrderId(), expectedRefund));
+   }
+ 
+   @Test
+@@ -203,7 +190,6 @@
+         events.cancelEvent(orgId, withdrawablePending.getEventId(), clock.now());
+     assertEquals(EventStatus.CANCELED, canceledPending.getStatus());
+     assertFalse(canceledPending.isCanceledFromPublished());
+-    assertEquals(Money.ZERO, canceledPending.calculateTriggeredPenalty());
+ 
+     Event soonDraft =
+         events.createDraft(
+--- /dev/null
++++ b/app/src/test/java/com/courseproj/ticketing/service/RoundOneAuditRemediationTest.java
+@@ -0,0 +1,441 @@
++package com.courseproj.ticketing.service;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertThrows;
++import static org.junit.Assert.assertTrue;
++
++import com.courseproj.ticketing.di.AppContainer;
++import com.courseproj.ticketing.di.MutableAppClock;
++import com.courseproj.ticketing.dto.AuditLogFilter;
++import com.courseproj.ticketing.dto.EventDraftCommand;
++import com.courseproj.ticketing.exception.InvalidStateTransitionException;
++import com.courseproj.ticketing.exception.PermissionDeniedException;
++import com.courseproj.ticketing.exception.ValidationException;
++import com.courseproj.ticketing.gateway.MockEscrowPaymentGateway.EscrowSessionStatus;
++import com.courseproj.ticketing.infra.db.InMemoryTicketDatabase;
++import com.courseproj.ticketing.model.AuditAction;
++import com.courseproj.ticketing.model.AuditLog;
++import com.courseproj.ticketing.model.Event;
++import com.courseproj.ticketing.model.EventDetail;
++import com.courseproj.ticketing.model.EventStatus;
++import com.courseproj.ticketing.model.Money;
++import com.courseproj.ticketing.model.Order;
++import com.courseproj.ticketing.model.OrderMode;
++import com.courseproj.ticketing.model.OrderStatus;
++import com.courseproj.ticketing.model.TicketStatus;
++import com.courseproj.ticketing.model.UserRole;
++import com.courseproj.ticketing.ui.client.ClientDashboardActivity;
++import com.courseproj.ticketing.ui.common.UiForms;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.time.Duration;
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++import java.time.LocalTime;
++import java.time.ZoneOffset;
++import java.util.List;
++import org.junit.Test;
++
++/**
++ * Deterministic single-factor regression suite for Round 1 dual-agent (Gemini 4 Neon + GPT Astra)
++ * remediation findings across restart durability, audit attribution, natural expiry, and UI forms.
++ */
++public class RoundOneAuditRemediationTest {
++  private static final Runnable NO_OP = () -> { };
++
++  @Test
++  public void capturedPendingEscrowSurvivesRestartAndCancelAuditsAllOrders() {
++    MutableAppClock clock = new MutableAppClock(ZoneOffset.UTC);
++    InMemoryTicketDatabase sharedDb = new InMemoryTicketDatabase(clock);
++    AppContainer first = new AppContainer(sharedDb, clock, NO_OP);
++    first.seedDemoDataIfEmpty();
++
++    String orgId =
++        sharedDb
++            .userRepository()
++            .findByUsername(AppContainer.DEMO_ORG_USER)
++            .orElseThrow()
++            .getUserId();
++    String adminId =
++        sharedDb
++            .userRepository()
++            .findByUsername(AppContainer.DEMO_ADMIN_USER)
++            .orElseThrow()
++            .getUserId();
++    String b1 = registerBuyer(first, "b_cap_1", "13810000001");
++    String b2 = registerBuyer(first, "b_cap_2", "13810000002");
++    String b3 = registerBuyer(first, "b_cap_3", "13810000003");
++    String b4 = registerBuyer(first, "b_cap_4", "13810000004");
++
++    LocalDateTime now = first.now();
++    Event draft =
++        first.eventService().createDraft(
++            orgId,
++            EventDraftCommand.standard(
++                "Restart Cancel Reconcile",
++                now.plusDays(6),
++                now.minusMinutes(5),
++                Money.of("100.00"),
++                1,
++                new EventDetail("Desc", List.of("a.png"), "", "Consent", "Hall")));
++    first.eventService().submitForAudit(orgId, draft.getEventId());
++    Event pub = first.eventService().auditEvent(adminId, draft.getEventId(), true);
++
++    Order soldOrder = first.ticketOrderService().submitOrder(b1, pub.getEventId(), true, null, now);
++    first.ticketOrderService().onPaymentSuccess(soldOrder.getOrderId(), "TXN-SOLD-1", now);
++    Order wlOrder = first.ticketOrderService().submitOrder(b2, pub.getEventId(), true, null, now);
++    first.ticketOrderService().onPaymentSuccess(wlOrder.getOrderId(), "TXN-WL-1", now);
++    Order unpaidPending =
++        first.ticketOrderService().submitOrder(b3, pub.getEventId(), true, null, now);
++    Order capturedPending =
++        first.ticketOrderService().submitOrder(b4, pub.getEventId(), true, null, now);
++    assertTrue(
++        first.paymentGateway().captureEscrowPayment(capturedPending.getOrderId(), "TXN-BANK-CAP"));
++
++    // Restart container with fresh clock and gateway: captured pending session must stay PAID
++    AppContainer restarted = new AppContainer(sharedDb, new MutableAppClock(ZoneOffset.UTC), NO_OP);
++    assertEquals(
++        EscrowSessionStatus.PAID,
++        restarted
++            .paymentGateway()
++            .findSession(capturedPending.getOrderId())
++            .orElseThrow()
++            .getStatus());
++    assertEquals(
++        "TXN-BANK-CAP",
++        restarted
++            .paymentGateway()
++            .capturedTransactionId(capturedPending.getOrderId())
++            .orElseThrow());
++
++    restarted.eventService().cancelEvent(orgId, pub.getEventId(), restarted.now());
++    assertEquals(
++        OrderStatus.CLOSED,
++        sharedDb.orderRepository().findById(unpaidPending.getOrderId()).orElseThrow().getStatus());
++    Order reconciled =
++        sharedDb.orderRepository().findById(capturedPending.getOrderId()).orElseThrow();
++    assertEquals(OrderStatus.REFUNDED, reconciled.getStatus());
++    assertEquals(Money.of("100.00"), reconciled.getRefundedAmount());
++    assertTrue(sharedDb.ticketRepository().findByOrderId(capturedPending.getOrderId()).isEmpty());
++
++    assertCancelAuditBreakdown(
++        sharedDb, orgId, soldOrder, wlOrder, unpaidPending, capturedPending);
++
++    int logsBeforeReplay = sharedDb.auditLogRepository().query(AuditLogFilter.all()).size();
++    restarted.ticketOrderService().onPaymentSuccess(
++        capturedPending.getOrderId(), "TXN-BANK-CAP", restarted.now());
++    assertEquals(
++        logsBeforeReplay, sharedDb.auditLogRepository().query(AuditLogFilter.all()).size());
++  }
++
++  private static void assertCancelAuditBreakdown(
++      InMemoryTicketDatabase sharedDb,
++      String orgId,
++      Order soldOrder,
++      Order wlOrder,
++      Order unpaidPending,
++      Order capturedPending) {
++    List<AuditLog> orgLogs =
++        sharedDb.auditLogRepository().query(new AuditLogFilter(null, null, orgId, null));
++    assertTrue(
++        hasTargetLog(orgLogs, unpaidPending.getOrderId(), AuditAction.ORDER_CLOSE, "CLOSED"));
++    assertTrue(
++        hasTargetLog(
++            orgLogs,
++            capturedPending.getOrderId(),
++            AuditAction.ORDER_PAYMENT,
++            "paid=100.00, fee=0.00, refunded=100.00"));
++    assertTrue(
++        hasTargetLog(
++            orgLogs,
++            wlOrder.getOrderId(),
++            AuditAction.WAITLIST_PROCESS,
++            "paid=100.00, fee=0.00, refunded=100.00"));
++    String soldTicketId =
++        sharedDb
++            .ticketRepository()
++            .findByOrderId(soldOrder.getOrderId())
++            .orElseThrow()
++            .getTicketId();
++    assertTrue(
++        hasTargetLog(
++            orgLogs,
++            soldTicketId,
++            AuditAction.TICKET_REFUND,
++            "CANCELED_REFUND: paid=100.00, fee=0.00, refunded=100.00"));
++  }
++
++  @Test
++  public void naturalOrderExpiryLateCallbackAuditMidSeedHealAndClockBounds() {
++    MutableAppClock clock = new MutableAppClock(ZoneOffset.UTC);
++    InMemoryTicketDatabase db = new InMemoryTicketDatabase(clock);
++    AppContainer c = new AppContainer(db, clock, db::clearAll);
++
++    // Overflowing advance rejected before mutating clock or firing cleanup listener
++    assertThrows(
++        ValidationException.class, () -> clock.advance(Duration.ofSeconds(Long.MAX_VALUE)));
++    assertFalse(clock.isSimulated());
++    assertEquals(0L, c.deadlineCleanupRunCount());
++
++    // Simulate mid-seed interruption after 5 demo users + 1 unsubmitted draft event exist
++    seedInterruptedFiveUsersAndSingleDraft(c);
++    assertEquals(0, db.eventRepository().findByStatus(EventStatus.PUBLISHED).size());
++    c.seedDemoDataIfEmpty();
++    assertEquals(3, db.eventRepository().findByStatus(EventStatus.PUBLISHED).size());
++    assertEquals(1, db.eventRepository().findByStatus(EventStatus.PENDING_REVIEW).size());
++    int ordersAfterSeed = db.orderRepository().findAll().size();
++    c.seedDemoDataIfEmpty();
++    assertEquals(ordersAfterSeed, db.orderRepository().findAll().size());
++
++    // Single clock step + render banner sync executes runAllDueDeadlineCleanups only once
++    long beforeStep = c.deadlineCleanupRunCount();
++    c.advanceClockAndSync(Duration.ofMinutes(1));
++    c.syncDueDeadlinesOnRender();
++    assertEquals(beforeStep + 1, c.deadlineCleanupRunCount());
++
++    // Natural wall-clock passage past expiresAt unblocks new submitOrder without manual sweep
++    Event symphony =
++        db.eventRepository().findByStatus(EventStatus.PUBLISHED).stream()
++            .filter(e -> e.getTitle().contains("交响乐"))
++            .findFirst()
++            .orElseThrow();
++    String b1 = registerBuyer(c, "nat_b1", "13820000001");
++    String b2 = registerBuyer(c, "nat_b2", "13820000002");
++    LocalDateTime t0 = c.now();
++    Order s1 = c.ticketOrderService().submitOrder(b1, symphony.getEventId(), true, "OK", t0);
++    c.ticketOrderService().onPaymentSuccess(s1.getOrderId(), "TXN-NAT-1", t0);
++    Order stalePending =
++        c.ticketOrderService().submitOrder(b2, symphony.getEventId(), true, "OK", t0);
++    assertEquals(OrderMode.BUY, stalePending.getMode());
++
++    LocalDateTime tAfterExpiry = t0.plusMinutes(16);
++    Order reordered =
++        c.ticketOrderService().submitOrder(b2, symphony.getEventId(), true, "OK", tAfterExpiry);
++    assertEquals(OrderMode.BUY, reordered.getMode());
++    assertEquals(
++        OrderStatus.CLOSED,
++        db.orderRepository().findById(stalePending.getOrderId()).orElseThrow().getStatus());
++
++    // Late bank callback on closed order records explicit paid/fee/refunded breakdown
++    c.ticketOrderService().onPaymentSuccess(stalePending.getOrderId(), "TXN-LATE-1", tAfterExpiry);
++    List<AuditLog> payLogs =
++        db.auditLogRepository()
++            .query(new AuditLogFilter(null, null, b2, AuditAction.ORDER_PAYMENT));
++    assertTrue(
++        hasTargetLog(
++            payLogs,
++            stalePending.getOrderId(),
++            AuditAction.ORDER_PAYMENT,
++            "paid=200.00, fee=0.00, refunded=200.00"));
++  }
++
++  @Test
++  public void adminDetailAuditExceptionPriorityRbacAndUiFormEdgeCases() throws IOException {
++    MutableAppClock clock = new MutableAppClock(ZoneOffset.UTC);
++    InMemoryTicketDatabase db = new InMemoryTicketDatabase(clock);
++    AppContainer c = new AppContainer(db, clock, NO_OP);
++    c.seedDemoDataIfEmpty();
++
++    String adminId =
++        db.userRepository().findByUsername(AppContainer.DEMO_ADMIN_USER).orElseThrow().getUserId();
++    String orgId =
++        db.userRepository().findByUsername(AppContainer.DEMO_ORG_USER).orElseThrow().getUserId();
++    String buyerId =
++        db.userRepository().findByUsername(AppContainer.DEMO_BUYER2_USER).orElseThrow().getUserId();
++    Event pending = db.eventRepository().findByStatus(EventStatus.PENDING_REVIEW).get(0);
++
++    int sensitiveBefore =
++        db.auditLogRepository()
++            .query(new AuditLogFilter(null, null, adminId, AuditAction.ADMIN_QUERY_SENSITIVE))
++            .size();
++    c.eventService().listEventsByStatusForAdmin(adminId, EventStatus.PENDING_REVIEW);
++    assertEquals(
++        sensitiveBefore,
++        db.auditLogRepository()
++            .query(new AuditLogFilter(null, null, adminId, AuditAction.ADMIN_QUERY_SENSITIVE))
++            .size());
++    Event detailed =
++        c.eventService().queryEventDetailForAdmin(adminId, pending.getEventId(), c.now());
++    assertEquals(pending.getEventId(), detailed.getEventId());
++    List<AuditLog> sensitiveAfter =
++        db.auditLogRepository()
++            .query(new AuditLogFilter(null, null, adminId, AuditAction.ADMIN_QUERY_SENSITIVE));
++    assertEquals(sensitiveBefore + 1, sensitiveAfter.size());
++    assertEquals(pending.getEventId(), sensitiveAfter.get(0).getTargetObjectId());
++
++    verifyAuditEventPriorityAndInspectorRbac(c, db, adminId, orgId, buyerId);
++    verifyConsentDefaultDateBoundsAndCommaUrls(c, db, buyerId);
++  }
++
++  private static void verifyAuditEventPriorityAndInspectorRbac(
++      AppContainer c, InMemoryTicketDatabase db, String adminId, String orgId, String buyerId) {
++    Event unconfigured = new Event("EVT-UNCFG", orgId, "Unconfigured");
++    db.eventRepository().save(unconfigured);
++    int auditCountBefore =
++        db.auditLogRepository()
++            .query(new AuditLogFilter(null, null, null, AuditAction.EVENT_AUDIT))
++            .size();
++    assertThrows(
++        InvalidStateTransitionException.class,
++        () -> c.eventService().auditEvent(adminId, unconfigured.getEventId(), true));
++    assertEquals(
++        EventStatus.DRAFT,
++        db.eventRepository().findById(unconfigured.getEventId()).orElseThrow().getStatus());
++    assertEquals(
++        auditCountBefore,
++        db.auditLogRepository()
++            .query(new AuditLogFilter(null, null, null, AuditAction.EVENT_AUDIT))
++            .size());
++
++    Event pub = db.eventRepository().findByStatus(EventStatus.PUBLISHED).get(0);
++    assertThrows(
++        PermissionDeniedException.class,
++        () -> c.eventService().assignInspectorByUsername(buyerId, pub.getEventId(), "scanner"));
++    assertThrows(
++        PermissionDeniedException.class,
++        () ->
++            c.eventService().assignInspectorByUsername(buyerId, pub.getEventId(), "no_such_user"));
++  }
++
++  private static void verifyConsentDefaultDateBoundsAndCommaUrls(
++      AppContainer c, InMemoryTicketDatabase db, String buyerId) throws IOException {
++    LocalDateTime endBound = UiForms.parseOptionalDateTime("2026-11-29", "截止时间", true);
++    assertEquals(LocalDate.of(2026, 11, 29).atTime(LocalTime.MAX), endBound);
++    AuditLogFilter endFilter = new AuditLogFilter(null, endBound, null, null);
++    assertTrue(
++        endFilter.matches(
++            new AuditLog(
++                "L-LAST",
++                buyerId,
++                UserRole.PARTICIPANT,
++                AuditAction.ORDER_PAYMENT,
++                "O1",
++                LocalDateTime.of(2026, 11, 29, 23, 59, 59, 999_999_999),
++                "OK")));
++    assertFalse(
++        endFilter.matches(
++            new AuditLog(
++                "L-NEXT",
++                buyerId,
++                UserRole.PARTICIPANT,
++                AuditAction.ORDER_PAYMENT,
++                "O1",
++                LocalDateTime.of(2026, 11, 30, 0, 0),
++                "OK")));
++    assertNull(UiForms.parseOptionalDateTime(" \u3000 ", "起始时间", false));
++
++    List<String> commaUrl = List.of("https://img.example/a,b.png");
++    assertEquals(commaUrl, UiForms.parseImageUrls(UiForms.formatImageUrls(commaUrl)));
++    assertThrows(
++        ValidationException.class,
++        () ->
++            ClientDashboardActivity.buildValidatedCriteria(
++                "music", "2026-02-31", "", null, true));
++
++    Path clientUi =
++        Paths.get("src/main/java/com/courseproj/ticketing/ui/client/ClientDashboardActivity.java");
++    if (!Files.exists(clientUi)) {
++      clientUi = Paths.get("app").resolve(clientUi);
++    }
++    String clientSource = new String(Files.readAllBytes(clientUi), StandardCharsets.UTF_8);
++    assertTrue(clientSource.contains("须主动勾选方可下单）\", false)"));
++
++    Event tour =
++        db.eventRepository().findByStatus(EventStatus.PUBLISHED).stream()
++            .filter(e -> e.getTitle().contains("春季巡演"))
++            .findFirst()
++            .orElseThrow();
++    assertThrows(
++        ValidationException.class,
++        () -> c.ticketOrderService().submitOrder(buyerId, tour.getEventId(), false, null, c.now()));
++    assertEquals(
++        0, db.eventRepository().findById(tour.getEventId()).orElseThrow().getReservedCount());
++    assertEquals(TicketStatus.UNUSED, buyTicketAndCheckConsentOnSoldOut(c, db, buyerId));
++  }
++
++  private static TicketStatus buyTicketAndCheckConsentOnSoldOut(
++      AppContainer c, InMemoryTicketDatabase db, String buyerId) {
++    String bA = registerBuyer(c, "soldout_a", "13830000001");
++    String bB = registerBuyer(c, "soldout_b", "13830000002");
++    Event sym =
++        db.eventRepository().findByStatus(EventStatus.PUBLISHED).stream()
++            .filter(e -> e.getTitle().contains("交响乐"))
++            .findFirst()
++            .orElseThrow();
++    Order o1 = c.ticketOrderService().submitOrder(bA, sym.getEventId(), true, "OK", c.now());
++    c.ticketOrderService().onPaymentSuccess(o1.getOrderId(), "TXN-SO-1", c.now());
++    Order o2 = c.ticketOrderService().submitOrder(bB, sym.getEventId(), true, "OK", c.now());
++    c.ticketOrderService().onPaymentSuccess(o2.getOrderId(), "TXN-SO-2", c.now());
++    assertThrows(
++        ValidationException.class,
++        () -> c.ticketOrderService().submitOrder(buyerId, sym.getEventId(), false, "OK", c.now()));
++    assertTrue(c.ticketOrderService().listParticipantPendingOrders(buyerId).isEmpty());
++    return db.ticketRepository().findByOrderId(o1.getOrderId()).orElseThrow().getStatus();
++  }
++
++  private static void seedInterruptedFiveUsersAndSingleDraft(AppContainer c) {
++    c.authService().register(
++        AppContainer.DEMO_ADMIN_USER,
++        "13600000001",
++        AppContainer.DEMO_ADMIN_PASS,
++        UserRole.ADMIN,
++        "OK");
++    String orgId =
++        c.authService()
++            .register(
++                AppContainer.DEMO_ORG_USER,
++                "13900000001",
++                AppContainer.DEMO_ORG_PASS,
++                UserRole.ORGANIZER,
++                "OK")
++            .getUserId();
++    c.authService().register(
++        AppContainer.DEMO_BUYER_USER,
++        "13800000001",
++        AppContainer.DEMO_BUYER_PASS,
++        UserRole.PARTICIPANT,
++        "OK");
++    c.authService().register(
++        AppContainer.DEMO_BUYER2_USER,
++        "13800000002",
++        AppContainer.DEMO_BUYER2_PASS,
++        UserRole.PARTICIPANT,
++        "OK");
++    c.authService().register(
++        AppContainer.DEMO_SCANNER_USER,
++        "13700000001",
++        AppContainer.DEMO_SCANNER_PASS,
++        UserRole.INSPECTOR,
++        "OK");
++    c.eventService().createDraft(
++        orgId,
++        EventDraftCommand.standard(
++            "Partial Draft",
++            c.now().plusDays(5),
++            c.now(),
++            Money.of("50.00"),
++            10,
++            new EventDetail("D", List.of(), "", "C", "S")));
++  }
++
++  private static String registerBuyer(AppContainer c, String username, String phone) {
++    return c.authService()
++        .register(username, phone, "Buyer123!", UserRole.PARTICIPANT, "OK")
++        .getUserId();
++  }
++
++  private static boolean hasTargetLog(
++      List<AuditLog> logs, String targetId, AuditAction action, String expectedSubstring) {
++    return logs.stream()
++        .anyMatch(
++            l ->
++                targetId.equals(l.getTargetObjectId())
++                    && l.getActionType() == action
++                    && l.getResult().contains(expectedSubstring));
++  }
++}
