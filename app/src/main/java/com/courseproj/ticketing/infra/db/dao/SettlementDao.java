@@ -6,9 +6,11 @@ import androidx.room.OnConflictStrategy;
 import androidx.room.Query;
 import com.courseproj.ticketing.infra.db.entity.EventSettlementEntity;
 import com.courseproj.ticketing.infra.db.entity.PlatformRuleEntity;
+import com.courseproj.ticketing.infra.db.entity.RuntimeStateEntity;
 
 /**
- * Room DAO for active platform rules and immutable per-event financial settlement statements.
+ * Room DAO for active platform rules, immutable per-event financial settlement statements, and
+ * standalone runtime state entries.
  */
 @Dao
 public interface SettlementDao {
@@ -26,4 +28,10 @@ public interface SettlementDao {
 
   @Query("SELECT * FROM event_settlements WHERE event_id = :eventId LIMIT 1")
   EventSettlementEntity findSettlementByEventId(String eventId);
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  void upsertRuntimeState(RuntimeStateEntity entity);
+
+  @Query("SELECT state_value FROM runtime_state WHERE state_key = :stateKey LIMIT 1")
+  String findRuntimeValue(String stateKey);
 }

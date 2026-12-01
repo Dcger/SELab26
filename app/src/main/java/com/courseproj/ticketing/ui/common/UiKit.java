@@ -319,7 +319,7 @@ public final class UiKit {
    */
   public static void addClockBanner(Activity activity, LinearLayout parent, Runnable onChanged) {
     AppContainer c = container(activity);
-    c.syncDueDeadlines();
+    c.syncDueDeadlinesOnRender();
     LinearLayout box = card(activity);
     String mode = c.clock().isSimulated() ? " [模拟推进中]" : " [系统时间]";
     box.addView(body(activity, "业务时钟: " + formatTime(c.now()) + mode));

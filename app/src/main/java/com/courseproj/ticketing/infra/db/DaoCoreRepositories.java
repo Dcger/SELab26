@@ -6,18 +6,22 @@ import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 import com.courseproj.ticketing.dto.EventSearchCriteria;
 import com.courseproj.ticketing.infra.db.dao.EventDao;
 import com.courseproj.ticketing.infra.db.dao.OrderDao;
+import com.courseproj.ticketing.infra.db.dao.SettlementDao;
 import com.courseproj.ticketing.infra.db.dao.TicketDao;
 import com.courseproj.ticketing.infra.db.dao.UserDao;
 import com.courseproj.ticketing.infra.db.entity.EventEntity;
 import com.courseproj.ticketing.infra.db.entity.OrderEntity;
+import com.courseproj.ticketing.infra.db.entity.PlatformRuleEntity;
 import com.courseproj.ticketing.infra.db.entity.TicketEntity;
 import com.courseproj.ticketing.infra.db.entity.UserEntity;
+import com.courseproj.ticketing.model.DomainConstants;
 import com.courseproj.ticketing.model.Event;
 import com.courseproj.ticketing.model.EventStatus;
 import com.courseproj.ticketing.model.Inspector;
 import com.courseproj.ticketing.model.Order;
 import com.courseproj.ticketing.model.OrderStatus;
 import com.courseproj.ticketing.model.Organizer;
+import com.courseproj.ticketing.model.PlatformRule;
 import com.courseproj.ticketing.model.Ticket;
 import com.courseproj.ticketing.model.UserAccount;
 import com.courseproj.ticketing.repository.EventRepository;
@@ -131,6 +135,7 @@ final class DaoCoreRepositories {
     private final TransactionManager txManager;
     private final UserDao userDao;
     private final EventDao eventDao;
+    private final SettlementDao settlementDao;
     private final Clock clock;
 
     DaoEventRepository(
@@ -138,11 +143,13 @@ final class DaoCoreRepositories {
         TransactionManager txManager,
         UserDao userDao,
         EventDao eventDao,
+        SettlementDao settlementDao,
         Clock clock) {
       this.lock = lock;
       this.txManager = txManager;
       this.userDao = userDao;
       this.eventDao = eventDao;
+      this.settlementDao = settlementDao;
       this.clock = clock;
     }
 
@@ -153,7 +160,14 @@ final class DaoCoreRepositories {
           () -> {
             UserEntity organizer = userDao.findById(candidate.organizerId);
             EventEntity existing = eventDao.findById(candidate.eventId);
-            PersistenceIntegrityValidator.validateEventUpsert(candidate, organizer, existing);
+            PlatformRuleEntity ruleRow =
+                settlementDao.findRuleBySlot(PlatformRuleEntity.ACTIVE_RULE_SLOT);
+            PlatformRule activeRule =
+                ruleRow == null
+                    ? PlatformRule.defaultRule(DomainConstants.DEFAULT_RULE_BOOTSTRAP_TIME)
+                    : EntityMappers.toDomain(ruleRow);
+            PersistenceIntegrityValidator.validateEventUpsert(
+                candidate, organizer, existing, activeRule);
             if (existing == null) {
               eventDao.insert(candidate);
             } else {
@@ -208,18 +222,21 @@ final class DaoCoreRepositories {
     private final UserDao userDao;
     private final EventDao eventDao;
     private final OrderDao orderDao;
+    private final TicketDao ticketDao;
 
     DaoOrderRepository(
         ReentrantLock lock,
         TransactionManager txManager,
         UserDao userDao,
         EventDao eventDao,
-        OrderDao orderDao) {
+        OrderDao orderDao,
+        TicketDao ticketDao) {
       this.lock = lock;
       this.txManager = txManager;
       this.userDao = userDao;
       this.eventDao = eventDao;
       this.orderDao = orderDao;
+      this.ticketDao = ticketDao;
     }
 
     @Override
@@ -235,8 +252,9 @@ final class DaoCoreRepositories {
                     candidate.userId, candidate.eventId, OrderStatus.PENDING.name());
             String txnId = candidate.transactionId;
             OrderEntity existingByTxn = txnId == null ? null : orderDao.findByTransactionId(txnId);
+            TicketEntity existingTicket = ticketDao.findByOrderId(candidate.orderId);
             PersistenceIntegrityValidator.validateOrderUpsert(
-                candidate, buyer, event, existing, activePending, existingByTxn);
+                candidate, buyer, event, existing, activePending, existingByTxn, existingTicket);
             if (existing == null) {
               orderDao.insert(candidate);
             } else {

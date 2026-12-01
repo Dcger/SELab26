@@ -1,5 +1,7 @@
 package com.courseproj.ticketing.ui.common;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
+
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
@@ -24,9 +26,11 @@ import com.courseproj.ticketing.model.EventDetail;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.format.ResolverStyle;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -195,6 +199,35 @@ public final class UiForms {
     }
   }
 
+  public static EditText multilineInput(Context ctx, String hint, String initial) {
+    EditText et = UiKit.input(ctx, hint, initial);
+    et.setSingleLine(false);
+    et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+    et.setMinLines(2);
+    return et;
+  }
+
+  /** Formats image URLs one per line so URLs containing commas round-trip losslessly. */
+  public static String formatImageUrls(List<String> urls) {
+    return urls == null || urls.isEmpty() ? "" : String.join("\n", urls);
+  }
+
+  /** Parses newline-separated image URLs while preserving commas inside individual URLs. */
+  public static List<String> parseImageUrls(String rawInput) {
+    String raw = optionalTrimmed(rawInput);
+    if (raw.isEmpty()) {
+      return List.of();
+    }
+    List<String> out = new ArrayList<>();
+    for (String line : raw.split("\\R")) {
+      String cleaned = optionalTrimmed(line);
+      if (!cleaned.isEmpty()) {
+        out.add(cleaned);
+      }
+    }
+    return List.copyOf(out);
+  }
+
   /** Formats a timestamp without truncating non-zero seconds or nanoseconds on edit round-trips. */
   public static String formatEditableDateTime(LocalDateTime time) {
     if (time == null) {
@@ -211,7 +244,7 @@ public final class UiForms {
 
   /** Parses a required timestamp formatted as {@code yyyy-MM-dd HH:mm[:ss[.SSSSSSSSS]]}. */
   public static LocalDateTime parseRequiredDateTime(String rawInput, String fieldLabel) {
-    String raw = rawInput == null ? "" : rawInput.trim();
+    String raw = optionalTrimmed(rawInput);
     if (raw.isEmpty()) {
       throw new ValidationException(fieldLabel + " 不能为空");
     }
@@ -219,7 +252,7 @@ public final class UiForms {
       if (raw.contains("T")) {
         return LocalDateTime.parse(raw);
       }
-      if (raw.length() == 16) {
+      if (raw.length() == 16 && raw.charAt(10) == ' ') {
         return LocalDateTime.parse(raw, MINUTE_FMT);
       }
       if (raw.length() == 19 && raw.charAt(10) == ' ') {
@@ -238,14 +271,14 @@ public final class UiForms {
 
   public static LocalDateTime parseOptionalDateTime(
       String rawInput, String fieldLabel, boolean endOfDayWhenDateOnly) {
-    String raw = rawInput == null ? "" : rawInput.trim();
+    String raw = optionalTrimmed(rawInput);
     if (raw.isEmpty()) {
       return null;
     }
     if (raw.length() == 10) {
       try {
         LocalDate d = LocalDate.parse(raw);
-        return endOfDayWhenDateOnly ? d.atTime(23, 59, 59) : d.atStartOfDay();
+        return endOfDayWhenDateOnly ? d.atTime(LocalTime.MAX) : d.atStartOfDay();
       } catch (DateTimeParseException ex) {
         throw new ValidationException(fieldLabel + " 日期格式错误（请填 yyyy-MM-dd）: " + raw);
       }

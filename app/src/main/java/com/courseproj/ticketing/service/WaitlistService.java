@@ -12,11 +12,13 @@ import com.courseproj.ticketing.model.AuditLog;
 import com.courseproj.ticketing.model.DomainConstants;
 import com.courseproj.ticketing.model.Event;
 import com.courseproj.ticketing.model.EventStatus;
+import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.Order;
 import com.courseproj.ticketing.model.OrderMode;
 import com.courseproj.ticketing.model.OrderStatus;
 import com.courseproj.ticketing.model.Ticket;
 import com.courseproj.ticketing.model.TicketStatus;
+import com.courseproj.ticketing.model.UserAccount;
 import com.courseproj.ticketing.model.UserRole;
 import com.courseproj.ticketing.model.WaitlistEntry;
 import com.courseproj.ticketing.model.WaitlistStatus;
@@ -31,6 +33,8 @@ import java.util.function.Supplier;
 
 /** Prepaid FIFO admission, promotion and full original-route refunds. */
 public class WaitlistService {
+  private static final String SYSTEM_OPERATOR_ID = "SYSTEM";
+
   private final TicketDatabase db;
   private final PaymentGateway payments;
 
@@ -112,8 +116,17 @@ public class WaitlistService {
           || !event.isCheckInClosed(now))) {
         throw new RuleViolationException("Waitlist refund deadline has not been reached");
       }
-      return refundQueue(eventId, WaitlistStatus.REFUNDED_UNFILLED, now);
+      return refundQueue(
+          eventId,
+          WaitlistStatus.REFUNDED_UNFILLED,
+          SYSTEM_OPERATOR_ID,
+          UserRole.ADMIN,
+          now);
     });
+  }
+
+  static String formatRefundAudit(String prefix, Money paid, Money fee, Money refunded) {
+    return prefix + ": paid=" + paid + ", fee=" + fee + ", refunded=" + refunded;
   }
 
   <T> T withEscrow(Supplier<T> action) {
@@ -148,7 +161,12 @@ public class WaitlistService {
     }
   }
 
-  private int refundQueue(String eventId, WaitlistStatus target, LocalDateTime now) {
+  private int refundQueue(
+      String eventId,
+      WaitlistStatus target,
+      String operatorId,
+      UserRole operatorRole,
+      LocalDateTime now) {
     var queue = db.waitlistRepository().findActiveQueueByEventOrdered(eventId);
     for (WaitlistEntry entry : queue) {
       Ticket ticket = db.ticketRepository().findByOrderId(entry.getOrderId())
@@ -157,45 +175,46 @@ public class WaitlistService {
           ? TicketStatus.REFUNDED : TicketStatus.WAITLIST_REFUNDED);
       entry.transitTo(target);
       db.waitlistRepository().save(entry);
-      appendWaitlistAudit(
-          entry.getUserId(),
+      appendAudit(
+          operatorId,
+          operatorRole,
+          AuditAction.WAITLIST_PROCESS,
           entry.getOrderId(),
           now,
-          target.name()
-              + ": paid="
-              + ticket.getPaidAmount()
-              + ", fee=0.00, refunded="
-              + ticket.getRefundedAmount());
+          formatRefundAudit(
+              target.name(), ticket.getPaidAmount(), Money.ZERO, ticket.getRefundedAmount()));
     }
     return queue.size();
   }
 
   // Caller holds the combined escrow/database transaction and has saved the cancellation snapshot.
-  void refundCanceledEvent(Event event, LocalDateTime now) {
+  void refundCanceledEvent(UserAccount operator, Event event, LocalDateTime now) {
     String id = event.getEventId();
-    refundQueue(id, WaitlistStatus.CANCELED_REFUNDED, now);
+    String opId = operator.getUserId();
+    UserRole opRole = operator.getRole();
+    refundQueue(id, WaitlistStatus.CANCELED_REFUNDED, opId, opRole, now);
     for (Ticket ticket : db.ticketRepository().findByEventId(id)) {
       if (ticket.getStatus() == TicketStatus.UNUSED) {
         refund(ticket, TicketStatus.REFUNDED);
         event.releaseOneSoldSeat();
-        db.auditLogRepository().append(new AuditLog(
-            DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
-            ticket.getUserId(),
-            UserRole.PARTICIPANT,
+        appendAudit(
+            opId,
+            opRole,
             AuditAction.TICKET_REFUND,
             ticket.getTicketId(),
             now,
-            "CANCELED_REFUND: paid="
-                + ticket.getPaidAmount()
-                + ", fee=0.00, refunded="
-                + ticket.getRefundedAmount()));
+            formatRefundAudit(
+                "CANCELED_REFUND",
+                ticket.getPaidAmount(),
+                Money.ZERO,
+                ticket.getRefundedAmount()));
       } else if (ticket.getStatus() == TicketStatus.CHECKED_IN
           || ticket.getStatus() == TicketStatus.EXPIRED) {
         throw new RuleViolationException("Cannot cancel an event with used or expired tickets");
       }
     }
     for (Order pending : db.orderRepository().findByEventAndStatus(id, OrderStatus.PENDING)) {
-      closeOrRefundPendingOnCancel(pending, event);
+      closeOrRefundPendingOnCancel(pending, event, opId, opRole, now);
     }
     if (event.getSoldCount() != 0 || event.getReservedCount() != 0
         || !db.orderRepository().findByEventAndStatus(id, OrderStatus.PAID).isEmpty()) {
@@ -204,21 +223,31 @@ public class WaitlistService {
     db.eventRepository().save(event);
   }
 
-  private void closeOrRefundPendingOnCancel(Order pending, Event event) {
+  private void closeOrRefundPendingOnCancel(
+      Order pending, Event event, String opId, UserRole opRole, LocalDateTime now) {
     boolean closedSession = payments.closePayment(pending.getOrderId());
     if (closedSession) {
       pending.markClosed();
       db.orderRepository().save(pending);
+      appendAudit(opId, opRole, AuditAction.ORDER_CLOSE, pending.getOrderId(), now, "CLOSED");
     } else {
       String capturedTxn = payments.capturedTransactionId(pending.getOrderId())
           .orElseThrow(() -> new RuleViolationException("Cannot close pending payment"));
       pending.markClosed();
       db.orderRepository().save(pending);
+      appendAudit(opId, opRole, AuditAction.ORDER_CLOSE, pending.getOrderId(), now, "CLOSED");
       pending.markRefunded(capturedTxn);
       if (!payments.refund(pending.getOrderId(), pending.getAmount())) {
         throw new RuleViolationException("Escrow rejected full refund for captured pending order");
       }
       db.orderRepository().save(pending);
+      appendAudit(
+          opId,
+          opRole,
+          AuditAction.ORDER_PAYMENT,
+          pending.getOrderId(),
+          now,
+          formatRefundAudit("REFUNDED", pending.getAmount(), Money.ZERO, pending.getAmount()));
     }
     if (pending.getMode() == OrderMode.BUY) {
       event.releaseOneReservedSeat();
@@ -238,8 +267,23 @@ public class WaitlistService {
 
   private void appendWaitlistAudit(
       String userId, String orderId, LocalDateTime now, String summary) {
-    db.auditLogRepository().append(new AuditLog(DomainConstants.AUDIT_LOG_ID_PREFIX
-        + UUID.randomUUID(), userId, UserRole.PARTICIPANT, AuditAction.WAITLIST_PROCESS,
-        orderId, now, summary));
+    appendAudit(userId, UserRole.PARTICIPANT, AuditAction.WAITLIST_PROCESS, orderId, now, summary);
+  }
+
+  private void appendAudit(
+      String opId,
+      UserRole opRole,
+      AuditAction action,
+      String targetId,
+      LocalDateTime now,
+      String summary) {
+    db.auditLogRepository().append(new AuditLog(
+        DomainConstants.AUDIT_LOG_ID_PREFIX + UUID.randomUUID(),
+        opId,
+        opRole,
+        action,
+        targetId,
+        now,
+        summary));
   }
 }

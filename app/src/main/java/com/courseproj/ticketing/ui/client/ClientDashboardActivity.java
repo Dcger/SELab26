@@ -107,27 +107,53 @@ public class ClientDashboardActivity extends AppCompatActivity {
             this,
             "按条件搜索 / 刷新",
             v -> {
-              searchKeyword = UiKit.textOf(kwEt);
-              startFromText = UiKit.textOf(fromEt);
-              startToText = UiKit.textOf(toEt);
-              selectedStatusIndex = statusSpinner.getSelectedItemPosition();
-              includeUpcoming = upcomingCb.isChecked();
-              refresh();
+              try {
+                String kw = UiKit.textOf(kwEt);
+                String fromRaw = UiKit.textOf(fromEt);
+                String toRaw = UiKit.textOf(toEt);
+                int statusIdx = statusSpinner.getSelectedItemPosition();
+                boolean upcoming = upcomingCb.isChecked();
+                buildValidatedCriteria(
+                    kw, fromRaw, toRaw, mapStatusIndex(statusIdx), upcoming);
+                searchKeyword = kw;
+                startFromText = fromRaw;
+                startToText = toRaw;
+                selectedStatusIndex = statusIdx;
+                includeUpcoming = upcoming;
+                refresh();
+              } catch (RuntimeException ex) {
+                UiKit.alert(this, "筛选条件错误", ex.getMessage());
+              }
             }));
     root.addView(searchCard);
   }
 
-  private RemainingStatus selectedRemainingFilter() {
-    if (selectedStatusIndex == 1) {
+  public static EventSearchCriteria buildValidatedCriteria(
+      String keyword,
+      String fromRaw,
+      String toRaw,
+      RemainingStatus statusFilter,
+      boolean includeUpcoming) {
+    LocalDateTime from = UiForms.parseOptionalDateTime(fromRaw, "开演起始时间", false);
+    LocalDateTime to = UiForms.parseOptionalDateTime(toRaw, "开演截止时间", true);
+    return new EventSearchCriteria(keyword, from, to, statusFilter, includeUpcoming);
+  }
+
+  private static RemainingStatus mapStatusIndex(int index) {
+    if (index == 1) {
       return RemainingStatus.AMPLE;
     }
-    if (selectedStatusIndex == 2) {
+    if (index == 2) {
       return RemainingStatus.TIGHT;
     }
-    if (selectedStatusIndex == 3) {
+    if (index == 3) {
       return RemainingStatus.SOLD_OUT;
     }
     return null;
+  }
+
+  private RemainingStatus selectedRemainingFilter() {
+    return mapStatusIndex(selectedStatusIndex);
   }
 
   private void renderPublishedEvents(AppContainer c) {
@@ -169,12 +195,14 @@ public class ClientDashboardActivity extends AppCompatActivity {
 
   private List<ParticipantEventView> queryPublishedSafely(AppContainer c) {
     try {
-      LocalDateTime from = UiForms.parseOptionalDateTime(startFromText, "开演起始时间", false);
-      LocalDateTime to = UiForms.parseOptionalDateTime(startToText, "开演截止时间", true);
       return c.eventService()
           .searchEventsForParticipant(
-              new EventSearchCriteria(
-                  searchKeyword, from, to, selectedRemainingFilter(), includeUpcoming));
+              buildValidatedCriteria(
+                  searchKeyword,
+                  startFromText,
+                  startToText,
+                  selectedRemainingFilter(),
+                  includeUpcoming));
     } catch (RuntimeException ex) {
       UiKit.alert(this, "筛选条件错误", ex.getMessage());
       return Collections.emptyList();
@@ -321,7 +349,8 @@ public class ClientDashboardActivity extends AppCompatActivity {
                 + ev.getDisplayedCancelPenaltyRate()
                 + "\n知情同意书："
                 + ev.getDetail().getInformedConsentText()));
-    CheckBox consentCb = UiForms.checkBox(this, "我已阅读并同意以上条款（不勾选可测拦截）", true);
+    CheckBox consentCb =
+        UiForms.checkBox(this, "我已阅读并同意以上条款（须主动勾选方可下单）", false);
     box.addView(consentCb);
 
     EditText tokenEt = UiKit.input(this, "填 INVALID/TIMEOUT 可测拦截", "PASS-EVENT");

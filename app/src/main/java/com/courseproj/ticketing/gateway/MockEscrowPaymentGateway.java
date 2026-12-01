@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 /**
@@ -131,6 +132,12 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
   private final Map<String, EscrowSessionSnapshot> sessions = new LinkedHashMap<>();
   private final Map<String, String> orderIdByTransactionId = new LinkedHashMap<>();
   private Money escrowBalance = Money.ZERO;
+  private volatile BiConsumer<String, String> capturedPaymentObserver;
+
+  /** Registers an optional persistence listener notified when bank capture succeeds. */
+  public void setCapturedPaymentObserver(BiConsumer<String, String> observer) {
+    this.capturedPaymentObserver = observer;
+  }
 
   @Override
   public <T> T executeAtomically(Supplier<T> action) {
@@ -239,6 +246,10 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
               cleanTxnId,
               Money.ZERO));
       escrowBalance = updatedBalance;
+      BiConsumer<String, String> observer = capturedPaymentObserver;
+      if (observer != null) {
+        observer.accept(cleanOrderId, cleanTxnId);
+      }
       return true;
     } finally {
       lock.unlock();
@@ -398,6 +409,17 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
    * @param order persisted order record
    */
   public void rehydrateOrderSession(Order order) {
+    rehydrateOrderSession(order, null);
+  }
+
+  /**
+   * Rehydrates an escrow session from a persisted {@link Order} and any bank-captured transaction
+   * reference recorded before business callback completion.
+   *
+   * @param order persisted order record
+   * @param capturedPendingTxn bank-captured transaction ID for a still-PENDING order, or null
+   */
+  public void rehydrateOrderSession(Order order, String capturedPendingTxn) {
     requireNonNull(order, "order");
     lock.lock();
     try {
@@ -405,8 +427,13 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
       if (sessions.containsKey(orderId)) {
         return;
       }
-      EscrowSessionStatus status = mapOrderStatus(order.getStatus());
-      String txn = order.getTransactionId();
+      boolean bankCapturedPending =
+          order.getStatus() == OrderStatus.PENDING
+              && capturedPendingTxn != null
+              && !capturedPendingTxn.isEmpty();
+      EscrowSessionStatus status =
+          bankCapturedPending ? EscrowSessionStatus.PAID : mapOrderStatus(order.getStatus());
+      String txn = bankCapturedPending ? capturedPendingTxn : order.getTransactionId();
       Money refunded =
           status == EscrowSessionStatus.REFUNDED ? order.getRefundedAmount() : Money.ZERO;
       if (status == EscrowSessionStatus.PAID) {

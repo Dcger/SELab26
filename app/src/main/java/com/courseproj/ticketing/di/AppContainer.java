@@ -13,6 +13,7 @@ import com.courseproj.ticketing.model.EventStatus;
 import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.Order;
 import com.courseproj.ticketing.model.PlatformRule;
+import com.courseproj.ticketing.model.TicketStatus;
 import com.courseproj.ticketing.model.UserAccount;
 import com.courseproj.ticketing.model.UserRole;
 import com.courseproj.ticketing.service.AuthService;
@@ -42,6 +43,9 @@ public class AppContainer {
   public static final String DEMO_BUYER2_PASS = "Buyer123!";
   public static final String DEMO_SCANNER_USER = "scanner";
   public static final String DEMO_SCANNER_PASS = "Scan123!";
+  private static final String STATE_CLOCK_OFFSET = "clock_offset";
+  private static final String STATE_DEMO_SEED_DONE = "demo_seed_complete";
+  private static final String STATE_CAPTURED_PREFIX = "escrow_captured:";
 
   private final TicketDatabase db;
   private final MockThirdPartyAuthGateway authGateway;
@@ -57,6 +61,8 @@ public class AppContainer {
   private final CheckInService checkInService;
   private final CommentService commentService;
   private volatile String lastNonZeroSyncNotice = "";
+  private volatile boolean skipNextRenderSync;
+  private volatile long deadlineCleanupRunCount;
 
   public AppContainer(Context context) {
     this(createRoomBundle(context, new MutableAppClock()));
@@ -90,16 +96,23 @@ public class AppContainer {
     this.checkInService = new CheckInService(db, authService);
     this.commentService = new CommentService(db, authService);
     rehydrateEscrowGateway();
+    paymentGateway.setCapturedPaymentObserver(
+        (orderId, txnId) -> db.putRuntimeValue(STATE_CAPTURED_PREFIX + orderId, txnId));
+    db.findRuntimeValue(STATE_CLOCK_OFFSET)
+        .ifPresent(raw -> this.clock.restoreOffset(Duration.parse(raw)));
+    this.clock.setOffsetSaver(next -> db.putRuntimeValue(STATE_CLOCK_OFFSET, next.toString()));
     this.clock.setOnAdvanceListener(() -> runAllDueDeadlineCleanups(this.clock.now()));
   }
 
   /**
-   * Restores in-memory escrow sessions and retained refund-fee balances from all persisted orders
-   * in a single pass so refunds, cancellations, and sweeps remain exact across process restarts.
+   * Restores in-memory escrow sessions, bank-captured pending transactions, and retained
+   * refund-fee balances from all persisted orders across process restarts.
    */
   public final void rehydrateEscrowGateway() {
     for (Order order : db.orderRepository().findAll()) {
-      paymentGateway.rehydrateOrderSession(order);
+      String capturedTxn =
+          db.findRuntimeValue(STATE_CAPTURED_PREFIX + order.getOrderId()).orElse(null);
+      paymentGateway.rehydrateOrderSession(order, capturedTxn);
     }
   }
 
@@ -125,48 +138,77 @@ public class AppContainer {
       syncDueDeadlines();
       return;
     }
-    if (db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()) {
+    if (hasAnyDemoUser()) {
       if (clearStorageAction != null) {
         clearStorageAction.run();
       }
       paymentGateway.clearAllSessions();
+      clock.resetToSystemTime();
     }
-    LocalDateTime now = clock.now();
-    UserAccount admin =
-        authService.register(
-            DEMO_ADMIN_USER, "13600000001", DEMO_ADMIN_PASS, UserRole.ADMIN, "PASS-ADMIN");
-    UserAccount org =
-        authService.register(
-            DEMO_ORG_USER, "13900000001", DEMO_ORG_PASS, UserRole.ORGANIZER, "PASS-ORG");
-    UserAccount buyer =
-        authService.register(
-            DEMO_BUYER_USER, "13800000001", DEMO_BUYER_PASS, UserRole.PARTICIPANT, "PASS-BUYER1");
-    authService.register(
-        DEMO_BUYER2_USER, "13800000002", DEMO_BUYER2_PASS, UserRole.PARTICIPANT, "PASS-BUYER2");
-    UserAccount scanner =
-        authService.register(
-            DEMO_SCANNER_USER, "13700000001", DEMO_SCANNER_PASS, UserRole.INSPECTOR, "PASS-SCAN");
+    paymentGateway.executeAtomically(
+        () -> {
+          db.transactionManager()
+              .runInTransaction(
+                  () -> {
+                    LocalDateTime now = clock.now();
+                    UserAccount admin =
+                        authService.register(
+                            DEMO_ADMIN_USER,
+                            "13600000001",
+                            DEMO_ADMIN_PASS,
+                            UserRole.ADMIN,
+                            "PASS-ADMIN");
+                    UserAccount org =
+                        authService.register(
+                            DEMO_ORG_USER,
+                            "13900000001",
+                            DEMO_ORG_PASS,
+                            UserRole.ORGANIZER,
+                            "PASS-ORG");
+                    UserAccount buyer =
+                        authService.register(
+                            DEMO_BUYER_USER,
+                            "13800000001",
+                            DEMO_BUYER_PASS,
+                            UserRole.PARTICIPANT,
+                            "PASS-BUYER1");
+                    authService.register(
+                        DEMO_BUYER2_USER,
+                        "13800000002",
+                        DEMO_BUYER2_PASS,
+                        UserRole.PARTICIPANT,
+                        "PASS-BUYER2");
+                    UserAccount scanner =
+                        authService.register(
+                            DEMO_SCANNER_USER,
+                            "13700000001",
+                            DEMO_SCANNER_PASS,
+                            UserRole.INSPECTOR,
+                            "PASS-SCAN");
+                    settlementService.configureRules(
+                        admin.getUserId(), PlatformRule.defaultRule(now));
+                    seedSampleEvents(admin, org, buyer, scanner, now);
+                    db.putRuntimeValue(STATE_DEMO_SEED_DONE, "true");
+                  });
+          return null;
+        });
+  }
 
-    settlementService.configureRules(admin.getUserId(), PlatformRule.defaultRule(now));
-    seedSampleEvents(admin, org, buyer, scanner, now);
+  private boolean hasAnyDemoUser() {
+    return db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()
+        || db.userRepository().findByUsername(DEMO_ORG_USER).isPresent()
+        || db.userRepository().findByUsername(DEMO_BUYER_USER).isPresent()
+        || db.userRepository().findByUsername(DEMO_BUYER2_USER).isPresent()
+        || db.userRepository().findByUsername(DEMO_SCANNER_USER).isPresent();
   }
 
   private boolean isDemoSeedComplete() {
-    boolean allUsersPresent =
-        db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()
-            && db.userRepository().findByUsername(DEMO_ORG_USER).isPresent()
-            && db.userRepository().findByUsername(DEMO_BUYER_USER).isPresent()
-            && db.userRepository().findByUsername(DEMO_BUYER2_USER).isPresent()
-            && db.userRepository().findByUsername(DEMO_SCANNER_USER).isPresent();
-    if (!allUsersPresent) {
-      return false;
-    }
-    for (EventStatus status : EventStatus.values()) {
-      if (!db.eventRepository().findByStatus(status).isEmpty()) {
-        return true;
-      }
-    }
-    return false;
+    return "true".equals(db.findRuntimeValue(STATE_DEMO_SEED_DONE).orElse(""))
+        && db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()
+        && db.userRepository().findByUsername(DEMO_ORG_USER).isPresent()
+        && db.userRepository().findByUsername(DEMO_BUYER_USER).isPresent()
+        && db.userRepository().findByUsername(DEMO_BUYER2_USER).isPresent()
+        && db.userRepository().findByUsername(DEMO_SCANNER_USER).isPresent();
   }
 
   private void seedSampleEvents(
@@ -294,7 +336,11 @@ public class AppContainer {
    * business clock advances or screens synchronize.
    */
   public String runAllDueDeadlineCleanups(LocalDateTime atTime) {
-    int closedOrders = ticketOrderService.sweepExpiredOrders(atTime);
+    deadlineCleanupRunCount++;
+    int closedOrders =
+        db.orderRepository().findExpiredPendingOrders(atTime).isEmpty()
+            ? 0
+            : ticketOrderService.sweepExpiredOrders(atTime);
     int refundedWaitlist = 0;
     int expiredTickets = 0;
     int finishedEvents = 0;
@@ -307,8 +353,12 @@ public class AppContainer {
       }
     }
     for (Event ev : alreadyFinished) {
-      refundedWaitlist += waitlistService.refundUnfilledWaitlist(ev.getEventId(), atTime);
-      expiredTickets += checkInService.expireUncheckedTickets(ev.getEventId(), atTime);
+      if (!db.waitlistRepository().findActiveQueueByEventOrdered(ev.getEventId()).isEmpty()) {
+        refundedWaitlist += waitlistService.refundUnfilledWaitlist(ev.getEventId(), atTime);
+      }
+      if (ev.isCheckInClosed(atTime) && hasUnusedTicket(ev.getEventId())) {
+        expiredTickets += checkInService.expireUncheckedTickets(ev.getEventId(), atTime);
+      }
     }
     String summary =
         "已完结到期场次: "
@@ -324,8 +374,23 @@ public class AppContainer {
     return summary;
   }
 
+  private boolean hasUnusedTicket(String eventId) {
+    return db.ticketRepository().findByEventId(eventId).stream()
+        .anyMatch(t -> t.getStatus() == TicketStatus.UNUSED);
+  }
+
   /** Synchronizes expired pending orders and due event deadlines against current clock time. */
   public String syncDueDeadlines() {
+    skipNextRenderSync = false;
+    return runAllDueDeadlineCleanups(clock.now());
+  }
+
+  /** Synchronizes due deadlines on UI render while skipping duplicate pass right after advance. */
+  public String syncDueDeadlinesOnRender() {
+    if (skipNextRenderSync) {
+      skipNextRenderSync = false;
+      return "";
+    }
     return runAllDueDeadlineCleanups(clock.now());
   }
 
@@ -333,7 +398,15 @@ public class AppContainer {
   public String advanceClockAndSync(Duration delta) {
     lastNonZeroSyncNotice = "";
     clock.advance(delta);
+    if (!delta.isZero()) {
+      skipNextRenderSync = true;
+    }
     return lastNonZeroSyncNotice;
+  }
+
+  /** Returns cumulative count of due-deadline cleanup executions on this container. */
+  public long deadlineCleanupRunCount() {
+    return deadlineCleanupRunCount;
   }
 
   /** Lists active PENDING orders belonging to a participant across all event states. */

@@ -174,11 +174,21 @@ public class DomainModelTest {
 
     for (TicketStatus from : TicketStatus.values()) {
       for (TicketStatus to : TicketStatus.values()) {
-        Ticket ticket = buildReadyTicketForTransition(from, to);
+        Ticket ticket = buildTicketInStatus(from);
         boolean expectedLegal = legalTargets.get(from).contains(to);
         assertEquals(expectedLegal, ticket.canTransitTo(to));
         if (expectedLegal) {
-          ticket.transitState(to);
+          if (from == TicketStatus.WAITLISTING && to == TicketStatus.UNUSED) {
+            assertThrows(RuleViolationException.class, () -> ticket.transitState(to));
+            assertEquals(from, ticket.getStatus());
+            ticket.assignSeatAndQrCode("A-01", "QR-WAIT-1");
+            Ticket roundTrip = Ticket.rehydrate(ticket.toPersistedState());
+            assertEquals(TicketStatus.UNUSED, roundTrip.getStatus());
+            assertEquals("A-01", roundTrip.getSeatNumber());
+            assertEquals("QR-WAIT-1", roundTrip.getQrCode());
+          } else {
+            ticket.transitState(to);
+          }
           assertEquals(to, ticket.getStatus());
         } else {
           assertThrows(InvalidStateTransitionException.class, () -> ticket.transitState(to));
@@ -389,11 +399,133 @@ public class DomainModelTest {
             .build());
   }
 
-  private static Ticket buildReadyTicketForTransition(TicketStatus from, TicketStatus to) {
-    Ticket ticket = buildTicketInStatus(from);
-    if (from == TicketStatus.WAITLISTING && to == TicketStatus.UNUSED) {
-      ticket.assignSeatAndQrCode("A-01", "QR-WAIT-1");
-    }
-    return ticket;
+  @Test
+  public void ticketRefundAtomicityAndCanceledSnapshotInvariants() {
+    Ticket unused = buildTicketInStatus(TicketStatus.UNUSED);
+    assertThrows(ValidationException.class, () -> unused.recordRefund(null));
+    assertEquals(TicketStatus.UNUSED, unused.getStatus());
+    assertEquals(null, unused.getRefundedAmount());
+
+    assertThrows(ValidationException.class, () -> unused.recordRefund(Money.of("-0.01")));
+    assertEquals(TicketStatus.UNUSED, unused.getStatus());
+    assertEquals(null, unused.getRefundedAmount());
+
+    assertThrows(ValidationException.class, () -> unused.recordRefund(Money.of("80.01")));
+    assertEquals(TicketStatus.UNUSED, unused.getStatus());
+    assertEquals(null, unused.getRefundedAmount());
+
+    Ticket checkedIn = buildTicketInStatus(TicketStatus.CHECKED_IN);
+    assertThrows(
+        InvalidStateTransitionException.class, () -> checkedIn.recordRefund(Money.of("80.00")));
+    assertEquals(TicketStatus.CHECKED_IN, checkedIn.getStatus());
+    assertEquals(null, checkedIn.getRefundedAmount());
+
+    unused.recordRefund(Money.ZERO);
+    assertEquals(TicketStatus.REFUNDED, unused.getStatus());
+    assertEquals(Money.ZERO, unused.getRefundedAmount());
+    assertEquals(Money.of("80.00"), unused.getRefundFee());
+    assertThrows(
+        InvalidStateTransitionException.class, () -> unused.recordRefund(Money.of("80.00")));
+    assertEquals(Money.ZERO, unused.getRefundedAmount());
+
+    verifyTicketRefundRehydrateBounds();
+    verifyCanceledSnapshotSoldCountBound();
+  }
+
+  private static void verifyTicketRefundRehydrateBounds() {
+    assertThrows(
+        ValidationException.class,
+        () ->
+            Ticket.rehydrate(
+                Ticket.PersistedState.builder()
+                    .ticketId("T-WL-PART")
+                    .orderId("O-1")
+                    .eventId("E-1")
+                    .userId("U-1")
+                    .purchaseTime(BASE_TIME)
+                    .paidAmount(Money.of("80.00"))
+                    .refundedAmount(Money.of("70.00"))
+                    .status(TicketStatus.WAITLIST_REFUNDED)
+                    .build()));
+    assertThrows(
+        ValidationException.class,
+        () ->
+            Ticket.rehydrate(
+                Ticket.PersistedState.builder()
+                    .ticketId("T-UNISSUED-PART")
+                    .orderId("O-1")
+                    .eventId("E-1")
+                    .userId("U-1")
+                    .purchaseTime(BASE_TIME)
+                    .paidAmount(Money.of("80.00"))
+                    .refundedAmount(Money.of("70.00"))
+                    .status(TicketStatus.REFUNDED)
+                    .build()));
+    assertThrows(
+        ValidationException.class,
+        () ->
+            Ticket.rehydrate(
+                Ticket.PersistedState.builder()
+                    .ticketId("T-UNUSED-DIRTY")
+                    .orderId("O-1")
+                    .eventId("E-1")
+                    .userId("U-1")
+                    .seatNumber("A-01")
+                    .qrCode("QR-1")
+                    .purchaseTime(BASE_TIME)
+                    .paidAmount(Money.of("80.00"))
+                    .refundedAmount(Money.of("10.00"))
+                    .status(TicketStatus.UNUSED)
+                    .build()));
+    assertThrows(
+        ValidationException.class,
+        () ->
+            Ticket.rehydrate(
+                Ticket.PersistedState.builder()
+                    .ticketId("T-OVER")
+                    .orderId("O-1")
+                    .eventId("E-1")
+                    .userId("U-1")
+                    .seatNumber("A-01")
+                    .qrCode("QR-1")
+                    .purchaseTime(BASE_TIME)
+                    .paidAmount(Money.of("80.00"))
+                    .refundedAmount(Money.of("80.01"))
+                    .status(TicketStatus.REFUNDED)
+                    .build()));
+  }
+
+  private static void verifyCanceledSnapshotSoldCountBound() {
+    assertThrows(
+        ValidationException.class,
+        () -> buildCanceledSnapshot(1, 0));
+    Event midCancel = Event.rehydrate(buildCanceledSnapshot(1, 1));
+    assertEquals(1, midCancel.getSoldCount());
+    assertEquals(1, roundTripEvent(midCancel).getCanceledSoldCount());
+    Event postCancel = Event.rehydrate(buildCanceledSnapshot(0, 1));
+    assertEquals(0, postCancel.getSoldCount());
+    assertEquals(1, roundTripEvent(postCancel).getCanceledSoldCount());
+  }
+
+  private static Event roundTripEvent(Event ev) {
+    return Event.rehydrate(ev.toSnapshot());
+  }
+
+  private static EventSnapshot buildCanceledSnapshot(int soldCount, int canceledSoldCount) {
+    return EventSnapshot.builder()
+        .eventId("E-CANC")
+        .organizerId("U-ORG-1")
+        .title("Canceled Show")
+        .eventTime(BASE_TIME.plusDays(5))
+        .saleStartTime(BASE_TIME)
+        .price(Money.of("100.00"))
+        .maxCapacity(10)
+        .soldCount(soldCount)
+        .canceledSoldCount(canceledSoldCount)
+        .canceledFromPublished(true)
+        .accruedPenalty(Money.of("150.00"))
+        .status(EventStatus.CANCELED)
+        .detail(sampleDetail())
+        .build();
   }
 }

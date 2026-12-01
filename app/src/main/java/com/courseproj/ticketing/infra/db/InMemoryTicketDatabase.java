@@ -17,6 +17,7 @@ import com.courseproj.ticketing.infra.db.entity.EventEntity;
 import com.courseproj.ticketing.infra.db.entity.EventSettlementEntity;
 import com.courseproj.ticketing.infra.db.entity.OrderEntity;
 import com.courseproj.ticketing.infra.db.entity.PlatformRuleEntity;
+import com.courseproj.ticketing.infra.db.entity.RuntimeStateEntity;
 import com.courseproj.ticketing.infra.db.entity.TicketEntity;
 import com.courseproj.ticketing.infra.db.entity.UserEntity;
 import com.courseproj.ticketing.infra.db.entity.WaitlistEntryEntity;
@@ -34,6 +35,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -93,6 +95,8 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
   private final MemoryCommentDao comments = new MemoryCommentDao();
   private final MemorySettlementDao settlements = new MemorySettlementDao();
   private final MemoryAuditLogDao auditLogs = new MemoryAuditLogDao();
+  private final MemoryTable<RuntimeStateEntity> runtimeStates =
+      new MemoryTable<>(row -> row.stateKey);
   private List<Runnable> rootSnapshot;
   private PlatformRuleEntity activeRuleRow;
   private PlatformRuleEntity rootRuleSnapshot;
@@ -135,7 +139,8 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
               waitlists.rollbackPoint(),
               comments.rollbackPoint(),
               settlements.rollbackPoint(),
-              auditLogs.rollbackPoint());
+              auditLogs.rollbackPoint(),
+              runtimeStates.rollbackPoint());
       rootRuleSnapshot = activeRuleRow;
       txRollbackOnly = false;
     }
@@ -183,7 +188,30 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
               comments.clear();
               settlements.clear();
               auditLogs.clear();
+              runtimeStates.clear();
               activeRuleRow = null;
+            });
+  }
+
+  /**
+   * Simulates pre-v3 ticket row state (null {@code refundedAmount}) followed by the exact SQL
+   * backfill semantics of {@link TicketingRoomDatabase#MIGRATION_2_3} for JVM regression testing.
+   */
+  public void simulateV2ToV3TicketBackfill() {
+    transactionManager()
+        .runInTransaction(
+            () -> {
+              for (TicketEntity ticket :
+                  tickets.ordered(r -> true, Comparator.comparing(r -> r.ticketId))) {
+                ticket.refundedAmount = null;
+                if ("REFUNDED".equals(ticket.status) || "WAITLIST_REFUNDED".equals(ticket.status)) {
+                  OrderEntity order = orders.findById(ticket.orderId);
+                  ticket.refundedAmount =
+                      (order != null && order.refundedAmount != null)
+                          ? order.refundedAmount
+                          : ticket.paidAmount;
+                }
+              }
             });
   }
 
@@ -230,6 +258,16 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
   @Override
   public AuditLogRepository auditLogRepository() {
     return delegate.auditLogRepository();
+  }
+
+  @Override
+  public Optional<String> findRuntimeValue(String key) {
+    return delegate.findRuntimeValue(key);
+  }
+
+  @Override
+  public void putRuntimeValue(String key, String value) {
+    delegate.putRuntimeValue(key, value);
   }
 
   private final class MemoryUserDao extends MemoryTable<UserEntity>
@@ -434,6 +472,17 @@ public final class InMemoryTicketDatabase implements TicketDatabase {
     @Override
     public EventSettlementEntity findSettlementByEventId(String eventId) {
       return first(row -> row.eventId.equals(eventId));
+    }
+
+    @Override
+    public void upsertRuntimeState(RuntimeStateEntity entity) {
+      runtimeStates.insert(entity);
+    }
+
+    @Override
+    public String findRuntimeValue(String stateKey) {
+      RuntimeStateEntity row = runtimeStates.findById(stateKey);
+      return row == null ? null : row.stateValue;
     }
   }
 

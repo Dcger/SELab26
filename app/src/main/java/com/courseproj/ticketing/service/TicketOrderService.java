@@ -61,6 +61,13 @@ public class TicketOrderService {
     }
     return waitlists.withEscrow(() -> {
       String lockedBuyer = participantId(participantUserId);
+      List<Order> pendingList =
+          db.orderRepository().findByEventAndStatus(eventId, OrderStatus.PENDING);
+      for (Order pending : pendingList) {
+        if (pending.isExpired(now)) {
+          closePending(pending, now);
+        }
+      }
       Event event = waitlists.event(eventId);
       validateOrderPreconditions(lockedBuyer, event, agreedToConsent, now);
       OrderMode mode = event.availableStock() > 0 ? OrderMode.BUY : OrderMode.WAITLIST;
@@ -89,7 +96,9 @@ public class TicketOrderService {
       throw new InvalidStateTransitionException("Ticket sales are closed");
     }
     String id = event.getEventId();
-    if (db.orderRepository().findPendingOrderByUserAndEvent(buyer, id).isPresent()
+    Optional<Order> existingPending =
+        db.orderRepository().findPendingOrderByUserAndEvent(buyer, id);
+    if ((existingPending.isPresent() && !existingPending.get().isExpired(now))
         || db.waitlistRepository().findActiveByUserAndEvent(buyer, id).isPresent()) {
       throw new RuleViolationException("Participant already has a pending order or queue entry");
     }
@@ -116,6 +125,13 @@ public class TicketOrderService {
       if (order.getStatus() == OrderStatus.CLOSED || order.isExpired(now)
           || !event.checkSaleAvailable(now)) {
         refundLatePayment(order, event, txn, now);
+        auditWithResult(
+            order,
+            AuditAction.ORDER_PAYMENT,
+            order.getOrderId(),
+            now,
+            WaitlistService.formatRefundAudit(
+                "REFUNDED", order.getAmount(), Money.ZERO, order.getAmount()));
       } else {
         order.markPaid(txn, now);
         db.orderRepository().save(order);
@@ -129,8 +145,8 @@ public class TicketOrderService {
         } else {
           waitlists.enqueueWaitlist(order, now);
         }
+        audit(order, AuditAction.ORDER_PAYMENT, order.getOrderId(), now);
       }
-      audit(order, AuditAction.ORDER_PAYMENT, order.getOrderId(), now);
       return null;
     });
   }
@@ -168,7 +184,13 @@ public class TicketOrderService {
         return false;
       }
       refundLatePayment(order, event, captured, now);
-      audit(order, AuditAction.ORDER_PAYMENT, order.getOrderId(), now);
+      auditWithResult(
+          order,
+          AuditAction.ORDER_PAYMENT,
+          order.getOrderId(),
+          now,
+          WaitlistService.formatRefundAudit(
+              "REFUNDED", order.getAmount(), Money.ZERO, order.getAmount()));
       return true;
     }
     closeLocal(order, event, now);

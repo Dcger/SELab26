@@ -21,8 +21,10 @@ import com.courseproj.ticketing.model.Event;
 import com.courseproj.ticketing.model.EventDetail;
 import com.courseproj.ticketing.model.EventRevision;
 import com.courseproj.ticketing.model.EventStatus;
+import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.OrderMode;
 import com.courseproj.ticketing.model.OrderStatus;
+import com.courseproj.ticketing.model.PlatformRule;
 import com.courseproj.ticketing.model.TicketStatus;
 import com.courseproj.ticketing.model.UserRole;
 import com.courseproj.ticketing.model.WaitlistStatus;
@@ -58,7 +60,10 @@ final class PersistenceIntegrityValidator {
   }
 
   static void validateEventUpsert(
-      EventEntity candidate, UserEntity organizer, EventEntity existingEvent) {
+      EventEntity candidate,
+      UserEntity organizer,
+      EventEntity existingEvent,
+      PlatformRule activeRule) {
     if (organizer == null
         || !UserRole.ORGANIZER.name().equals(organizer.role)) {
       throw new ValidationException(
@@ -66,8 +71,19 @@ final class PersistenceIntegrityValidator {
               + candidate.organizerId);
     }
     if (existingEvent != null) {
-      EventRevision.validate(
-          EntityMappers.toDomain(existingEvent), EntityMappers.toDomain(candidate));
+      Event prev = EntityMappers.toDomain(existingEvent);
+      Event next = EntityMappers.toDomain(candidate);
+      EventRevision.validate(prev, next);
+      if ((prev.getStatus() == EventStatus.DRAFT || prev.getStatus() == EventStatus.REJECTED)
+          && next.getStatus() == EventStatus.PENDING_REVIEW
+          && activeRule != null
+          && (next.getCommissionRateSnapshot().compareTo(activeRule.getCommissionRate()) != 0
+              || next.getDelayPenaltyRateSnapshot().compareTo(activeRule.getDelayPenaltyRate()) != 0
+              || next.getCancelPenaltyRateSnapshot().compareTo(activeRule.getCancelPenaltyRate())
+                  != 0)) {
+        throw new RuleViolationException(
+            "Entering PENDING_REVIEW must lock current active platform rule rates");
+      }
     }
   }
 
@@ -77,7 +93,8 @@ final class PersistenceIntegrityValidator {
       EventEntity event,
       OrderEntity existingOrder,
       OrderEntity activePendingForPair,
-      OrderEntity existingByTxn) {
+      OrderEntity existingByTxn,
+      TicketEntity existingTicket) {
     if (buyer == null || !UserRole.PARTICIPANT.name().equals(buyer.role)) {
       throw new ValidationException(
           "Order userId must reference an existing PARTICIPANT account: " + candidate.userId);
@@ -101,6 +118,28 @@ final class PersistenceIntegrityValidator {
     }
     if (existingOrder != null) {
       PersistenceMutationGuards.verifyOrderUpdateMonotonicity(candidate, existingOrder);
+    }
+    verifyRefundedOrderMatchesTicket(candidate, existingTicket);
+  }
+
+  private static void verifyRefundedOrderMatchesTicket(
+      OrderEntity candidate, TicketEntity existingTicket) {
+    if (!OrderStatus.REFUNDED.name().equals(candidate.status) || existingTicket == null) {
+      return;
+    }
+    if (!TicketStatus.REFUNDED.name().equals(existingTicket.status)
+        && !TicketStatus.WAITLIST_REFUNDED.name().equals(existingTicket.status)) {
+      return;
+    }
+    String orderRefund =
+        candidate.refundedAmount == null ? candidate.amount : candidate.refundedAmount;
+    String ticketRefund =
+        existingTicket.refundedAmount == null
+            ? existingTicket.paidAmount
+            : existingTicket.refundedAmount;
+    if (!Money.of(orderRefund).equals(Money.of(ticketRefund))) {
+      throw new RuleViolationException(
+          "Refunded order amount must match refunded ticket amount for " + candidate.orderId);
     }
   }
 

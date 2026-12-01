@@ -121,10 +121,8 @@ public class AdminConsoleActivity extends AppCompatActivity {
       card.addView(
           UiKit.button(
               this,
-              "查看活动完整详情",
-              v ->
-                  UiKit.alert(
-                      this, "待审详情 - " + ev.getTitle(), UiForms.formatFullEventDetail(ev))));
+              "查看活动完整详情（自动留痕）",
+              v -> viewEventDetailWithAudit(ev.getEventId())));
       card.addView(
           UiKit.button(
               this,
@@ -167,8 +165,8 @@ public class AdminConsoleActivity extends AppCompatActivity {
       card.addView(
           UiKit.button(
               this,
-              "查看活动完整详情",
-              v -> UiKit.alert(this, ev.getTitle(), UiForms.formatFullEventDetail(ev))));
+              "查看活动完整详情（自动留痕）",
+              v -> viewEventDetailWithAudit(ev.getEventId())));
       if (status == EventStatus.FINISHED || status == EventStatus.CANCELED) {
         card.addView(UiKit.button(this, "执行场次资金结算", v -> settleEvent(ev.getEventId())));
       }
@@ -265,6 +263,19 @@ public class AdminConsoleActivity extends AppCompatActivity {
               + s.estimatedOrSettledNetIncome());
     } catch (RuntimeException ex) {
       UiKit.alert(this, "查询统计失败", ex.getMessage());
+    }
+  }
+
+  private void viewEventDetailWithAudit(String eventId) {
+    try {
+      AppContainer c = UiKit.container(this);
+      Event fresh = c.eventService().queryEventDetailForAdmin(userId, eventId, c.now());
+      UiKit.alert(
+          this,
+          "活动详情（已写入敏感查询审计日志） - " + fresh.getTitle(),
+          UiForms.formatFullEventDetail(fresh));
+    } catch (RuntimeException ex) {
+      UiKit.alert(this, "查看详情失败", ex.getMessage());
     }
   }
 

@@ -9,6 +9,7 @@ import com.courseproj.ticketing.repository.TicketRepository;
 import com.courseproj.ticketing.repository.TransactionManager;
 import com.courseproj.ticketing.repository.UserRepository;
 import com.courseproj.ticketing.repository.WaitlistRepository;
+import java.util.Optional;
 
 /**
  * Persistence facade contract corresponding to UML {@code TicketDatabase}, providing transactional
@@ -33,4 +34,12 @@ public interface TicketDatabase {
   SettlementRepository settlementRepository();
 
   AuditLogRepository auditLogRepository();
+
+  /** Reads an optional standalone runtime metadata entry persisted alongside business tables. */
+  default Optional<String> findRuntimeValue(String key) {
+    return Optional.empty();
+  }
+
+  /** Persists a standalone runtime metadata entry transactionally. */
+  default void putRuntimeValue(String key, String value) {}
 }

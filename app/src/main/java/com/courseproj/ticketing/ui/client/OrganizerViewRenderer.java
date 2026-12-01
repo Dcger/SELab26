@@ -17,7 +17,6 @@ import com.courseproj.ticketing.model.PlatformRule;
 import com.courseproj.ticketing.ui.common.UiForms;
 import com.courseproj.ticketing.ui.common.UiKit;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
 import java.util.List;
 
 /** Organizer dashboard view helper invoked by {@link ClientDashboardActivity}. */
@@ -152,12 +151,24 @@ final class OrganizerViewRenderer {
     LocalDateTime now = UiKit.container(activity).now();
     LinearLayout box = UiForms.dialogBox(activity);
     DraftFormFields fields = buildDraftFormFields(existing, now, box);
-    new AlertDialog.Builder(activity)
-        .setTitle(existing == null ? "新建活动草稿" : "编辑活动 - " + existing.getStatus())
-        .setView(UiForms.wrapScroll(activity, box))
-        .setPositiveButton("保存", (d, w) -> saveDraftFromDialog(existing, fields))
-        .setNegativeButton("取消", null)
-        .show();
+    AlertDialog dialog =
+        new AlertDialog.Builder(activity)
+            .setTitle(existing == null ? "新建活动草稿" : "编辑活动 - " + existing.getStatus())
+            .setView(UiForms.wrapScroll(activity, box))
+            .setPositiveButton("保存", null)
+            .setNegativeButton("取消", null)
+            .create();
+    dialog.setOnShowListener(
+        di ->
+            dialog
+                .getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(
+                    v -> {
+                      if (saveDraftFromDialog(existing, fields)) {
+                        dialog.dismiss();
+                      }
+                    }));
+    dialog.show();
   }
 
   private DraftFormFields buildDraftFormFields(
@@ -170,7 +181,7 @@ final class OrganizerViewRenderer {
     UiForms.addField(box, "开演/举办时间（yyyy-MM-dd HH:mm）", sched.eventTime());
     UiForms.addField(box, "正式开售时间（须早于开演时间）", sched.saleStartTime());
     UiForms.addField(box, "活动文字详情介绍", content.desc());
-    UiForms.addField(box, "宣传图片列表（逗号分隔，可留空）", content.images());
+    UiForms.addField(box, "宣传图片列表（每行一个 URL，可留空）", content.images());
     UiForms.addField(box, "宣传视频 URL（选填）", content.video());
     UiForms.addField(box, "座位分配说明", content.seat());
     UiForms.addField(box, "购票须知 / 知情同意书", content.consent());
@@ -215,9 +226,9 @@ final class OrganizerViewRenderer {
             existing == null ? "现场演出图文视频详情介绍" : (det == null ? "" : det.getDescription()));
     String imgInit =
         existing == null
-            ? "poster1.png,poster2.png"
-            : (det == null ? "" : String.join(",", det.getImageUrls()));
-    EditText imagesEt = UiKit.input(activity, "如 poster1.png,poster2.png（可留空）", imgInit);
+            ? "poster1.png\nposter2.png"
+            : (det == null ? "" : UiForms.formatImageUrls(det.getImageUrls()));
+    EditText imagesEt = UiForms.multilineInput(activity, "每行一个图片 URL（可留空）", imgInit);
     EditText videoEt =
         UiKit.input(activity, "选填视频链接", det == null ? "" : det.getVideoUrl());
     EditText seatEt =
@@ -258,7 +269,7 @@ final class OrganizerViewRenderer {
 
   private record DraftFormFields(ScheduleInputs schedule, ContentInputs content) {}
 
-  private void saveDraftFromDialog(Event existing, DraftFormFields f) {
+  private boolean saveDraftFromDialog(Event existing, DraftFormFields f) {
     try {
       AppContainer c = UiKit.container(activity);
       ScheduleInputs s = f.schedule();
@@ -268,7 +279,7 @@ final class OrganizerViewRenderer {
       LocalDateTime saleStart =
           UiForms.parseRequiredDateTime(UiKit.textOf(s.saleStartTime()), "开售时间");
       int cap = UiForms.parseInt(s.cap(), "总票量上限");
-      List<String> imgs = parseCommaList(UiKit.textOf(ct.images()));
+      List<String> imgs = UiForms.parseImageUrls(UiKit.textOf(ct.images()));
       EventDraftCommand cmd =
           new EventDraftCommand(
               UiKit.textOf(s.title()),
@@ -292,23 +303,11 @@ final class OrganizerViewRenderer {
         UiKit.toast(activity, "草稿更新成功");
       }
       onRefresh.run();
+      return true;
     } catch (RuntimeException ex) {
       UiKit.alert(activity, "保存被拦截", ex.getMessage());
+      return false;
     }
-  }
-
-  private static List<String> parseCommaList(String raw) {
-    if (raw.isEmpty()) {
-      return List.of();
-    }
-    List<String> out = new ArrayList<>();
-    for (String part : raw.split(",")) {
-      String trimmed = part.trim();
-      if (!trimmed.isEmpty()) {
-        out.add(trimmed);
-      }
-    }
-    return out;
   }
 
   private void showExpandDialog(Event ev) {

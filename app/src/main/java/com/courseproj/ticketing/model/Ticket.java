@@ -210,13 +210,12 @@ public class Ticket {
    */
   public void fulfillFromWaitlist(String allocatedSeatNumber, String uniqueQrCode) {
     assignSeatAndQrCode(allocatedSeatNumber, uniqueQrCode);
-    this.status = TicketStatus.UNUSED;
   }
 
   /**
    * Atomically assigns seat number and unique single-use verification QR code to a
-   * {@link TicketStatus#WAITLISTING} ticket prior to transitioning to {@link TicketStatus#UNUSED}.
-   * Rejects non-waitlisting states, duplicate assignment, and partial updates.
+   * {@link TicketStatus#WAITLISTING} ticket and transitions it to {@link TicketStatus#UNUSED},
+   * ensuring the resulting ticket is immediately persistable and rehydratable.
    *
    * @param allocatedSeatNumber allocated venue seat label
    * @param uniqueQrCode globally unique verification QR token
@@ -234,6 +233,7 @@ public class Ticket {
     String cleanQr = requireNonBlank(uniqueQrCode, "qrCode");
     this.seatNumber = cleanSeat;
     this.qrCode = cleanQr;
+    this.status = TicketStatus.UNUSED;
   }
 
   /**
@@ -275,6 +275,10 @@ public class Ticket {
     if (!canTransitTo(target)) {
       throw new InvalidStateTransitionException(
           "Illegal ticket state transition from " + this.status + " to " + target);
+    }
+    if (target == TicketStatus.UNUSED) {
+      throw new RuleViolationException(
+          "Use assignSeatAndQrCode or fulfillFromWaitlist to enter UNUSED with credentials");
     }
     if (requiresIssuedCredentials(target) && (this.seatNumber == null || this.qrCode == null)) {
       throw new RuleViolationException(

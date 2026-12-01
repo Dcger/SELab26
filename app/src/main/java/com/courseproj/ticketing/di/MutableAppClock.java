@@ -2,11 +2,13 @@ package com.courseproj.ticketing.di;
 
 import com.courseproj.ticketing.exception.ValidationException;
 import java.time.Clock;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * Thread-safe monotonic forward-adjustable application clock defaulting to system wall-clock time
@@ -17,6 +19,7 @@ public final class MutableAppClock extends Clock {
   private final ZoneId zone;
   private final AtomicReference<Duration> offset = new AtomicReference<>(Duration.ZERO);
   private volatile Runnable onAdvanceListener;
+  private volatile Consumer<Duration> offsetSaver;
 
   public MutableAppClock() {
     this(ZoneId.systemDefault());
@@ -55,11 +58,40 @@ public final class MutableAppClock extends Clock {
     if (delta == null || delta.isNegative()) {
       throw new ValidationException("Clock advance delta must be non-negative");
     }
-    offset.updateAndGet(current -> current.plus(delta));
+    Duration committed = offset.updateAndGet(current -> checkedAddOffset(current, delta));
+    Consumer<Duration> saver = offsetSaver;
+    if (saver != null && !delta.isZero()) {
+      saver.accept(committed);
+    }
     Runnable listener = onAdvanceListener;
     if (listener != null && !delta.isZero()) {
       listener.run();
     }
+  }
+
+  private Duration checkedAddOffset(Duration base, Duration delta) {
+    try {
+      Duration candidate = base.plus(delta);
+      LocalDateTime.ofInstant(Instant.now().plus(candidate), zone);
+      return candidate;
+    } catch (ArithmeticException | DateTimeException ex) {
+      throw new ValidationException("Clock advance delta overflows representable date-time", ex);
+    }
+  }
+
+  void restoreOffset(Duration persisted) {
+    if (persisted == null || persisted.isNegative() || persisted.isZero()) {
+      return;
+    }
+    offset.updateAndGet(
+        current -> {
+          Duration verified = checkedAddOffset(Duration.ZERO, persisted);
+          return verified.compareTo(current) > 0 ? verified : current;
+        });
+  }
+
+  void setOffsetSaver(Consumer<Duration> saver) {
+    this.offsetSaver = saver;
   }
 
   void setOnAdvanceListener(Runnable listener) {

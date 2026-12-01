@@ -1,15 +1,23 @@
 package com.courseproj.ticketing.infra;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
+import androidx.sqlite.db.SupportSQLiteDatabase;
+import com.courseproj.ticketing.exception.RuleViolationException;
 import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.infra.db.EntityMappers;
+import com.courseproj.ticketing.infra.db.InMemoryTicketDatabase;
+import com.courseproj.ticketing.infra.db.TicketingRoomDatabase;
 import com.courseproj.ticketing.infra.db.entity.EventEntity;
 import com.courseproj.ticketing.infra.db.entity.EventSettlementEntity;
 import com.courseproj.ticketing.infra.db.entity.OrderEntity;
 import com.courseproj.ticketing.infra.db.entity.TicketEntity;
 import com.courseproj.ticketing.infra.db.entity.UserEntity;
+import com.courseproj.ticketing.model.AuditAction;
+import com.courseproj.ticketing.model.AuditLog;
 import com.courseproj.ticketing.model.Event;
 import com.courseproj.ticketing.model.EventDetail;
 import com.courseproj.ticketing.model.EventSnapshot;
@@ -18,12 +26,23 @@ import com.courseproj.ticketing.model.Money;
 import com.courseproj.ticketing.model.Order;
 import com.courseproj.ticketing.model.OrderMode;
 import com.courseproj.ticketing.model.OrderStatus;
+import com.courseproj.ticketing.model.Organizer;
+import com.courseproj.ticketing.model.Participant;
+import com.courseproj.ticketing.model.PlatformRule;
 import com.courseproj.ticketing.model.Ticket;
 import com.courseproj.ticketing.model.TicketStatus;
+import com.courseproj.ticketing.model.UserRole;
 import com.courseproj.ticketing.model.WaitlistEntry;
 import com.courseproj.ticketing.model.WaitlistStatus;
+import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.Test;
 
@@ -293,6 +312,10 @@ public class EntityMapperAndIntegrityTest {
               || status == TicketStatus.CHECKED_IN
               || status == TicketStatus.EXPIRED
               || status == TicketStatus.REFUNDED;
+      Money refund =
+          status == TicketStatus.REFUNDED
+              ? Money.of("70.00")
+              : (status == TicketStatus.WAITLIST_REFUNDED ? Money.of("88.50") : null);
       Ticket original =
           Ticket.rehydrate(
               Ticket.PersistedState.builder()
@@ -304,6 +327,7 @@ public class EntityMapperAndIntegrityTest {
                   .qrCode(hasSeat ? "QR-" + status.name() : null)
                   .purchaseTime(BASE)
                   .paidAmount(Money.of("88.50"))
+                  .refundedAmount(refund)
                   .status(status)
                   .build());
       Ticket restored = EntityMappers.toDomain(EntityMappers.toEntity(original));
@@ -311,6 +335,8 @@ public class EntityMapperAndIntegrityTest {
       assertEquals(original.getSeatNumber(), restored.getSeatNumber());
       assertEquals(original.getQrCode(), restored.getQrCode());
       assertEquals(original.getPaidAmount(), restored.getPaidAmount());
+      assertEquals(original.getRefundedAmount(), restored.getRefundedAmount());
+      assertEquals(original.getRefundFee(), restored.getRefundFee());
       assertEquals(original.getPurchaseTime(), restored.getPurchaseTime());
     }
 
@@ -338,6 +364,8 @@ public class EntityMapperAndIntegrityTest {
     assertEquals(null, restoredSeatless.getSeatNumber());
     assertEquals(null, restoredSeatless.getQrCode());
     assertEquals(Money.of("88.50"), restoredSeatless.getPaidAmount());
+    assertEquals(Money.of("88.50"), restoredSeatless.getRefundedAmount());
+    assertEquals(Money.ZERO, restoredSeatless.getRefundFee());
 
     for (WaitlistStatus wlStatus : WaitlistStatus.values()) {
       WaitlistEntry original =
@@ -347,6 +375,152 @@ public class EntityMapperAndIntegrityTest {
       assertEquals(original.getQueueNumber(), restored.getQueueNumber());
       assertEquals(original.getCreatedAt(), restored.getCreatedAt());
     }
+  }
+
+  @Test
+  public void nonDestructiveMigrationsCrossTableRefundSymmetryAndRateLockGuards()
+      throws IOException {
+    verifyRoomMigrationsAndV2Backfill();
+    verifyCrossTableRefundGuardsAndPendingReviewRateLock();
+  }
+
+  private static void verifyRoomMigrationsAndV2Backfill() throws IOException {
+    Path dbSourcePath =
+        Paths.get("src/main/java/com/courseproj/ticketing/infra/db/TicketingRoomDatabase.java");
+    if (!Files.exists(dbSourcePath)) {
+      dbSourcePath = Paths.get("app").resolve(dbSourcePath);
+    }
+    String dbSource = new String(Files.readAllBytes(dbSourcePath), StandardCharsets.UTF_8);
+    assertFalse(dbSource.contains("fallbackToDestructiveMigration"));
+    assertTrue(dbSource.contains("addMigrations(MIGRATION_1_2, MIGRATION_2_3)"));
+
+    List<String> sqlStatements = new ArrayList<>();
+    SupportSQLiteDatabase recorder =
+        (SupportSQLiteDatabase)
+            Proxy.newProxyInstance(
+                SupportSQLiteDatabase.class.getClassLoader(),
+                new Class<?>[] {SupportSQLiteDatabase.class},
+                (proxy, method, args) -> {
+                  if ("execSQL".equals(method.getName()) && args != null && args.length > 0) {
+                    sqlStatements.add(String.valueOf(args[0]));
+                  }
+                  return null;
+                });
+    TicketingRoomDatabase.MIGRATION_1_2.migrate(recorder);
+    TicketingRoomDatabase.MIGRATION_2_3.migrate(recorder);
+    assertEquals(5, sqlStatements.size());
+    assertTrue(sqlStatements.get(2).contains("ALTER TABLE `tickets` ADD COLUMN `refunded_amount`"));
+    assertTrue(sqlStatements.get(3).contains("SELECT o.`refunded_amount` FROM `orders` o"));
+    assertTrue(sqlStatements.get(4).contains("CREATE TABLE IF NOT EXISTS `runtime_state`"));
+  }
+
+  private static void verifyCrossTableRefundGuardsAndPendingReviewRateLock() {
+    InMemoryTicketDatabase db = new InMemoryTicketDatabase();
+    Organizer org =
+        new Organizer("U-ORG-1", "org1", "H", "13900000001", true, 0, Money.ZERO);
+    Participant buyer = new Participant("U-BUY-1", "buy1", "H", "13800000001", true, BASE);
+    db.userRepository().save(org);
+    db.userRepository().save(buyer);
+    db.settlementRepository()
+        .saveCurrentRule(
+            new PlatformRule(
+                "R-ACTIVE",
+                new BigDecimal("0.085"),
+                new BigDecimal("0.05"),
+                new BigDecimal("0.15"),
+                "48:0.05",
+                BASE));
+
+    Event draft = buildValidEventForStatus(EventStatus.DRAFT);
+    db.eventRepository().save(draft);
+    assertPendingReviewRateBypassBlocked(db, draft, "0.01", "0.05", "0.15");
+    assertPendingReviewRateBypassBlocked(db, draft, "0.085", "0.02", "0.15");
+    assertPendingReviewRateBypassBlocked(db, draft, "0.085", "0.05", "0.25");
+
+    Event pub = buildValidEventForStatus(EventStatus.PUBLISHED);
+    db.eventRepository().save(pub);
+    Order paidOrder = new Order("O-PAID-1", buyer.getUserId(), pub.getEventId(), OrderMode.BUY,
+        Money.of("100.00"), BASE, BASE.plusMinutes(15));
+    paidOrder.markPaid("TXN-1", BASE);
+    db.orderRepository().save(paidOrder);
+
+    Ticket ticket =
+        Ticket.issueForPaidOrder("T-1", paidOrder, "A-01", "QR-T-1", BASE);
+    ticket.recordRefund(Money.of("95.00"));
+    db.ticketRepository().save(ticket);
+
+    // Unmasked verifyTicketUpdateMonotonicity while Order is still PAID
+    Ticket tamperedTicket =
+        Ticket.rehydrate(
+            Ticket.PersistedState.builder()
+                .ticketId("T-1")
+                .orderId(paidOrder.getOrderId())
+                .eventId(pub.getEventId())
+                .userId(buyer.getUserId())
+                .seatNumber("A-01")
+                .qrCode("QR-T-1")
+                .purchaseTime(BASE)
+                .paidAmount(Money.of("100.00"))
+                .refundedAmount(Money.of("80.00"))
+                .status(TicketStatus.REFUNDED)
+                .build());
+    RuleViolationException monoEx =
+        assertThrows(
+            RuleViolationException.class, () -> db.ticketRepository().save(tamperedTicket));
+    assertTrue(monoEx.getMessage().contains("Persisted refundedAmount cannot be altered"));
+    assertEquals(
+        Money.of("95.00"), db.ticketRepository().findById("T-1").orElseThrow().getRefundedAmount());
+
+    // Reverse cross-table order save mismatch rejected while Order stays PAID
+    paidOrder.markPaidOrderRefunded(Money.of("80.00"));
+    assertThrows(RuleViolationException.class, () -> db.orderRepository().save(paidOrder));
+    assertEquals(
+        OrderStatus.PAID,
+        db.orderRepository().findById(paidOrder.getOrderId()).orElseThrow().getStatus());
+
+    // Matching 95.00 order save succeeds, and v2->v3 backfill preserves partial 5.00 fee & logs
+    Order matchingOrder = db.orderRepository().findById(paidOrder.getOrderId()).orElseThrow();
+    matchingOrder.markPaidOrderRefunded(Money.of("95.00"));
+    db.orderRepository().save(matchingOrder);
+    db.auditLogRepository()
+        .append(
+            new AuditLog(
+                "AUDIT-V2",
+                buyer.getUserId(),
+                UserRole.PARTICIPANT,
+                AuditAction.TICKET_REFUND,
+                "T-1",
+                BASE,
+                "REFUNDED"));
+    db.simulateV2ToV3TicketBackfill();
+    Ticket backfilled = db.ticketRepository().findById("T-1").orElseThrow();
+    assertEquals(Money.of("95.00"), backfilled.getRefundedAmount());
+    assertEquals(Money.of("5.00"), backfilled.getRefundFee());
+    assertEquals(1, db.auditLogRepository().query(null).size());
+  }
+
+  private static void assertPendingReviewRateBypassBlocked(
+      InMemoryTicketDatabase db, Event existing, String comm, String delay, String cancel) {
+    Event forgedPending =
+        Event.rehydrate(
+            EventSnapshot.builder()
+                .eventId(existing.getEventId())
+                .organizerId(existing.getOrganizerId())
+                .title(existing.getTitle())
+                .eventTime(existing.getEventTime())
+                .saleStartTime(existing.getSaleStartTime())
+                .price(existing.getPrice())
+                .maxCapacity(existing.getMaxCapacity())
+                .status(EventStatus.PENDING_REVIEW)
+                .rateSnapshots(new BigDecimal(comm), new BigDecimal(delay), new BigDecimal(cancel))
+                .detail(existing.getDetail())
+                .build());
+    assertThrows(RuleViolationException.class, () -> db.eventRepository().save(forgedPending));
+    Event stored = db.eventRepository().findById(existing.getEventId()).orElseThrow();
+    assertEquals(existing.getStatus(), stored.getStatus());
+    assertEquals(
+        0,
+        existing.getCommissionRateSnapshot().compareTo(stored.getCommissionRateSnapshot()));
   }
 
   private static Event buildValidEventForStatus(EventStatus status) {

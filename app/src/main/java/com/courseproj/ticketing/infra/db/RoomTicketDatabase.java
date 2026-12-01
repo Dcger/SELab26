@@ -1,6 +1,7 @@
 package com.courseproj.ticketing.infra.db;
 
 import static com.courseproj.ticketing.infra.db.DaoCoreRepositories.withLock;
+import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 
 import com.courseproj.ticketing.infra.db.dao.AuditLogDao;
@@ -11,6 +12,7 @@ import com.courseproj.ticketing.infra.db.dao.SettlementDao;
 import com.courseproj.ticketing.infra.db.dao.TicketDao;
 import com.courseproj.ticketing.infra.db.dao.UserDao;
 import com.courseproj.ticketing.infra.db.dao.WaitlistDao;
+import com.courseproj.ticketing.infra.db.entity.RuntimeStateEntity;
 import com.courseproj.ticketing.repository.AuditLogRepository;
 import com.courseproj.ticketing.repository.CommentRepository;
 import com.courseproj.ticketing.repository.EventRepository;
@@ -21,6 +23,7 @@ import com.courseproj.ticketing.repository.TransactionManager;
 import com.courseproj.ticketing.repository.UserRepository;
 import com.courseproj.ticketing.repository.WaitlistRepository;
 import java.time.Clock;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -55,6 +58,7 @@ public final class RoomTicketDatabase implements TicketDatabase {
 
   private final ReentrantLock lock = new ReentrantLock(true);
   private final TransactionManager txManager;
+  private final SettlementDao settlementDao;
   private final UserRepository users;
   private final EventRepository events;
   private final OrderRepository orders;
@@ -93,13 +97,14 @@ public final class RoomTicketDatabase implements TicketDatabase {
                 });
           }
         };
+    this.settlementDao = daos.settlementDao();
     this.users = new DaoCoreRepositories.DaoUserRepository(lock, txManager, daos.userDao());
     this.events =
         new DaoCoreRepositories.DaoEventRepository(
-            lock, txManager, daos.userDao(), daos.eventDao(), clock);
+            lock, txManager, daos.userDao(), daos.eventDao(), daos.settlementDao(), clock);
     this.orders =
         new DaoCoreRepositories.DaoOrderRepository(
-            lock, txManager, daos.userDao(), daos.eventDao(), daos.orderDao());
+            lock, txManager, daos.userDao(), daos.eventDao(), daos.orderDao(), daos.ticketDao());
     this.tickets =
         new DaoCoreRepositories.DaoTicketRepository(
             lock, txManager, daos.userDao(), daos.eventDao(), daos.orderDao(), daos.ticketDao());
@@ -191,5 +196,19 @@ public final class RoomTicketDatabase implements TicketDatabase {
   @Override
   public AuditLogRepository auditLogRepository() {
     return auditLogs;
+  }
+
+  @Override
+  public Optional<String> findRuntimeValue(String key) {
+    String cleanKey = requireNonBlank(key, "key");
+    return withLock(lock, () -> Optional.ofNullable(settlementDao.findRuntimeValue(cleanKey)));
+  }
+
+  @Override
+  public void putRuntimeValue(String key, String value) {
+    String cleanKey = requireNonBlank(key, "key");
+    String checkedValue = requireNonNull(value, "value");
+    txManager.runInTransaction(
+        () -> settlementDao.upsertRuntimeState(new RuntimeStateEntity(cleanKey, checkedValue)));
   }
 }

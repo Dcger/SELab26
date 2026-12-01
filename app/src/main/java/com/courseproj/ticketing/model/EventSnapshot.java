@@ -102,6 +102,10 @@ public record EventSnapshot(
     if (penalties.canceledSoldCount > inventory.maxCapacity) {
       throw new ValidationException("Canceled sales exceed capacity");
     }
+    if (publishedCancellation && inventory.soldCount > penalties.canceledSoldCount) {
+      throw new ValidationException(
+          "Remaining soldCount on canceled event cannot exceed canceledSoldCount");
+    }
     boolean published = status == EventStatus.PUBLISHED || status == EventStatus.FINISHED;
     if (!published && !publishedCancellation
         && (inventory.soldCount != 0 || inventory.reservedCount != 0
