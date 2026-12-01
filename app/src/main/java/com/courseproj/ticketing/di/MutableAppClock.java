@@ -17,6 +17,7 @@ import java.util.function.Consumer;
  */
 public final class MutableAppClock extends Clock {
   private final ZoneId zone;
+  private final Object writeLock = new Object();
   private final AtomicReference<Duration> offset = new AtomicReference<>(Duration.ZERO);
   private volatile Runnable onAdvanceListener;
   private volatile Consumer<Duration> offsetSaver;
@@ -58,13 +59,20 @@ public final class MutableAppClock extends Clock {
     if (delta == null || delta.isNegative()) {
       throw new ValidationException("Clock advance delta must be non-negative");
     }
-    Duration committed = offset.updateAndGet(current -> checkedAddOffset(current, delta));
-    Consumer<Duration> saver = offsetSaver;
-    if (saver != null && !delta.isZero()) {
-      saver.accept(committed);
+    if (delta.isZero()) {
+      checkedAddOffset(offset.get(), delta);
+      return;
+    }
+    synchronized (writeLock) {
+      Duration candidate = checkedAddOffset(offset.get(), delta);
+      Consumer<Duration> saver = offsetSaver;
+      if (saver != null) {
+        saver.accept(candidate);
+      }
+      offset.set(candidate);
     }
     Runnable listener = onAdvanceListener;
-    if (listener != null && !delta.isZero()) {
+    if (listener != null) {
       listener.run();
     }
   }
@@ -83,11 +91,12 @@ public final class MutableAppClock extends Clock {
     if (persisted == null || persisted.isNegative() || persisted.isZero()) {
       return;
     }
-    offset.updateAndGet(
-        current -> {
-          Duration verified = checkedAddOffset(Duration.ZERO, persisted);
-          return verified.compareTo(current) > 0 ? verified : current;
-        });
+    synchronized (writeLock) {
+      Duration verified = checkedAddOffset(Duration.ZERO, persisted);
+      if (verified.compareTo(offset.get()) > 0) {
+        offset.set(verified);
+      }
+    }
   }
 
   void setOffsetSaver(Consumer<Duration> saver) {
@@ -100,7 +109,9 @@ public final class MutableAppClock extends Clock {
 
   /** Package-private reset invoked exclusively alongside storage wipe in {@link AppContainer}. */
   void resetToSystemTime() {
-    offset.set(Duration.ZERO);
+    synchronized (writeLock) {
+      offset.set(Duration.ZERO);
+    }
   }
 
   public boolean isSimulated() {

@@ -392,7 +392,8 @@ public class EntityMapperAndIntegrityTest {
     }
     String dbSource = new String(Files.readAllBytes(dbSourcePath), StandardCharsets.UTF_8);
     assertFalse(dbSource.contains("fallbackToDestructiveMigration"));
-    assertTrue(dbSource.contains("addMigrations(MIGRATION_1_2, MIGRATION_2_3)"));
+    assertTrue(dbSource.contains("version = 4"));
+    assertTrue(dbSource.contains("addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)"));
 
     List<String> sqlStatements = new ArrayList<>();
     SupportSQLiteDatabase recorder =
@@ -408,10 +409,12 @@ public class EntityMapperAndIntegrityTest {
                 });
     TicketingRoomDatabase.MIGRATION_1_2.migrate(recorder);
     TicketingRoomDatabase.MIGRATION_2_3.migrate(recorder);
-    assertEquals(5, sqlStatements.size());
+    TicketingRoomDatabase.MIGRATION_3_4.migrate(recorder);
+    assertEquals(6, sqlStatements.size());
     assertTrue(sqlStatements.get(2).contains("ALTER TABLE `tickets` ADD COLUMN `refunded_amount`"));
     assertTrue(sqlStatements.get(3).contains("SELECT o.`refunded_amount` FROM `orders` o"));
     assertTrue(sqlStatements.get(4).contains("CREATE TABLE IF NOT EXISTS `runtime_state`"));
+    assertTrue(sqlStatements.get(5).contains("SELECT 'demo_seed_complete', 'true'"));
   }
 
   private static void verifyCrossTableRefundGuardsAndPendingReviewRateLock() {
@@ -436,6 +439,9 @@ public class EntityMapperAndIntegrityTest {
     assertPendingReviewRateBypassBlocked(db, draft, "0.01", "0.05", "0.15");
     assertPendingReviewRateBypassBlocked(db, draft, "0.085", "0.02", "0.15");
     assertPendingReviewRateBypassBlocked(db, draft, "0.085", "0.05", "0.25");
+    Event rejected = buildValidEventForStatus(EventStatus.REJECTED);
+    db.eventRepository().save(rejected);
+    assertPendingReviewRateBypassBlocked(db, rejected, "0.01", "0.05", "0.15");
 
     Event pub = buildValidEventForStatus(EventStatus.PUBLISHED);
     db.eventRepository().save(pub);

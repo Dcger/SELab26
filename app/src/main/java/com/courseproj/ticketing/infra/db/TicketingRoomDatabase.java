@@ -46,7 +46,7 @@ import com.courseproj.ticketing.infra.db.entity.WaitlistEntryEntity;
       AuditLogEntity.class,
       RuntimeStateEntity.class
     },
-    version = 3,
+    version = 4,
     exportSchema = false)
 public abstract class TicketingRoomDatabase extends RoomDatabase {
   /** Default on-device SQLite database filename. */
@@ -65,8 +65,8 @@ public abstract class TicketingRoomDatabase extends RoomDatabase {
       };
 
   /**
-   * Non-destructive v2 -> v3 migration adding {@code tickets.refunded_amount} (backfilled from the
-   * originating order so partial voluntary refund fees remain intact) and {@code runtime_state}.
+   * Non-destructive v2 -> v3 migration adding {@code tickets.refunded_amount} and backfilling from
+   * the originating order so partial voluntary refund fees remain intact.
    */
   public static final Migration MIGRATION_2_3 =
       new Migration(2, 3) {
@@ -79,10 +79,29 @@ public abstract class TicketingRoomDatabase extends RoomDatabase {
                   + "WHERE o.`order_id` = `tickets`.`order_id`), "
                   + "`tickets`.`paid_amount`) "
                   + "WHERE `status` IN ('REFUNDED', 'WAITLIST_REFUNDED')");
+        }
+      };
+
+  /**
+   * Non-destructive v3 -> v4 migration creating {@code runtime_state} and marking existing
+   * completed databases with {@code demo_seed_complete = 'true'} so upgrade never wipes data.
+   */
+  public static final Migration MIGRATION_3_4 =
+      new Migration(3, 4) {
+        @Override
+        public void migrate(@NonNull SupportSQLiteDatabase db) {
           db.execSQL(
               "CREATE TABLE IF NOT EXISTS `runtime_state` ("
                   + "`state_key` TEXT NOT NULL, `state_value` TEXT NOT NULL, "
                   + "PRIMARY KEY(`state_key`))");
+          db.execSQL(
+              "INSERT OR IGNORE INTO `runtime_state` (`state_key`, `state_value`) "
+                  + "SELECT 'demo_seed_complete', 'true' "
+                  + "WHERE (SELECT COUNT(*) FROM `users` "
+                  + "WHERE `username` IN ('admin', 'org', 'buyer', 'buyer2', 'scanner')) = 5 "
+                  + "AND (EXISTS (SELECT 1 FROM `orders`) "
+                  + "OR EXISTS (SELECT 1 FROM `events` "
+                  + "WHERE `status` IN ('PUBLISHED', 'FINISHED', 'CANCELED')))");
         }
       };
 
@@ -113,7 +132,7 @@ public abstract class TicketingRoomDatabase extends RoomDatabase {
     Context appContext = requireNonNull(context, "context").getApplicationContext();
     String cleanName = requireNonBlank(databaseName, "databaseName");
     return Room.databaseBuilder(appContext, TicketingRoomDatabase.class, cleanName)
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
         .allowMainThreadQueries()
         .build();
   }

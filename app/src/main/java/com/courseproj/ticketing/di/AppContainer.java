@@ -2,6 +2,7 @@ package com.courseproj.ticketing.di;
 
 import android.content.Context;
 import com.courseproj.ticketing.dto.EventDraftCommand;
+import com.courseproj.ticketing.exception.ValidationException;
 import com.courseproj.ticketing.gateway.MockEscrowPaymentGateway;
 import com.courseproj.ticketing.gateway.MockThirdPartyAuthGateway;
 import com.courseproj.ticketing.infra.db.RoomTicketDatabase;
@@ -26,6 +27,7 @@ import com.courseproj.ticketing.service.WaitlistService;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 
 /**
@@ -98,10 +100,21 @@ public class AppContainer {
     rehydrateEscrowGateway();
     paymentGateway.setCapturedPaymentObserver(
         (orderId, txnId) -> db.putRuntimeValue(STATE_CAPTURED_PREFIX + orderId, txnId));
-    db.findRuntimeValue(STATE_CLOCK_OFFSET)
-        .ifPresent(raw -> this.clock.restoreOffset(Duration.parse(raw)));
+    restorePersistedClockOffset();
     this.clock.setOffsetSaver(next -> db.putRuntimeValue(STATE_CLOCK_OFFSET, next.toString()));
     this.clock.setOnAdvanceListener(() -> runAllDueDeadlineCleanups(this.clock.now()));
+  }
+
+  private void restorePersistedClockOffset() {
+    db.findRuntimeValue(STATE_CLOCK_OFFSET)
+        .ifPresent(
+            raw -> {
+              try {
+                this.clock.restoreOffset(Duration.parse(raw));
+              } catch (DateTimeParseException ex) {
+                throw new ValidationException("Corrupted persisted clock_offset: " + raw, ex);
+              }
+            });
   }
 
   /**
@@ -203,12 +216,30 @@ public class AppContainer {
   }
 
   private boolean isDemoSeedComplete() {
-    return "true".equals(db.findRuntimeValue(STATE_DEMO_SEED_DONE).orElse(""))
-        && db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()
-        && db.userRepository().findByUsername(DEMO_ORG_USER).isPresent()
-        && db.userRepository().findByUsername(DEMO_BUYER_USER).isPresent()
-        && db.userRepository().findByUsername(DEMO_BUYER2_USER).isPresent()
-        && db.userRepository().findByUsername(DEMO_SCANNER_USER).isPresent();
+    boolean allDemoUsers =
+        db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()
+            && db.userRepository().findByUsername(DEMO_ORG_USER).isPresent()
+            && db.userRepository().findByUsername(DEMO_BUYER_USER).isPresent()
+            && db.userRepository().findByUsername(DEMO_BUYER2_USER).isPresent()
+            && db.userRepository().findByUsername(DEMO_SCANNER_USER).isPresent();
+    if (!allDemoUsers) {
+      return false;
+    }
+    if ("true".equals(db.findRuntimeValue(STATE_DEMO_SEED_DONE).orElse(""))) {
+      return true;
+    }
+    if (hasCompletedLegacyDemoActivity()) {
+      db.putRuntimeValue(STATE_DEMO_SEED_DONE, "true");
+      return true;
+    }
+    return false;
+  }
+
+  private boolean hasCompletedLegacyDemoActivity() {
+    return !db.orderRepository().findAll().isEmpty()
+        || !db.eventRepository().findByStatus(EventStatus.PUBLISHED).isEmpty()
+        || !db.eventRepository().findByStatus(EventStatus.FINISHED).isEmpty()
+        || !db.eventRepository().findByStatus(EventStatus.CANCELED).isEmpty();
   }
 
   private void seedSampleEvents(
@@ -311,6 +342,10 @@ public class AppContainer {
     }
     paymentGateway.clearAllSessions();
     clock.resetToSystemTime();
+    skipNextRenderSync = false;
+    lastNonZeroSyncNotice = "";
+    db.putRuntimeValue(STATE_CLOCK_OFFSET, Duration.ZERO.toString());
+    db.putRuntimeValue(STATE_DEMO_SEED_DONE, "false");
     seedDemoDataIfEmpty();
   }
 

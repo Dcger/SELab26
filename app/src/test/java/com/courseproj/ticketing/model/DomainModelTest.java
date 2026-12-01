@@ -493,6 +493,22 @@ public class DomainModelTest {
                     .refundedAmount(Money.of("80.01"))
                     .status(TicketStatus.REFUNDED)
                     .build()));
+    assertThrows(
+        ValidationException.class,
+        () ->
+            Ticket.rehydrate(
+                Ticket.PersistedState.builder()
+                    .ticketId("T-NEG")
+                    .orderId("O-1")
+                    .eventId("E-1")
+                    .userId("U-1")
+                    .seatNumber("A-01")
+                    .qrCode("QR-1")
+                    .purchaseTime(BASE_TIME)
+                    .paidAmount(Money.of("80.00"))
+                    .refundedAmount(Money.of("-0.01"))
+                    .status(TicketStatus.REFUNDED)
+                    .build()));
   }
 
   private static void verifyCanceledSnapshotSoldCountBound() {

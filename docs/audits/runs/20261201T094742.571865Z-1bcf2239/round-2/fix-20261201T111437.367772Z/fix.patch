@@ -1,0 +1,603 @@
+--- a/app/src/main/java/com/courseproj/ticketing/di/AppContainer.java
++++ b/app/src/main/java/com/courseproj/ticketing/di/AppContainer.java
+@@ -2,6 +2,7 @@
+ 
+ import android.content.Context;
+ import com.courseproj.ticketing.dto.EventDraftCommand;
++import com.courseproj.ticketing.exception.ValidationException;
+ import com.courseproj.ticketing.gateway.MockEscrowPaymentGateway;
+ import com.courseproj.ticketing.gateway.MockThirdPartyAuthGateway;
+ import com.courseproj.ticketing.infra.db.RoomTicketDatabase;
+@@ -26,6 +27,7 @@
+ import java.time.Duration;
+ import java.time.LocalDateTime;
+ import java.time.LocalTime;
++import java.time.format.DateTimeParseException;
+ import java.util.List;
+ 
+ /**
+@@ -98,10 +100,21 @@
+     rehydrateEscrowGateway();
+     paymentGateway.setCapturedPaymentObserver(
+         (orderId, txnId) -> db.putRuntimeValue(STATE_CAPTURED_PREFIX + orderId, txnId));
+-    db.findRuntimeValue(STATE_CLOCK_OFFSET)
+-        .ifPresent(raw -> this.clock.restoreOffset(Duration.parse(raw)));
++    restorePersistedClockOffset();
+     this.clock.setOffsetSaver(next -> db.putRuntimeValue(STATE_CLOCK_OFFSET, next.toString()));
+     this.clock.setOnAdvanceListener(() -> runAllDueDeadlineCleanups(this.clock.now()));
++  }
++
++  private void restorePersistedClockOffset() {
++    db.findRuntimeValue(STATE_CLOCK_OFFSET)
++        .ifPresent(
++            raw -> {
++              try {
++                this.clock.restoreOffset(Duration.parse(raw));
++              } catch (DateTimeParseException ex) {
++                throw new ValidationException("Corrupted persisted clock_offset: " + raw, ex);
++              }
++            });
+   }
+ 
+   /**
+@@ -203,12 +216,30 @@
+   }
+ 
+   private boolean isDemoSeedComplete() {
+-    return "true".equals(db.findRuntimeValue(STATE_DEMO_SEED_DONE).orElse(""))
+-        && db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()
+-        && db.userRepository().findByUsername(DEMO_ORG_USER).isPresent()
+-        && db.userRepository().findByUsername(DEMO_BUYER_USER).isPresent()
+-        && db.userRepository().findByUsername(DEMO_BUYER2_USER).isPresent()
+-        && db.userRepository().findByUsername(DEMO_SCANNER_USER).isPresent();
++    boolean allDemoUsers =
++        db.userRepository().findByUsername(DEMO_ADMIN_USER).isPresent()
++            && db.userRepository().findByUsername(DEMO_ORG_USER).isPresent()
++            && db.userRepository().findByUsername(DEMO_BUYER_USER).isPresent()
++            && db.userRepository().findByUsername(DEMO_BUYER2_USER).isPresent()
++            && db.userRepository().findByUsername(DEMO_SCANNER_USER).isPresent();
++    if (!allDemoUsers) {
++      return false;
++    }
++    if ("true".equals(db.findRuntimeValue(STATE_DEMO_SEED_DONE).orElse(""))) {
++      return true;
++    }
++    if (hasCompletedLegacyDemoActivity()) {
++      db.putRuntimeValue(STATE_DEMO_SEED_DONE, "true");
++      return true;
++    }
++    return false;
++  }
++
++  private boolean hasCompletedLegacyDemoActivity() {
++    return !db.orderRepository().findAll().isEmpty()
++        || !db.eventRepository().findByStatus(EventStatus.PUBLISHED).isEmpty()
++        || !db.eventRepository().findByStatus(EventStatus.FINISHED).isEmpty()
++        || !db.eventRepository().findByStatus(EventStatus.CANCELED).isEmpty();
+   }
+ 
+   private void seedSampleEvents(
+@@ -311,6 +342,10 @@
+     }
+     paymentGateway.clearAllSessions();
+     clock.resetToSystemTime();
++    skipNextRenderSync = false;
++    lastNonZeroSyncNotice = "";
++    db.putRuntimeValue(STATE_CLOCK_OFFSET, Duration.ZERO.toString());
++    db.putRuntimeValue(STATE_DEMO_SEED_DONE, "false");
+     seedDemoDataIfEmpty();
+   }
+ 
+--- a/app/src/main/java/com/courseproj/ticketing/di/MutableAppClock.java
++++ b/app/src/main/java/com/courseproj/ticketing/di/MutableAppClock.java
+@@ -17,6 +17,7 @@
+  */
+ public final class MutableAppClock extends Clock {
+   private final ZoneId zone;
++  private final Object writeLock = new Object();
+   private final AtomicReference<Duration> offset = new AtomicReference<>(Duration.ZERO);
+   private volatile Runnable onAdvanceListener;
+   private volatile Consumer<Duration> offsetSaver;
+@@ -58,13 +59,20 @@
+     if (delta == null || delta.isNegative()) {
+       throw new ValidationException("Clock advance delta must be non-negative");
+     }
+-    Duration committed = offset.updateAndGet(current -> checkedAddOffset(current, delta));
+-    Consumer<Duration> saver = offsetSaver;
+-    if (saver != null && !delta.isZero()) {
+-      saver.accept(committed);
++    if (delta.isZero()) {
++      checkedAddOffset(offset.get(), delta);
++      return;
++    }
++    synchronized (writeLock) {
++      Duration candidate = checkedAddOffset(offset.get(), delta);
++      Consumer<Duration> saver = offsetSaver;
++      if (saver != null) {
++        saver.accept(candidate);
++      }
++      offset.set(candidate);
+     }
+     Runnable listener = onAdvanceListener;
+-    if (listener != null && !delta.isZero()) {
++    if (listener != null) {
+       listener.run();
+     }
+   }
+@@ -83,11 +91,12 @@
+     if (persisted == null || persisted.isNegative() || persisted.isZero()) {
+       return;
+     }
+-    offset.updateAndGet(
+-        current -> {
+-          Duration verified = checkedAddOffset(Duration.ZERO, persisted);
+-          return verified.compareTo(current) > 0 ? verified : current;
+-        });
++    synchronized (writeLock) {
++      Duration verified = checkedAddOffset(Duration.ZERO, persisted);
++      if (verified.compareTo(offset.get()) > 0) {
++        offset.set(verified);
++      }
++    }
+   }
+ 
+   void setOffsetSaver(Consumer<Duration> saver) {
+@@ -100,7 +109,9 @@
+ 
+   /** Package-private reset invoked exclusively alongside storage wipe in {@link AppContainer}. */
+   void resetToSystemTime() {
+-    offset.set(Duration.ZERO);
++    synchronized (writeLock) {
++      offset.set(Duration.ZERO);
++    }
+   }
+ 
+   public boolean isSimulated() {
+--- a/app/src/main/java/com/courseproj/ticketing/gateway/MockEscrowPaymentGateway.java
++++ b/app/src/main/java/com/courseproj/ticketing/gateway/MockEscrowPaymentGateway.java
+@@ -1,5 +1,6 @@
+ package com.courseproj.ticketing.gateway;
+ 
++import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
+ import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
+ import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
+ 
+@@ -150,6 +151,7 @@
+       try {
+         return action.get();
+       } catch (RuntimeException | Error failure) {
++        rollbackCapturedObserver(savedSessions, failure);
+         sessions.clear();
+         sessions.putAll(savedSessions);
+         orderIdByTransactionId.clear();
+@@ -159,6 +161,26 @@
+       }
+     } finally {
+       lock.unlock();
++    }
++  }
++
++  private void rollbackCapturedObserver(
++      Map<String, EscrowSessionSnapshot> savedSessions, Throwable primaryFailure) {
++    BiConsumer<String, String> observer = capturedPaymentObserver;
++    if (observer == null) {
++      return;
++    }
++    for (Map.Entry<String, EscrowSessionSnapshot> entry : sessions.entrySet()) {
++      EscrowSessionSnapshot current = entry.getValue();
++      EscrowSessionSnapshot prior = savedSessions.get(entry.getKey());
++      if (current.status == EscrowSessionStatus.PAID
++          && (prior == null || prior.status != EscrowSessionStatus.PAID)) {
++        try {
++          observer.accept(entry.getKey(), "");
++        } catch (RuntimeException rollbackEx) {
++          primaryFailure.addSuppressed(rollbackEx);
++        }
++      }
+     }
+   }
+ 
+@@ -234,6 +256,10 @@
+             "Cannot capture payment on already refunded escrow session " + cleanOrderId);
+       }
+       Money updatedBalance = escrowBalance.add(existing.orderAmount);
++      BiConsumer<String, String> observer = capturedPaymentObserver;
++      if (observer != null) {
++        observer.accept(cleanOrderId, cleanTxnId);
++      }
+       orderIdByTransactionId.put(cleanTxnId, cleanOrderId);
+       sessions.put(
+           cleanOrderId,
+@@ -246,10 +272,6 @@
+               cleanTxnId,
+               Money.ZERO));
+       escrowBalance = updatedBalance;
+-      BiConsumer<String, String> observer = capturedPaymentObserver;
+-      if (observer != null) {
+-        observer.accept(cleanOrderId, cleanTxnId);
+-      }
+       return true;
+     } finally {
+       lock.unlock();
+@@ -427,13 +449,16 @@
+       if (sessions.containsKey(orderId)) {
+         return;
+       }
+-      boolean bankCapturedPending =
+-          order.getStatus() == OrderStatus.PENDING
+-              && capturedPendingTxn != null
+-              && !capturedPendingTxn.isEmpty();
++      String cleanCaptured = optionalTrimmed(capturedPendingTxn);
++      boolean bankCapturedUnreconciled =
++          (order.getStatus() == OrderStatus.PENDING || order.getStatus() == OrderStatus.CLOSED)
++              && !cleanCaptured.isEmpty();
+       EscrowSessionStatus status =
+-          bankCapturedPending ? EscrowSessionStatus.PAID : mapOrderStatus(order.getStatus());
+-      String txn = bankCapturedPending ? capturedPendingTxn : order.getTransactionId();
++          bankCapturedUnreconciled ? EscrowSessionStatus.PAID : mapOrderStatus(order.getStatus());
++      String txn = bankCapturedUnreconciled ? cleanCaptured : order.getTransactionId();
++      if (txn != null) {
++        assertTransactionIdUnusedByOtherOrder(orderId, txn);
++      }
+       Money refunded =
+           status == EscrowSessionStatus.REFUNDED ? order.getRefundedAmount() : Money.ZERO;
+       if (status == EscrowSessionStatus.PAID) {
+--- a/app/src/main/java/com/courseproj/ticketing/infra/db/TicketingRoomDatabase.java
++++ b/app/src/main/java/com/courseproj/ticketing/infra/db/TicketingRoomDatabase.java
+@@ -46,7 +46,7 @@
+       AuditLogEntity.class,
+       RuntimeStateEntity.class
+     },
+-    version = 3,
++    version = 4,
+     exportSchema = false)
+ public abstract class TicketingRoomDatabase extends RoomDatabase {
+   /** Default on-device SQLite database filename. */
+@@ -65,8 +65,8 @@
+       };
+ 
+   /**
+-   * Non-destructive v2 -> v3 migration adding {@code tickets.refunded_amount} (backfilled from the
+-   * originating order so partial voluntary refund fees remain intact) and {@code runtime_state}.
++   * Non-destructive v2 -> v3 migration adding {@code tickets.refunded_amount} and backfilling from
++   * the originating order so partial voluntary refund fees remain intact.
+    */
+   public static final Migration MIGRATION_2_3 =
+       new Migration(2, 3) {
+@@ -79,10 +79,29 @@
+                   + "WHERE o.`order_id` = `tickets`.`order_id`), "
+                   + "`tickets`.`paid_amount`) "
+                   + "WHERE `status` IN ('REFUNDED', 'WAITLIST_REFUNDED')");
++        }
++      };
++
++  /**
++   * Non-destructive v3 -> v4 migration creating {@code runtime_state} and marking existing
++   * completed databases with {@code demo_seed_complete = 'true'} so upgrade never wipes data.
++   */
++  public static final Migration MIGRATION_3_4 =
++      new Migration(3, 4) {
++        @Override
++        public void migrate(@NonNull SupportSQLiteDatabase db) {
+           db.execSQL(
+               "CREATE TABLE IF NOT EXISTS `runtime_state` ("
+                   + "`state_key` TEXT NOT NULL, `state_value` TEXT NOT NULL, "
+                   + "PRIMARY KEY(`state_key`))");
++          db.execSQL(
++              "INSERT OR IGNORE INTO `runtime_state` (`state_key`, `state_value`) "
++                  + "SELECT 'demo_seed_complete', 'true' "
++                  + "WHERE (SELECT COUNT(*) FROM `users` "
++                  + "WHERE `username` IN ('admin', 'org', 'buyer', 'buyer2', 'scanner')) = 5 "
++                  + "AND (EXISTS (SELECT 1 FROM `orders`) "
++                  + "OR EXISTS (SELECT 1 FROM `events` "
++                  + "WHERE `status` IN ('PUBLISHED', 'FINISHED', 'CANCELED')))");
+         }
+       };
+ 
+@@ -113,7 +132,7 @@
+     Context appContext = requireNonNull(context, "context").getApplicationContext();
+     String cleanName = requireNonBlank(databaseName, "databaseName");
+     return Room.databaseBuilder(appContext, TicketingRoomDatabase.class, cleanName)
+-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
++        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+         .allowMainThreadQueries()
+         .build();
+   }
+--- a/app/src/test/java/com/courseproj/ticketing/infra/EntityMapperAndIntegrityTest.java
++++ b/app/src/test/java/com/courseproj/ticketing/infra/EntityMapperAndIntegrityTest.java
+@@ -392,7 +392,8 @@
+     }
+     String dbSource = new String(Files.readAllBytes(dbSourcePath), StandardCharsets.UTF_8);
+     assertFalse(dbSource.contains("fallbackToDestructiveMigration"));
+-    assertTrue(dbSource.contains("addMigrations(MIGRATION_1_2, MIGRATION_2_3)"));
++    assertTrue(dbSource.contains("version = 4"));
++    assertTrue(dbSource.contains("addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)"));
+ 
+     List<String> sqlStatements = new ArrayList<>();
+     SupportSQLiteDatabase recorder =
+@@ -408,10 +409,12 @@
+                 });
+     TicketingRoomDatabase.MIGRATION_1_2.migrate(recorder);
+     TicketingRoomDatabase.MIGRATION_2_3.migrate(recorder);
+-    assertEquals(5, sqlStatements.size());
++    TicketingRoomDatabase.MIGRATION_3_4.migrate(recorder);
++    assertEquals(6, sqlStatements.size());
+     assertTrue(sqlStatements.get(2).contains("ALTER TABLE `tickets` ADD COLUMN `refunded_amount`"));
+     assertTrue(sqlStatements.get(3).contains("SELECT o.`refunded_amount` FROM `orders` o"));
+     assertTrue(sqlStatements.get(4).contains("CREATE TABLE IF NOT EXISTS `runtime_state`"));
++    assertTrue(sqlStatements.get(5).contains("SELECT 'demo_seed_complete', 'true'"));
+   }
+ 
+   private static void verifyCrossTableRefundGuardsAndPendingReviewRateLock() {
+@@ -436,6 +439,9 @@
+     assertPendingReviewRateBypassBlocked(db, draft, "0.01", "0.05", "0.15");
+     assertPendingReviewRateBypassBlocked(db, draft, "0.085", "0.02", "0.15");
+     assertPendingReviewRateBypassBlocked(db, draft, "0.085", "0.05", "0.25");
++    Event rejected = buildValidEventForStatus(EventStatus.REJECTED);
++    db.eventRepository().save(rejected);
++    assertPendingReviewRateBypassBlocked(db, rejected, "0.01", "0.05", "0.15");
+ 
+     Event pub = buildValidEventForStatus(EventStatus.PUBLISHED);
+     db.eventRepository().save(pub);
+--- a/app/src/test/java/com/courseproj/ticketing/model/DomainModelTest.java
++++ b/app/src/test/java/com/courseproj/ticketing/model/DomainModelTest.java
+@@ -493,6 +493,22 @@
+                     .refundedAmount(Money.of("80.01"))
+                     .status(TicketStatus.REFUNDED)
+                     .build()));
++    assertThrows(
++        ValidationException.class,
++        () ->
++            Ticket.rehydrate(
++                Ticket.PersistedState.builder()
++                    .ticketId("T-NEG")
++                    .orderId("O-1")
++                    .eventId("E-1")
++                    .userId("U-1")
++                    .seatNumber("A-01")
++                    .qrCode("QR-1")
++                    .purchaseTime(BASE_TIME)
++                    .paidAmount(Money.of("80.00"))
++                    .refundedAmount(Money.of("-0.01"))
++                    .status(TicketStatus.REFUNDED)
++                    .build()));
+   }
+ 
+   private static void verifyCanceledSnapshotSoldCountBound() {
+--- a/app/src/test/java/com/courseproj/ticketing/service/M4ToM7RoundTwoAuditRegressionTest.java
++++ b/app/src/test/java/com/courseproj/ticketing/service/M4ToM7RoundTwoAuditRegressionTest.java
+@@ -286,6 +286,15 @@
+     assertEquals(TicketStatus.WAITLIST_REFUNDED, wlTicket.getStatus());
+     assertEquals(Money.of("200.00"), wlTicket.getRefundedAmount());
+     assertEquals(Money.ZERO, wlTicket.getRefundFee());
++    List<AuditLog> sysWlLogs =
++        db.auditLogRepository()
++            .query(new AuditLogFilter(null, null, "SYSTEM", AuditAction.WAITLIST_PROCESS));
++    assertTrue(
++        sysWlLogs.stream()
++            .anyMatch(
++                l ->
++                    wlOrder.getOrderId().equals(l.getTargetObjectId())
++                        && l.getResult().contains("paid=200.00, fee=0.00, refunded=200.00")));
+   }
+ 
+   @Test
+--- /dev/null
++++ b/app/src/test/java/com/courseproj/ticketing/service/RoundTwoAuditRemediationTest.java
+@@ -0,0 +1,216 @@
++package com.courseproj.ticketing.service;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertThrows;
++import static org.junit.Assert.assertTrue;
++
++import com.courseproj.ticketing.di.AppContainer;
++import com.courseproj.ticketing.di.MutableAppClock;
++import com.courseproj.ticketing.dto.AuditLogFilter;
++import com.courseproj.ticketing.exception.RuleViolationException;
++import com.courseproj.ticketing.exception.ValidationException;
++import com.courseproj.ticketing.gateway.MockEscrowPaymentGateway;
++import com.courseproj.ticketing.gateway.MockEscrowPaymentGateway.EscrowSessionStatus;
++import com.courseproj.ticketing.infra.db.InMemoryTicketDatabase;
++import com.courseproj.ticketing.infra.db.TicketDatabase;
++import com.courseproj.ticketing.model.Event;
++import com.courseproj.ticketing.model.EventStatus;
++import com.courseproj.ticketing.model.Money;
++import com.courseproj.ticketing.model.Order;
++import com.courseproj.ticketing.model.OrderMode;
++import com.courseproj.ticketing.model.Ticket;
++import com.courseproj.ticketing.model.UserRole;
++import java.lang.reflect.Proxy;
++import java.time.Duration;
++import java.time.LocalDateTime;
++import java.time.ZoneOffset;
++import org.junit.Test;
++
++/**
++ * Deterministic single-factor regression suite for Round 2 review findings (Gemini 4 Neon +
++ * independent coding-agent self-review): legacy v2/v3 upgrade non-wipe preservation, reset clock
++ * clearance, CLOSED-order late-capture rehydration, observer rollback, and clock saver atomicity.
++ */
++public class RoundTwoAuditRemediationTest {
++  private static final Runnable NO_OP = () -> { };
++
++  @Test
++  public void legacyUpgradePreservesAllDataAndResetClearsPersistedClock() {
++    MutableAppClock clock = new MutableAppClock(ZoneOffset.UTC);
++    InMemoryTicketDatabase legacyDb = new InMemoryTicketDatabase(clock);
++    AppContainer v2 = new AppContainer(legacyDb, clock, legacyDb::clearAll);
++    v2.seedDemoDataIfEmpty();
++    String customUser = registerBuyer(v2, "legacy_v2_user", "13899990001");
++    Event tour =
++        legacyDb.eventRepository().findByStatus(EventStatus.PUBLISHED).stream()
++            .filter(e -> e.getTitle().contains("春季巡演"))
++            .findFirst()
++            .orElseThrow();
++    Order o =
++        v2.ticketOrderService().submitOrder(customUser, tour.getEventId(), true, null, v2.now());
++    v2.ticketOrderService().onPaymentSuccess(o.getOrderId(), "TXN-V2-1", v2.now());
++    Ticket t = legacyDb.ticketRepository().findByOrderId(o.getOrderId()).orElseThrow();
++    v2.ticketOrderService().refundTicket(customUser, t.getTicketId(), v2.now());
++    int logsBefore = legacyDb.auditLogRepository().query(AuditLogFilter.all()).size();
++
++    // Simulate pre-v4 legacy DB lacking demo_seed_complete key + v2->v3 ticket backfill
++    legacyDb.putRuntimeValue("demo_seed_complete", "");
++    legacyDb.simulateV2ToV3TicketBackfill();
++
++    AppContainer upgraded =
++        new AppContainer(legacyDb, new MutableAppClock(ZoneOffset.UTC), legacyDb::clearAll);
++    upgraded.seedDemoDataIfEmpty();
++    assertTrue(legacyDb.userRepository().findById(customUser).isPresent());
++    Ticket surviving = legacyDb.ticketRepository().findById(t.getTicketId()).orElseThrow();
++    assertEquals(Money.of("95.00"), surviving.getRefundedAmount());
++    assertEquals(Money.of("5.00"), surviving.getRefundFee());
++    assertTrue(legacyDb.auditLogRepository().query(AuditLogFilter.all()).size() >= logsBefore);
++
++    // resetDemoData resets persisted clock_offset even when clearStorageAction is NO_OP
++    upgraded.clock().advance(Duration.ofHours(6));
++    assertTrue(upgraded.clock().isSimulated());
++    AppContainer noOpReset =
++        new AppContainer(legacyDb, new MutableAppClock(ZoneOffset.UTC), legacyDb::clearAll);
++    noOpReset.resetDemoData();
++    AppContainer afterReset =
++        new AppContainer(legacyDb, new MutableAppClock(ZoneOffset.UTC), NO_OP);
++    assertFalse(afterReset.clock().isSimulated());
++
++    legacyDb.putRuntimeValue("clock_offset", "CORRUPTED-DURATION");
++    assertThrows(
++        ValidationException.class,
++        () -> new AppContainer(legacyDb, new MutableAppClock(ZoneOffset.UTC), NO_OP));
++  }
++
++  @Test
++  public void closedOrderCaptureRehydrateGatewayGuardsAndClockSaverAtomicity() {
++    MutableAppClock clock = new MutableAppClock(ZoneOffset.UTC);
++    InMemoryTicketDatabase db = new InMemoryTicketDatabase(clock);
++    AppContainer first = new AppContainer(db, clock, NO_OP);
++    first.seedDemoDataIfEmpty();
++    String buyer = registerBuyer(first, "closed_cap_b", "13877770001");
++    Event tour =
++        db.eventRepository().findByStatus(EventStatus.PUBLISHED).stream()
++            .filter(e -> e.getTitle().contains("春季巡演"))
++            .findFirst()
++            .orElseThrow();
++    Order closedOrder =
++        first.ticketOrderService().submitOrder(buyer, tour.getEventId(), true, null, first.now());
++    assertTrue(
++        first
++            .ticketOrderService()
++            .closeExpiredOrFailedOrder(closedOrder.getOrderId(), first.now()));
++    assertTrue(
++        first.paymentGateway().captureEscrowPayment(closedOrder.getOrderId(), "TXN-CLOSED-LATE"));
++    Money balBefore = first.paymentGateway().getEscrowBalance();
++
++    AppContainer restarted = new AppContainer(db, new MutableAppClock(ZoneOffset.UTC), NO_OP);
++    assertEquals(
++        EscrowSessionStatus.PAID,
++        restarted.paymentGateway().findSession(closedOrder.getOrderId()).orElseThrow().getStatus());
++    assertEquals(
++        "TXN-CLOSED-LATE",
++        restarted.paymentGateway().capturedTransactionId(closedOrder.getOrderId()).orElseThrow());
++    assertEquals(balBefore, restarted.paymentGateway().getEscrowBalance());
++
++    verifyGatewayRehydrateRollbackAndClockFailureAtomicity(db, tour);
++  }
++
++  private static void verifyGatewayRehydrateRollbackAndClockFailureAtomicity(
++      InMemoryTicketDatabase db, Event tour) {
++    LocalDateTime t0 = LocalDateTime.of(2026, 12, 2, 10, 0);
++    Order p1 =
++        new Order(
++            "O-G1",
++            "U1",
++            tour.getEventId(),
++            OrderMode.BUY,
++            Money.of("100.00"),
++            t0,
++            t0.plusHours(1));
++    Order p2 =
++        new Order(
++            "O-G2",
++            "U2",
++            tour.getEventId(),
++            OrderMode.BUY,
++            Money.of("100.00"),
++            t0,
++            t0.plusHours(1));
++    MockEscrowPaymentGateway gw = new MockEscrowPaymentGateway();
++    gw.rehydrateOrderSession(p1, "   ");
++    assertEquals(EscrowSessionStatus.CREATED, gw.findSession("O-G1").orElseThrow().getStatus());
++    assertEquals(Money.ZERO, gw.getEscrowBalance());
++
++    MockEscrowPaymentGateway dupGw = new MockEscrowPaymentGateway();
++    dupGw.rehydrateOrderSession(p1, "TXN-DUP");
++    assertThrows(RuleViolationException.class, () -> dupGw.rehydrateOrderSession(p2, "TXN-DUP"));
++    assertEquals(Money.of("100.00"), dupGw.getEscrowBalance());
++
++    gw.setCapturedPaymentObserver(
++        (id, txn) -> {
++          if ("TXN-FAIL".equals(txn)) {
++            throw new RuleViolationException("Observer write failure");
++          }
++        });
++    assertThrows(RuleViolationException.class, () -> gw.captureEscrowPayment("O-G1", "TXN-FAIL"));
++    assertEquals(EscrowSessionStatus.CREATED, gw.findSession("O-G1").orElseThrow().getStatus());
++    assertEquals(Money.ZERO, gw.getEscrowBalance());
++
++    verifyAtomicRollbackAndClockSaverFailure(db);
++  }
++
++  private static void verifyAtomicRollbackAndClockSaverFailure(InMemoryTicketDatabase db) {
++    InMemoryTicketDatabase rbDb = new InMemoryTicketDatabase();
++    AppContainer rbContainer = new AppContainer(rbDb, new MutableAppClock(ZoneOffset.UTC), NO_OP);
++    rbContainer.seedDemoDataIfEmpty();
++    String rbBuyer = registerBuyer(rbContainer, "rb_buyer", "13877770099");
++    Event rbTour = rbDb.eventRepository().findByStatus(EventStatus.PUBLISHED).get(0);
++    Order rbOrder =
++        rbContainer
++            .ticketOrderService()
++            .submitOrder(rbBuyer, rbTour.getEventId(), true, "OK", rbContainer.now());
++    assertThrows(
++        RuleViolationException.class,
++        () ->
++            rbContainer
++                .paymentGateway()
++                .executeAtomically(
++                    () -> {
++                      rbContainer
++                          .paymentGateway()
++                          .captureEscrowPayment(rbOrder.getOrderId(), "TXN-RB");
++                      throw new RuleViolationException("Abort");
++                    }));
++    AppContainer rbRestarted = new AppContainer(rbDb, new MutableAppClock(ZoneOffset.UTC), NO_OP);
++    assertEquals(
++        EscrowSessionStatus.CREATED,
++        rbRestarted.paymentGateway().findSession(rbOrder.getOrderId()).orElseThrow().getStatus());
++
++    MutableAppClock failClock = new MutableAppClock(ZoneOffset.UTC);
++    AppContainer failContainer = new AppContainer(failingClockWriteDb(db), failClock, NO_OP);
++    assertThrows(ValidationException.class, () -> failClock.advance(Duration.ofMinutes(10)));
++    assertFalse(failClock.isSimulated());
++    assertEquals(0L, failContainer.deadlineCleanupRunCount());
++  }
++
++  private static TicketDatabase failingClockWriteDb(TicketDatabase delegate) {
++    return (TicketDatabase)
++        Proxy.newProxyInstance(
++            TicketDatabase.class.getClassLoader(),
++            new Class<?>[] {TicketDatabase.class},
++            (proxy, method, args) -> {
++              if ("putRuntimeValue".equals(method.getName()) && "clock_offset".equals(args[0])) {
++                throw new ValidationException("Simulated runtime_state write failure");
++              }
++              return method.invoke(delegate, args);
++            });
++  }
++
++  private static String registerBuyer(AppContainer c, String username, String phone) {
++    return c.authService()
++        .register(username, phone, "Buyer123!", UserRole.PARTICIPANT, "OK")
++        .getUserId();
++  }
++}

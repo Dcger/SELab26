@@ -286,6 +286,15 @@ public class M4ToM7RoundTwoAuditRegressionTest {
     assertEquals(TicketStatus.WAITLIST_REFUNDED, wlTicket.getStatus());
     assertEquals(Money.of("200.00"), wlTicket.getRefundedAmount());
     assertEquals(Money.ZERO, wlTicket.getRefundFee());
+    List<AuditLog> sysWlLogs =
+        db.auditLogRepository()
+            .query(new AuditLogFilter(null, null, "SYSTEM", AuditAction.WAITLIST_PROCESS));
+    assertTrue(
+        sysWlLogs.stream()
+            .anyMatch(
+                l ->
+                    wlOrder.getOrderId().equals(l.getTargetObjectId())
+                        && l.getResult().contains("paid=200.00, fee=0.00, refunded=200.00")));
   }
 
   @Test

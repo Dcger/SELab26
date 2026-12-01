@@ -1,5 +1,6 @@
 package com.courseproj.ticketing.gateway;
 
+import static com.courseproj.ticketing.model.DomainPreconditions.optionalTrimmed;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonBlank;
 import static com.courseproj.ticketing.model.DomainPreconditions.requireNonNull;
 
@@ -150,6 +151,7 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
       try {
         return action.get();
       } catch (RuntimeException | Error failure) {
+        rollbackCapturedObserver(savedSessions, failure);
         sessions.clear();
         sessions.putAll(savedSessions);
         orderIdByTransactionId.clear();
@@ -159,6 +161,26 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
       }
     } finally {
       lock.unlock();
+    }
+  }
+
+  private void rollbackCapturedObserver(
+      Map<String, EscrowSessionSnapshot> savedSessions, Throwable primaryFailure) {
+    BiConsumer<String, String> observer = capturedPaymentObserver;
+    if (observer == null) {
+      return;
+    }
+    for (Map.Entry<String, EscrowSessionSnapshot> entry : sessions.entrySet()) {
+      EscrowSessionSnapshot current = entry.getValue();
+      EscrowSessionSnapshot prior = savedSessions.get(entry.getKey());
+      if (current.status == EscrowSessionStatus.PAID
+          && (prior == null || prior.status != EscrowSessionStatus.PAID)) {
+        try {
+          observer.accept(entry.getKey(), "");
+        } catch (RuntimeException rollbackEx) {
+          primaryFailure.addSuppressed(rollbackEx);
+        }
+      }
     }
   }
 
@@ -234,6 +256,10 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
             "Cannot capture payment on already refunded escrow session " + cleanOrderId);
       }
       Money updatedBalance = escrowBalance.add(existing.orderAmount);
+      BiConsumer<String, String> observer = capturedPaymentObserver;
+      if (observer != null) {
+        observer.accept(cleanOrderId, cleanTxnId);
+      }
       orderIdByTransactionId.put(cleanTxnId, cleanOrderId);
       sessions.put(
           cleanOrderId,
@@ -246,10 +272,6 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
               cleanTxnId,
               Money.ZERO));
       escrowBalance = updatedBalance;
-      BiConsumer<String, String> observer = capturedPaymentObserver;
-      if (observer != null) {
-        observer.accept(cleanOrderId, cleanTxnId);
-      }
       return true;
     } finally {
       lock.unlock();
@@ -427,13 +449,16 @@ public class MockEscrowPaymentGateway implements PaymentGateway {
       if (sessions.containsKey(orderId)) {
         return;
       }
-      boolean bankCapturedPending =
-          order.getStatus() == OrderStatus.PENDING
-              && capturedPendingTxn != null
-              && !capturedPendingTxn.isEmpty();
+      String cleanCaptured = optionalTrimmed(capturedPendingTxn);
+      boolean bankCapturedUnreconciled =
+          (order.getStatus() == OrderStatus.PENDING || order.getStatus() == OrderStatus.CLOSED)
+              && !cleanCaptured.isEmpty();
       EscrowSessionStatus status =
-          bankCapturedPending ? EscrowSessionStatus.PAID : mapOrderStatus(order.getStatus());
-      String txn = bankCapturedPending ? capturedPendingTxn : order.getTransactionId();
+          bankCapturedUnreconciled ? EscrowSessionStatus.PAID : mapOrderStatus(order.getStatus());
+      String txn = bankCapturedUnreconciled ? cleanCaptured : order.getTransactionId();
+      if (txn != null) {
+        assertTransactionIdUnusedByOtherOrder(orderId, txn);
+      }
       Money refunded =
           status == EscrowSessionStatus.REFUNDED ? order.getRefundedAmount() : Money.ZERO;
       if (status == EscrowSessionStatus.PAID) {
