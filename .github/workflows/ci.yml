@@ -50,12 +50,9 @@ jobs:
           cache: 'gradle'
 
       - name: Set up Android SDK (API 35)
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK Platform 35 & Build-Tools 35.0.0
-        run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        uses: android-actions/setup-android@v4
+        with: 
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
       - name: Run Gradle deterministic quality gates
         run: ./gradlew checkstyle testDebugUnitTest lintDebug countLoc --no-daemon
